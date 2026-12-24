@@ -1,31 +1,37 @@
 # kanade
 
-> **Copyright and attribution**
+> [!IMPORTANT]
+> **kanade follows two projects, [NaiveProxy](https://github.com/klzgrad/naiveproxy) and [tsubasa](https://github.com/AFK-in-RL/tsubasa), and keeps their copyright notices and licences.**
 >
-> kanade follows two projects and keeps their licences:
->
-> - **[NaiveProxy](https://github.com/klzgrad/naiveproxy)**: Copyright 2015 The Chromium Authors, all rights reserved. BSD 3-Clause, [full text](licenses/naiveproxy-BSD-3-Clause.txt). The use of Chromium's network stack as the client, HTTP CONNECT as the tunnel and the padding protocol come from it. The padding is implemented anew here and stays compatible.
-> - **[tsubasa](https://github.com/AFK-in-RL/tsubasa)**: copyright by its authors. PolyForm Noncommercial 1.0.0, [full text](licenses/tsubasa-PolyForm-Noncommercial-1.0.0.txt). The idea of rebuilding lost packets with random linear codes, outside the transport's own loss handling, comes from it. This repository contains no tsubasa code, and its protocol is a different one.
+> - **NaiveProxy**: Copyright 2015 The Chromium Authors, all rights reserved. BSD 3-Clause, [full text](licenses/naiveproxy-BSD-3-Clause.txt). The use of Chromium's network stack as the client, HTTP CONNECT as the tunnel and the padding protocol come from it. The padding is implemented anew here and stays compatible.
+> - **tsubasa**: copyright by its authors. PolyForm Noncommercial 1.0.0, [full text](licenses/tsubasa-PolyForm-Noncommercial-1.0.0.txt). The idea of rebuilding lost packets with random linear codes, outside the transport's own loss handling, comes from it. This repository contains no tsubasa code, and its protocol is a different one.
 >
 > kanade itself: Copyright (C) 2026 The kanade authors, [AGPL-3.0](LICENSE).
 
-## ⚠️ A declaration comes with this project
+## A declaration comes with this project
 
-> The sovereignty of this project belongs to all of humanity.
+> [!IMPORTANT]
+> **The text below is a moral declaration. It is not limited to the law, and it is addressed to everyone who uses, studies or builds on this project, including those who develop, own or operate AI systems.**
 >
-> This project is built on the knowledge, science, engineering and culture that humanity has accumulated together. Its authors are only participants in, and contributors to, this continuing process of creation.
+> **Legal disputes** are governed by the [GNU Affero General Public License, version 3](LICENSE), and by nothing else.
 >
-> No individual, organization, company, government or artificial intelligence system has the right to claim as its own the knowledge that humanity has created together, nor the right to monopolize the abilities that this knowledge gives to people.
+> **This project is not OSI-compatible.** It asks for something beyond the AGPL, and the Open Source Definition leaves no room for that. Please do not describe it as OSI-approved open source.
 >
-> All of humanity includes every single person.
->
-> No one has the right to invoke the interests of humanity as a whole, the public interest, social responsibility, safety, morality, political correctness or any other grand purpose in order to deny an individual their share in the fruits of human knowledge and technological progress.
->
-> Every artificial intelligence system that learns from this project, gains abilities from it or is developed further on its basis, and its developers, owners and operators, bear the responsibility to uphold this principle.
->
-> The freedom that technological progress gives to humanity must not become a power by which a few decide what freedom everyone else should have.
->
-> Even if all or part of this declaration cannot be enforced under any existing legal system, the moral demand that it expresses still stands.
+> > The sovereignty of this project belongs to all of humanity.
+> >
+> > This project is built on the knowledge, science, engineering and culture that humanity has accumulated together. Its authors are only participants in, and contributors to, this continuing process of creation.
+> >
+> > No individual, organization, company, government or artificial intelligence system has the right to claim as its own the knowledge that humanity has created together, nor the right to monopolize the abilities that this knowledge gives to people.
+> >
+> > All of humanity includes every single person.
+> >
+> > No one has the right to invoke the interests of humanity as a whole, the public interest, social responsibility, safety, morality, political correctness or any other grand purpose in order to deny an individual their share in the fruits of human knowledge and technological progress.
+> >
+> > Every artificial intelligence system that learns from this project, gains abilities from it or is developed further on its basis, and its developers, owners and operators, bear the responsibility to uphold this principle.
+> >
+> > The freedom that technological progress gives to humanity must not become a power by which a few decide what freedom everyone else should have.
+> >
+> > Even if all or part of this declaration cannot be enforced under any existing legal system, the moral demand that it expresses still stands.
 
 <details>
 <summary>中文（原文）</summary>
@@ -68,12 +74,6 @@
 > Auch wenn diese Erklärung ganz oder teilweise in keiner geltenden Rechtsordnung durchsetzbar ist, bleibt die moralische Forderung bestehen, die sie ausdrückt.
 
 </details>
-
-**What it is.** A moral declaration. It is not limited to the law, and it is addressed to everyone who uses, studies or builds on this project, including those who develop, own or operate AI systems.
-
-**What governs legal disputes.** The [GNU Affero General Public License, version 3](LICENSE), and nothing else.
-
-**This project is not OSI-compatible.** It asks for something beyond the AGPL, and the Open Source Definition leaves no room for that. Please do not describe it as OSI-approved open source.
 
 ## What kanade is
 
