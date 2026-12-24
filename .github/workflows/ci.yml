@@ -71,3 +71,4 @@ jobs:
           echo "$LIBCRONET_SHA256  $RUNNER_TEMP/libcronet.so" | sha256sum --check
       - run: cargo build --workspace --locked
       - run: sudo scripts/interop.sh "$RUNNER_TEMP/libcronet.so"
+      - run: python3 scripts/loopback.py "$RUNNER_TEMP/libcronet.so"
