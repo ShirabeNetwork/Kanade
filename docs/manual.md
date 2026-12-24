@@ -1,0 +1,266 @@
+# kanade technical manual
+
+1. [Overview](#1-overview)
+2. [Running the server](#2-running-the-server)
+3. [libcronet](#3-libcronet)
+4. [Running the client](#4-running-the-client)
+5. [Protocol](#5-protocol)
+6. [What it protects against, and what not](#6-what-it-protects-against-and-what-not)
+7. [Measurements](#7-measurements)
+8. [Source code](#8-source-code)
+9. [Inspiration and licences](#9-inspiration-and-licences)
+
+## 1. Overview
+
+```text
+ application          kanade-client                         kanade-server          target
+ ───────────          ─────────────                         ─────────────          ──────
+   SOCKS5   ───────►  libcronet  ═══ HTTP/3 CONNECT ═════►  tunnel   ───── TCP ───►
+   or a forward       (Chromium's                           fallback ───── HTTP ──► website
+                       network stack)
+```
+
+The client does not imitate a browser's HTTP/3. It loads libcronet, which is Chromium's network stack as a library, and asks it for one CONNECT tunnel per TCP connection. TLS, QUIC, congestion control and connection reuse are Chromium's.
+
+The server is an ordinary HTTP/3 server. To a request with a valid user name and password it is a proxy; to anything else it is the website behind it.
+
+The first bytes of a tunnel are padded, because the sizes of a TLS handshake inside another TLS connection are easy to recognize.
+
+### Loss
+
+A QUIC client in the style of a browser uploads slowly when packets get lost for reasons other than congestion. kanade has two answers and always uses exactly one:
+
+- **`b2on`** (default). The client asks its own QUIC stack for the `B2ON` connection option: BBRv2, which does not take every loss for congestion. Nothing about it is visible to the server or needs its support, and it adds no traffic.
+- **`recovery`**. Each side describes the packets it sends to the other over a second HTTP/3 connection. When packets are reported lost, the sender adds repairs, and the receiver rebuilds the missing packets and hands them to its QUIC stack as if they had arrived. The proxy connection is untouched: if the second connection fails, tunnels continue without it. In this mode the client does not ask for `B2ON`.
+
+**Use `b2on` unless you want to experiment.** [Section 7](#7-measurements) shows why.
+
+Downloads depend on the server's congestion control, whatever the client chooses.
+
+## 2. Running the server
+
+```sh
+kanade-server --config server.toml   # run
+kanade-server --config server.toml --check   # only check the file and certificate
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `listen` | `"[::]:443"` | UDP address. `[::]` includes IPv4. |
+| `congestion` | `"bbr"` | Congestion control for what the server sends: `"bbr"` or `"cubic"`. |
+| `allow_private_targets` | `false` | Let users reach loopback, private and reserved addresses. The check applies to resolved addresses. |
+| `tls.certificate`, `tls.key` | required | PEM files, relative to the configuration file. |
+| `users[].name`, `users[].password` | required | At least one user. Names must not contain a colon. |
+| `fallback.upstream` | none | `host:port` of a plain HTTP/1.1 server. Without it, visitors get an empty 404. |
+
+Unknown keys are errors. `RUST_LOG=debug` shows why individual requests fail; it also shows the targets users connect to.
+
+**Certificate.** Any tool that writes PEM files will do. On Unix, send the server `SIGHUP` after a renewal. Existing connections stay, and if the new files are unusable the server keeps the old certificate.
+
+**TCP 443.** The server only speaks HTTP/3, over UDP. A site that answers on UDP 443 and not on TCP 443 is unusual. Run a normal web server for the same name on TCP 443, let it send `Alt-Svc: h3=":443"; ma=86400`, and use the same content as the fallback.
+
+**Fallback.** Requests go to `fallback.upstream` with the original path, headers and body, plus `X-Forwarded-For` and `X-Forwarded-Proto: https`. Connection-specific headers are removed. A CONNECT request without valid credentials gets a 405, as from a web server that does not know the method.
+
+**Privileges.** Port 443 needs root or `CAP_NET_BIND_SERVICE`. Nothing else does; prefer the capability.
+
+**Socket buffers.** The server asks for 4 MiB each way. On Linux, `net.core.rmem_max` and `net.core.wmem_max` limit what it gets.
+
+## 3. libcronet
+
+The client needs a shared library with Cronet's C API **and** two extensions of the naiveproxy forks: the request headers `-connect-authority` and `-force-quic`. A libcronet from the Chromium project itself does not have them.
+
+- **Linux and Windows:** the releases of [SagerNet/cronet-go](https://github.com/SagerNet/cronet-go/releases) contain `libcronet-linux-*.so` and `libcronet-windows-*.dll`.
+- **macOS and others:** build it from the `cronet-go` branch of [SagerNet/naiveproxy](https://github.com/SagerNet/naiveproxy).
+
+libcronet has its own licences, those of Chromium and its dependencies. Load only a file you trust: it runs inside the client.
+
+## 4. Running the client
+
+```sh
+kanade-client --config client.toml
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `server.name` | required | Domain name in the server's certificate. |
+| `server.port` | `443` | |
+| `server.ip` | resolve the name | Address to connect to. |
+| `server.username`, `server.password` | required | |
+| `server.ca` | the system's or Chromium's | PEM file with the only roots to trust. Needs a libcronet with `Cronet_CreateCertVerifierWithRootCerts`. |
+| `transport.loss` | `"b2on"` | `"b2on"` or `"recovery"`; there is no third value. |
+| `cronet.library` | required | Path of the shared library. |
+| `socks5[].listen` | | Address for a SOCKS5 listener. |
+| `socks5[].username`, `socks5[].password` | none | Demand this login. |
+| `forward[].listen`, `forward[].target` | | Carry every connection to `listen` to the TCP address `target`. |
+
+Relative paths are relative to the configuration file. Unknown keys are errors.
+
+SOCKS5 supports CONNECT only: no UDP, no BIND. Applications should send names, not addresses (`socks5h` in curl), or their DNS requests leave the tunnel. The SOCKS5 reply is sent after the server has connected to the target, so failures are reported as such, at the cost of one round trip.
+
+A listener without a login on an address other than loopback lets the whole network use your server. The client warns about it.
+
+## 5. Protocol
+
+Version 1. `kanade-proto` implements all of it without I/O.
+
+### 5.1 Tunnels
+
+A tunnel is an HTTP/3 CONNECT request (RFC 9114, section 4.4):
+
+| Request header | Value |
+|---|---|
+| `:method`, `:authority` | `CONNECT`, `host:port` |
+| `proxy-authorization` | `Basic ` + base64(`name:password`) |
+| `padding` | 16 to 32 characters that header compression cannot shorten |
+| `padding-type-request` | `1, 0`: padding if possible, else none |
+
+A 200 response opens the tunnel. `padding-type-reply: 1` (or, from older servers, the mere presence of `padding`) turns padding on for both directions. This is NaiveProxy's protocol; either end works with NaiveProxy software that speaks HTTP/3.
+
+### 5.2 Padding
+
+The first eight frames in each direction look like this. After them, the stream is raw.
+
+```text
+ payload length (u16) | padding length (u8) | payload | zeros
+```
+
+- A client frame with fewer than 100 payload bytes has 255 − *length* to 255 bytes of padding, chosen at random. All other frames have 0 to 255.
+- A client frame with 201 to 1023 payload bytes, the size of a TLS ClientHello, is written in pieces of 100 to 200 bytes.
+
+A stream that ends inside one of these frames was cut and is an error.
+
+### 5.3 Pairing
+
+Only in `recovery` mode. *A* is the proxy connection, *B* the second connection of the same user.
+
+```text
+ on A:  CONNECT pair.kanade.invalid:443      proxy-authorization, kanade-version: 1
+        200                                  kanade-version: 1
+                                             kanade-token:  64 hex digits, secret
+                                             kanade-flow:   connection ID, hex
+ on B:  CONNECT join.kanade.invalid:443      proxy-authorization, kanade-token
+        200                                  the stream is now the channel
+```
+
+- The names cannot exist (RFC 6761), so a server without recovery fails the first request like any other unreachable target. The client then continues without recovery and asks again later.
+- `kanade-flow` is the connection ID in the packets the client sends on A. The client uses it to find A among its own connections.
+- A token is valid for ten seconds, once, and only for the user it was given to.
+- The first eight bytes of the token are the channel's **epoch**.
+- The channel is not padded.
+
+### 5.4 Channel
+
+The channel carries records in both directions. All integers are big-endian.
+
+```text
+ 0        2      3      4           5       6             14             22
+ +--------+------+------+-----------+-------+-------------+--------------+-- - -
+ | length | ver  | type | direction | 0     | epoch (u64) | number (u64) | body
+ | (u16)  | = 1  |      |           |       |             |              |
+ +--------+------+------+-----------+-------+-------------+--------------+-- - -
+```
+
+`length` counts what follows it, 20 to 4094 bytes; any other value means that the position in the stream is lost, and the channel must be closed. `direction` says which way the described packets travel: 0 to the server, 1 to the client. Records with an unknown version, type or epoch are skipped.
+
+| Type | Body | Sent by |
+|---|---|---|
+| 1, generation | `k` (u8), 0 (u8), symbol length *S* (u16), `k` tags of 16 bytes | the packets' sender |
+| 2, repair | `k` (u8), 0 (u8), *S* (u16), `k` coefficients, *S* bytes | the packets' sender |
+| 3, report | seven u32: window ms, delay ms, expected, arrived, missing, late, rebuilt | the packets' receiver |
+
+**Packets.** Only UDP datagrams of 32 to 1500 bytes that begin with a short header are protected. A datagram's **tag** is its last 16 bytes, which belong to an authentication tag and are therefore unique in practice.
+
+**Generations.** The sender groups consecutive datagrams, at most 8 and at most 8 ms apart from the first, and sends one generation record per group. Numbers start at 1 and never repeat within an epoch.
+
+**Symbols.** Each datagram becomes a symbol: its length (u16), its bytes, and zeros up to *S*, which is 2 + the longest datagram of the generation.
+
+**Repairs.** A repair is Σ cᵢ · symbolᵢ in GF(256) with the polynomial x⁸ + x⁴ + x³ + x² + 1 (0x11D). The coefficients are random, not all zero, and travel in the record. Any *k* independent symbols and repairs give back all *k* datagrams. A receiver must check that a rebuilt datagram has the announced tag and a short header, and must not count it as arrived.
+
+**Reports.** 50 ms after a generation was described, the receiver counts which of its datagrams arrived. It reports every 200 ms while there is something to report. Datagrams that arrive after having been counted as missing are `late`. `expected` = `arrived` + `missing`.
+
+**Redundancy.** Repairs are only sent while the peer reports loss. With loss *p* over the last second, the sender adds 1.25 · *p* / (1 − *p*) repairs per datagram, at most 0.75. Three reports in a row without loss, or one second without reports, end it.
+
+**Queues.** Reports go first, then generations, then repairs. A repair that could not be sent for 20 ms is dropped: by then QUIC has probably retransmitted. The values in the last three paragraphs are choices of this implementation; a peer must not rely on them.
+
+### 5.5 Test vectors
+
+Records, with the length prefix:
+
+```text
+generation, to the server, epoch 0x0102030405060708, number 9, S = 40,
+tags 16 × aa and 16 × bb:
+  0038 01 01 00 00 0102030405060708 0000000000000009 02 00 0028
+  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+
+repair, to the client, epoch 5, number 6, S = 34, coefficients 0 and 7,
+34 × cc:
+  003c 01 02 01 00 0000000000000005 0000000000000006 02 00 0022 00 07
+  cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+
+report, about packets to the server, epoch 5, number 7, window 200 ms,
+delay 50 ms, 80 expected, 72 arrived, 8 missing, 1 late, 6 rebuilt:
+  0030 01 03 00 00 0000000000000005 0000000000000007
+  000000c8 00000032 00000050 00000048 00000008 00000001 00000006
+```
+
+The tests in `crates/kanade-proto` check the same bytes.
+
+## 6. What it protects against, and what not
+
+**Protected.** The content of tunnels, their targets and the credentials are inside TLS 1.3 between Chromium and the server. An observer sees a QUIC connection of Chromium's to the server's name and address. Somebody who probes the server without credentials sees the fallback website.
+
+**Not protected.**
+
+- *The server's name.* It is in the TLS handshake in the clear unless the domain uses Encrypted Client Hello.
+- *Traffic analysis.* Padding covers the first eight frames, not the volume or timing of a whole connection.
+- *The server's own fingerprint.* The server's QUIC and HTTP/3 are quinn's and h3's, not those of a common web server, and the 405 for CONNECT may differ from that of the website behind it. Somebody who looks for this server in particular can find signs of it.
+- *`recovery` mode.* Two connections with correlated traffic to the same server are not what a browser does. The mode also relays QUIC over the loopback interface, where any local process can send packets to the server from your address. It cannot read or forge the connection.
+- *Repairs as an attack.* A peer that lies on the channel can only make the other side's QUIC stack receive packets that fail authentication. It can waste traffic and time, but it is an authenticated user or your own server.
+- *You against the server's operator.* They see every target and all traffic that is not encrypted by itself.
+
+Users share one server process, and nothing limits a single user's traffic.
+
+No one has audited this code.
+
+## 7. Measurements
+
+These numbers come from a **prototype** of the protocol, not from the programs in this repository. It had the same record format, another relay and another server. They are small samples on synthetic paths: 15 ms of delay each way and independent random loss in both directions. They say which way to lean, not what your network will do.
+
+*Upload goodput with 10 Mbit/s offered, median of three runs of 15 s:*
+
+| Loss | Neither | `b2on` | Recovery **and** `B2ON` |
+|---:|---:|---:|---:|
+| 0 % | 9.998 | 9.998 | 9.998 |
+| 10 % | 1.501 | 9.974 | 9.976 |
+| 30 % | 0.304 | 9.941 | 9.960 |
+
+Downloads were between 9.92 and 10.00 Mbit/s in every column, as the server's congestion control decides them.
+
+*Round trips of 200-byte messages at 10 % loss:* the 99th percentile was 176.5 ms with `b2on` and 167.6 ms with both together.
+
+*Cost of adding recovery to `B2ON`:* 21 % more bytes on the wire for uploads at 10 % loss, 96 % more at 30 %.
+
+**`recovery` alone**, which is what `loss = "recovery"` selects, was measured separately, on a real path with 10 % of the packets dropped on purpose: about 0.5 Mbit/s of 10 Mbit/s offered for uploads, no better than without recovery. Rebuilt packets arrive, but the default congestion control still sees too much loss and slows down.
+
+So `b2on` is responsible for nearly all of the gain, and it is the default. Not measured: fairness of `B2ON` towards other traffic, higher rates, bursts of loss, and reordering.
+
+## 8. Source code
+
+| Crate | Contents | I/O |
+|---|---|---|
+| `kanade-proto` | Padding, credentials, targets, SOCKS5, pairing, recovery | none: no sockets, clock, threads or random generator; time and randomness are arguments |
+| `kanade-link` | A recovery engine behind a lock, with a clock and a wake-up | clock only |
+| `kanade-client` | Cronet binding, relay, supervisor, listeners | all |
+| `kanade-server` | QUIC, HTTP/3, tunnels, fallback | all |
+
+An implementation of your own needs `kanade-proto` and, for recovery, a way to see the UDP datagrams of a QUIC connection and to add some. The server does it with a socket wrapper for quinn (`crates/kanade-server/src/tap.rs`). Chromium has no such hook, so the client puts a UDP relay on the loopback interface in between (`crates/kanade-client/src/relay.rs`) and points Chromium at it with a host resolver rule. TLS still runs from Chromium to the server; the relay handles only encrypted packets.
+
+`cargo test --workspace` needs neither libcronet nor a network: the end-to-end tests replace Chromium with quinn and drop packets on purpose.
+
+## 9. Inspiration and licences
+
+**[NaiveProxy](https://github.com/klzgrad/naiveproxy)** by klzgrad showed that the best way to look like a browser is to be one, and that a few padded frames hide the most telling sizes. kanade takes over the design (Chromium's stack on the client, a real web server, CONNECT tunnels) and the padding protocol. The code here is new, except that `crates/kanade-client/src/cronet/ffi.rs` follows the declarations in Chromium's public C headers. NaiveProxy and Chromium are under a [BSD 3-Clause licence](../licenses/naiveproxy-BSD-3-Clause.txt).
+
+**[tsubasa](https://github.com/AFK-in-RL/tsubasa)** by AFK-in-RL showed how much random linear codes at the packet level help on lossy paths. kanade takes over that idea and nothing else: tsubasa protects its own UDP protocol from within, kanade repairs an unmodified QUIC connection from outside. No tsubasa source code was used or read for this. tsubasa is under the [PolyForm Noncommercial License 1.0.0](../licenses/tsubasa-PolyForm-Noncommercial-1.0.0.txt); its text is kept here in acknowledgement, and it does not cover kanade's code.
+
+kanade is under the [GNU Affero General Public License, version 3](../LICENSE). The declaration in the same file is a moral one, and because it asks for more than the licence does, the project is not OSI-compatible.

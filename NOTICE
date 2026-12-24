@@ -1,0 +1,24 @@
+kanade
+Copyright (C) 2026 The kanade authors
+
+Licensed under the GNU Affero General Public License, version 3. See LICENSE,
+which also contains the project's declaration.
+
+This project was inspired by, and keeps the licences of:
+
+NaiveProxy (https://github.com/klzgrad/naiveproxy)
+  Copyright 2015 The Chromium Authors. All rights reserved.
+  BSD 3-Clause, see licenses/naiveproxy-BSD-3-Clause.txt.
+  Source of the overall design and of the padding protocol, which is
+  implemented anew in crates/kanade-proto/src/padding.rs. The declarations in
+  crates/kanade-client/src/cronet/ffi.rs follow Chromium's public C headers,
+  which are under the same licence.
+
+tsubasa (https://github.com/AFK-in-RL/tsubasa)
+  PolyForm Noncommercial 1.0.0, see
+  licenses/tsubasa-PolyForm-Noncommercial-1.0.0.txt.
+  Source of the idea of rebuilding lost packets with random linear codes. No
+  tsubasa code is included.
+
+libcronet is not part of this project. The client loads a copy that the user
+provides, under the licences of Chromium and its dependencies.

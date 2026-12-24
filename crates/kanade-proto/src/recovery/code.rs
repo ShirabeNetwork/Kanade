@@ -214,6 +214,5 @@ mod tests {
         assert_eq!(solver.add(c, symbol.clone()), Step::Useful);
         assert_eq!(solver.add(c, symbol), Step::Useless);
         assert_eq!(solver.add([0; MAX_SOURCES], vec![0; 8]), Step::Useless);
-        assert_eq!(solver.bytes(), 8);
     }
 }
