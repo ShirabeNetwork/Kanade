@@ -1,0 +1,386 @@
+//! Connections and requests.
+
+use std::future::Future;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use bytes::{Buf, Bytes};
+use h3::error::Code;
+use http::header::{HeaderMap, HeaderValue, PROXY_AUTHORIZATION};
+use http::{Method, Request, Response, StatusCode};
+use kanade_link::{Link, random};
+use kanade_proto::basic::Credentials;
+use kanade_proto::pairing::{self, Token, Tokens};
+use kanade_proto::recovery::Role;
+use kanade_proto::{padding, target::Target};
+use quinn::congestion::{BbrConfig, ControllerFactory, CubicConfig};
+use quinn::crypto::rustls::QuicServerConfig;
+use quinn::{
+    Endpoint, EndpointConfig, IdleTimeout, RandomConnectionIdGenerator, Runtime, TokioRuntime,
+    TransportConfig, VarInt,
+};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use socket2::{Domain, Protocol, Socket, Type};
+
+use crate::config::{Config, Congestion, Tls};
+use crate::fallback;
+use crate::tap::{CID_LEN, Tap};
+use crate::tunnel::{self, RecvStream, SendStream};
+
+/// Tunnels per connection. A client opens one connection for all of them.
+const MAX_STREAMS: u32 = 512;
+/// Data in flight per tunnel and per connection: 200 ms at 320 Mbit/s and
+/// 1.3 Gbit/s.
+const STREAM_WINDOW: u32 = 8 << 20;
+const CONNECTION_WINDOW: u32 = 32 << 20;
+const IDLE_TIMEOUT_MS: u32 = 60_000;
+const SOCKET_BUFFER: usize = 4 << 20;
+/// How often a recovery channel checks that its connection's client has not
+/// moved to another address.
+const ADDRESS_CHECK: Duration = Duration::from_secs(1);
+
+struct Shared {
+    users: Vec<Credentials>,
+    fallback: Option<String>,
+    allow_private: bool,
+    tap: Arc<Tap>,
+    tokens: Mutex<Tokens<quinn::Connection>>,
+}
+
+/// A bound server.
+pub struct Server {
+    endpoint: Endpoint,
+    shared: Arc<Shared>,
+    tls: Tls,
+    congestion: Congestion,
+}
+
+impl std::fmt::Debug for Server {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Server")
+            .field("endpoint", &self.endpoint)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Server {
+    /// Load the certificate and bind the socket. Needs a tokio runtime.
+    pub fn bind(config: Config) -> Result<Self> {
+        let server_config = server_config(&config.tls, config.congestion)?;
+        let runtime = Arc::new(TokioRuntime);
+        let socket = udp_socket(config.listen)
+            .with_context(|| format!("cannot listen on {}", config.listen))?;
+        let tap = Arc::new(Tap::new(runtime.wrap_udp_socket(socket)?));
+        let mut endpoint_config = EndpointConfig::default();
+        endpoint_config.cid_generator(|| Box::new(RandomConnectionIdGenerator::new(CID_LEN)));
+        let endpoint = Endpoint::new_with_abstract_socket(
+            endpoint_config,
+            Some(server_config),
+            Arc::clone(&tap) as _,
+            runtime,
+        )?;
+        let shared = Shared {
+            users: config.credentials()?,
+            fallback: config.fallback.upstream,
+            allow_private: config.allow_private_targets,
+            tap,
+            tokens: Mutex::default(),
+        };
+        Ok(Self {
+            endpoint,
+            shared: Arc::new(shared),
+            tls: config.tls,
+            congestion: config.congestion,
+        })
+    }
+
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.endpoint.local_addr()
+    }
+
+    /// Read the certificate again, for connections from now on.
+    pub fn reload_certificate(&self) -> Result<()> {
+        let config = server_config(&self.tls, self.congestion)?;
+        self.endpoint.set_server_config(Some(config));
+        Ok(())
+    }
+
+    /// Serve until [`close`](Self::close).
+    pub async fn run(&self) {
+        while let Some(incoming) = self.endpoint.accept().await {
+            let shared = Arc::clone(&self.shared);
+            tokio::spawn(async move {
+                let client = incoming.remote_address();
+                if let Err(e) = connection(shared, incoming).await {
+                    tracing::debug!("connection from {client}: {e:#}");
+                }
+            });
+        }
+    }
+
+    /// Close every connection and wait for the clients to be told.
+    pub async fn close(&self) {
+        let code = VarInt::try_from(Code::H3_NO_ERROR.value()).unwrap_or_default();
+        self.endpoint.close(code, b"");
+        self.endpoint.wait_idle().await;
+    }
+}
+
+fn udp_socket(listen: SocketAddr) -> Result<std::net::UdpSocket> {
+    let socket = Socket::new(
+        Domain::for_address(listen),
+        Type::DGRAM,
+        Some(Protocol::UDP),
+    )?;
+    if listen.is_ipv6() {
+        // "[::]" means every address, on every system.
+        socket.set_only_v6(false)?;
+    }
+    // Best effort: the system may allow less.
+    let _ = socket.set_recv_buffer_size(SOCKET_BUFFER);
+    let _ = socket.set_send_buffer_size(SOCKET_BUFFER);
+    socket.bind(&listen.into())?;
+    Ok(socket.into())
+}
+
+fn server_config(tls: &Tls, congestion: Congestion) -> Result<quinn::ServerConfig> {
+    let certificates = CertificateDer::pem_file_iter(&tls.certificate)
+        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+        .with_context(|| format!("certificate {}", tls.certificate.display()))?;
+    let key = PrivateKeyDer::from_pem_file(&tls.key)
+        .with_context(|| format!("key {}", tls.key.display()))?;
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_no_client_auth()
+        .with_single_cert(certificates, key)
+        .context("certificate and key do not fit")?;
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+
+    let mut transport = TransportConfig::default();
+    transport
+        .max_concurrent_bidi_streams(MAX_STREAMS.into())
+        .stream_receive_window(STREAM_WINDOW.into())
+        .receive_window(CONNECTION_WINDOW.into())
+        .send_window(CONNECTION_WINDOW.into())
+        .max_idle_timeout(Some(IdleTimeout::from(VarInt::from_u32(IDLE_TIMEOUT_MS))))
+        .congestion_controller_factory(match congestion {
+            Congestion::Bbr => {
+                Arc::new(BbrConfig::default()) as Arc<dyn ControllerFactory + Send + Sync>
+            }
+            Congestion::Cubic => Arc::new(CubicConfig::default()),
+        });
+    let mut config = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
+    config.transport_config(Arc::new(transport));
+    Ok(config)
+}
+
+async fn connection(shared: Arc<Shared>, incoming: quinn::Incoming) -> Result<()> {
+    let quic = incoming.await?;
+    let mut http = h3::server::builder()
+        .build::<_, Bytes>(h3_quinn::Connection::new(quic.clone()))
+        .await?;
+    while let Some(resolver) = http.accept().await? {
+        let shared = Arc::clone(&shared);
+        let quic = quic.clone();
+        tokio::spawn(async move {
+            let done = async {
+                let (request, stream) = resolver.resolve_request().await?;
+                let (mut send, recv) = stream.split();
+                let result = shared.request(&quic, request, &mut send, recv).await;
+                if result.is_err() {
+                    // Dropping the stream would look like a normal end.
+                    send.stop_stream(Code::H3_CONNECT_ERROR);
+                }
+                result
+            };
+            if let Err(e) = done.await {
+                tracing::debug!("request from {}: {e:#}", quic.remote_address());
+            }
+        });
+    }
+    Ok(())
+}
+
+fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name)?.to_str().ok()
+}
+
+impl Shared {
+    /// The user a request comes from. Looks at all of them, so that the time
+    /// it takes does not tell which names exist.
+    fn authenticate(&self, headers: &HeaderMap) -> Option<usize> {
+        let given = headers.get(PROXY_AUTHORIZATION)?.as_bytes();
+        let users = self.users.iter().enumerate();
+        users.fold(
+            None,
+            |found, (i, user)| {
+                if user.accepts(given) { Some(i) } else { found }
+            },
+        )
+    }
+
+    async fn request(
+        &self,
+        quic: &quinn::Connection,
+        request: Request<()>,
+        send: &mut SendStream,
+        recv: RecvStream,
+    ) -> Result<()> {
+        if request.method() != Method::CONNECT {
+            let client = quic.remote_address().ip();
+            return match &self.fallback {
+                Some(upstream) => fallback::forward(upstream, client, request, send, recv).await,
+                None => fallback::refuse(send, StatusCode::NOT_FOUND).await,
+            };
+        }
+        let headers = request.headers();
+        let Some(user) = self.authenticate(headers) else {
+            // What a web server that knows no CONNECT says.
+            return fallback::refuse(send, StatusCode::METHOD_NOT_ALLOWED).await;
+        };
+        let authority = request.uri().authority().map_or("", |a| a.as_str());
+        match authority {
+            pairing::PAIR_AUTHORITY => self.pair(quic, user, headers, send).await,
+            pairing::JOIN_AUTHORITY => self.join(user, headers, send, recv).await,
+            _ => match authority.parse() {
+                Ok(target) => self.tunnel(&target, headers, send, recv).await,
+                Err(_) => fallback::refuse(send, StatusCode::BAD_REQUEST).await,
+            },
+        }
+    }
+
+    async fn tunnel(
+        &self,
+        target: &Target,
+        headers: &HeaderMap,
+        send: &mut SendStream,
+        mut recv: RecvStream,
+    ) -> Result<()> {
+        let tcp = match tunnel::connect(target, self.allow_private).await {
+            Ok(tcp) => tcp,
+            Err(e) => {
+                tracing::debug!("{target}: {e:#}");
+                return fallback::refuse(send, StatusCode::BAD_GATEWAY).await;
+            }
+        };
+        let padded = padding::choose(
+            header(headers, padding::REQUEST_HEADER),
+            headers.contains_key(padding::PADDING_HEADER),
+        );
+        let mut response = Response::builder();
+        if padded {
+            response = response
+                .header(padding::PADDING_HEADER, padding::header_value(random()))
+                .header(padding::REPLY_HEADER, "1");
+        }
+        send.send_response(response.body(())?).await?;
+        let result = tunnel::run(send, &mut recv, tcp, padded).await;
+        if result.is_err() {
+            recv.stop_sending(Code::H3_CONNECT_ERROR);
+        }
+        result
+    }
+
+    /// Offer recovery for the connection this request came on.
+    async fn pair(
+        &self,
+        quic: &quinn::Connection,
+        user: usize,
+        headers: &HeaderMap,
+        send: &mut SendStream,
+    ) -> Result<()> {
+        let flow = self.tap.flow(quic.remote_address());
+        let (Some(pairing::VERSION), Some(flow)) = (header(headers, pairing::VERSION_HEADER), flow)
+        else {
+            return fallback::refuse(send, StatusCode::NOT_IMPLEMENTED).await;
+        };
+        let token = Token::new(random());
+        self.tokens
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .issue(token, user, quic.clone(), Instant::now());
+        let mut secret = HeaderValue::try_from(token.to_hex())?;
+        secret.set_sensitive(true);
+        let response = Response::builder()
+            .header(pairing::VERSION_HEADER, pairing::VERSION)
+            .header(pairing::TOKEN_HEADER, secret)
+            .header(pairing::FLOW_HEADER, flow.to_hex())
+            .body(())?;
+        send.send_response(response).await?;
+        send.finish().await?;
+        Ok(())
+    }
+
+    /// Turn this stream into the recovery channel of another connection.
+    async fn join(
+        &self,
+        user: usize,
+        headers: &HeaderMap,
+        send: &mut SendStream,
+        mut recv: RecvStream,
+    ) -> Result<()> {
+        let token = header(headers, pairing::TOKEN_HEADER).and_then(Token::parse);
+        let proxy = token.and_then(|token| {
+            let mut tokens = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
+            Some((token, tokens.redeem(&token, user, Instant::now())?))
+        });
+        let Some((token, proxy)) = proxy else {
+            return fallback::refuse(send, StatusCode::FORBIDDEN).await;
+        };
+        let client = proxy.remote_address();
+        let link = Arc::new(Link::new(Role::Server));
+        let attached = self.tap.attach(client, Arc::clone(&link));
+        link.start(token.epoch());
+        send.send_response(Response::new(())).await?;
+        tracing::debug!("recovery for {client} is up");
+        let result = tokio::select! {
+            r = self.read_channel(&link, client, &mut recv) => r,
+            r = write_channel(&link, send) => r,
+            () = until(|| proxy.close_reason().is_some()) => Ok(()),
+            () = until(|| proxy.remote_address() != client) => Ok(()),
+        };
+        tracing::debug!("recovery for {client} is down: {:?}", link.stats());
+        drop(attached);
+        recv.stop_sending(Code::H3_NO_ERROR);
+        result?;
+        send.finish().await?;
+        Ok(())
+    }
+
+    async fn read_channel(
+        &self,
+        link: &Link,
+        client: SocketAddr,
+        recv: &mut RecvStream,
+    ) -> Result<()> {
+        while let Some(mut data) = recv.recv_data().await? {
+            while data.has_remaining() {
+                let chunk = data.chunk();
+                let len = chunk.len();
+                self.tap.inject(client, link.read(chunk)?);
+                data.advance(len);
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn write_channel(link: &Link, send: &mut SendStream) -> Result<()> {
+    loop {
+        let records = link.next_write().await;
+        send.send_data(records.into()).await?;
+    }
+}
+
+/// Look every now and then.
+fn until(condition: impl Fn() -> bool) -> impl Future<Output = ()> {
+    async move {
+        while !condition() {
+            tokio::time::sleep(ADDRESS_CHECK).await;
+        }
+    }
+}

@@ -1,0 +1,27 @@
+[package]
+name = "kanade-client"
+description = "Minimal kanade command line client: SOCKS5 in, HTTP/3 CONNECT out through libcronet"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+kanade-link.workspace = true
+kanade-proto.workspace = true
+anyhow.workspace = true
+bytes.workspace = true
+clap.workspace = true
+getrandom.workspace = true
+libloading.workspace = true
+quinn-udp.workspace = true
+serde.workspace = true
+socket2.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

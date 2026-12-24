@@ -1,0 +1,15 @@
+[package]
+name = "kanade-proto"
+description = "Sans-IO protocol core of kanade: loss recovery, session pairing, tunnel padding, SOCKS5"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# No runtime dependencies on purpose: this crate has no sockets, no clock and
+# no random number generator. Callers pass time and entropy in.
+[dependencies]
+
+[lints]
+workspace = true

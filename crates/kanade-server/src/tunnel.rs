@@ -1,0 +1,123 @@
+//! One CONNECT tunnel between an HTTP/3 stream and a TCP connection.
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use anyhow::{Context, Result, ensure};
+use bytes::{Buf, Bytes, BytesMut};
+use h3::server::RequestStream;
+use kanade_link::random;
+use kanade_proto::padding::{Padder, Unpadder, Writer};
+use kanade_proto::target::{Host, Target, is_public};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::time::timeout;
+
+pub type SendStream = RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
+pub type RecvStream = RequestStream<h3_quinn::RecvStream, Bytes>;
+
+/// For all addresses of a target together.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const READ_SIZE: usize = 64 * 1024;
+
+/// Open the TCP side. Private targets are refused after name resolution,
+/// on the very addresses that are then used.
+pub async fn connect(target: &Target, allow_private: bool) -> Result<TcpStream> {
+    let addresses: Vec<SocketAddr> = match &target.host {
+        Host::Ip(ip) => vec![(*ip, target.port).into()],
+        Host::Name(name) => tokio::net::lookup_host((name.as_str(), target.port))
+            .await
+            .context("name resolution failed")?
+            .collect(),
+    };
+    let allowed: Vec<_> = addresses
+        .into_iter()
+        .filter(|a| allow_private || is_public(a.ip()))
+        .collect();
+    ensure!(!allowed.is_empty(), "no address this server may connect to");
+    let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(&allowed[..]))
+        .await
+        .context("timed out")??;
+    tcp.set_nodelay(true)?;
+    Ok(tcp)
+}
+
+/// Copy both ways until both directions have ended or one has failed.
+pub async fn run(
+    send: &mut SendStream,
+    recv: &mut RecvStream,
+    tcp: TcpStream,
+    padded: bool,
+) -> Result<()> {
+    let (mut from_target, mut to_target) = tcp.into_split();
+    tokio::try_join!(
+        upload(recv, &mut to_target, padded.then(Unpadder::default)),
+        download(
+            &mut from_target,
+            send,
+            padded.then(|| Padder::new(Writer::Server))
+        ),
+    )?;
+    Ok(())
+}
+
+async fn upload(
+    recv: &mut RecvStream,
+    target: &mut OwnedWriteHalf,
+    mut unpadder: Option<Unpadder>,
+) -> Result<()> {
+    while let Some(mut data) = recv.recv_data().await? {
+        while data.has_remaining() {
+            let chunk = data.chunk();
+            let len = chunk.len();
+            match unpadder.as_mut().filter(|u| !u.is_done()) {
+                Some(unpadder) => {
+                    let mut chunk = chunk.to_vec();
+                    let kept = unpadder.strip(&mut chunk);
+                    target.write_all(&chunk[..kept]).await?;
+                }
+                None => target.write_all(chunk).await?,
+            }
+            data.advance(len);
+        }
+    }
+    ensure!(
+        unpadder.is_none_or(|u| u.at_boundary()),
+        "the stream ended inside a padding frame"
+    );
+    // A target that has already closed does not need to hear it.
+    let _ = target.shutdown().await;
+    Ok(())
+}
+
+async fn download(
+    target: &mut OwnedReadHalf,
+    send: &mut SendStream,
+    mut padder: Option<Padder>,
+) -> Result<()> {
+    let mut buf = BytesMut::new();
+    loop {
+        buf.reserve(READ_SIZE);
+        if target.read_buf(&mut buf).await? == 0 {
+            break;
+        }
+        let data = match padder.as_mut().filter(|p| !p.is_done()) {
+            Some(padder) => {
+                let mut framed = Vec::with_capacity(buf.len() + 512);
+                while !buf.is_empty() && !padder.is_done() {
+                    let [entropy] = random();
+                    let taken = padder.frame(&buf, entropy, &mut framed);
+                    buf.advance(taken);
+                }
+                framed.extend_from_slice(&buf);
+                buf.clear();
+                framed.into()
+            }
+            None => buf.split().freeze(),
+        };
+        send.send_data(data).await?;
+    }
+    send.finish().await?;
+    Ok(())
+}

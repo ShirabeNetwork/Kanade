@@ -1,0 +1,25 @@
+# kanade-server --config server.toml
+
+# UDP address to accept HTTP/3 on. "[::]" covers IPv4 and IPv6.
+listen = "[::]:443"
+
+# Congestion control for what the server sends: "bbr" or "cubic".
+congestion = "bbr"
+
+# Let users reach loopback, private and reserved addresses through the server.
+allow_private_targets = false
+
+# PEM files, relative to this file. Obtain and renew them with another tool
+# and send the server SIGHUP afterwards.
+[tls]
+certificate = "fullchain.pem"
+key = "privkey.pem"
+
+[[users]]
+name = "alice"
+password = "replace me with something long and random"
+
+# A plain HTTP/1.1 server that answers everybody who is not a user.
+# Without it, they get an empty 404.
+[fallback]
+upstream = "127.0.0.1:8080"
