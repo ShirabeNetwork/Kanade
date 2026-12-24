@@ -4,8 +4,8 @@
 #
 #   scripts/interop.sh <libcronet.so> [directory of the programs]
 #
-# Linux only. Needs root for a network namespace, and curl, openssl and
-# python3. Leaves nothing behind.
+# Linux only. Needs root for a network namespace, and curl, ethtool,
+# iptables, openssl and python3. Leaves nothing behind.
 set -euo pipefail
 
 library=$(realpath "$1")
@@ -13,11 +13,13 @@ programs=$(realpath "${2:-target/debug}")
 name=proxy.example.org
 ns=kanade-interop-$$
 work=$(mktemp -d)
+loses=(-i kan0 -p udp -m statistic --mode random --probability 0.03 -j DROP)
 
 cleanup() {
     kill $(jobs -p) 2>/dev/null || true
     ip netns pids "$ns" 2>/dev/null | xargs -r kill 2>/dev/null || true
     ip netns del "$ns" 2>/dev/null || true
+    iptables -D INPUT "${loses[@]}" 2>/dev/null || true
     rm -rf "$work"
 }
 trap cleanup EXIT
@@ -36,8 +38,14 @@ ip link set kan0 up
 ip -n "$ns" addr add 192.0.2.2/30 dev kan1
 ip -n "$ns" link set kan1 up
 ip -n "$ns" link set lo up
-tc qdisc add dev kan0 root netem delay 10ms loss 3% limit 10000
-tc -n "$ns" qdisc add dev kan1 root netem delay 10ms loss 3% limit 10000
+tc qdisc add dev kan0 root netem delay 10ms limit 10000
+tc -n "$ns" qdisc add dev kan1 root netem delay 10ms limit 10000
+# Lose single packets on arrival. In the queue above, a batch that the sender
+# passed to the kernel at once would get lost as a whole.
+ethtool -K kan0 tx-udp-segmentation off gro off
+ip netns exec "$ns" ethtool -K kan1 tx-udp-segmentation off gro off
+iptables -I INPUT "${loses[@]}"
+ip netns exec "$ns" iptables -I INPUT -i kan1 "${loses[@]:2}"
 
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 \
     -subj "/CN=kanade interop root" -keyout ca.key -out ca.pem 2>/dev/null

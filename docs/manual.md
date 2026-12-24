@@ -72,6 +72,8 @@ The client needs a shared library with Cronet's C API **and** two extensions of 
 - **Linux and Windows:** the releases of [SagerNet/cronet-go](https://github.com/SagerNet/cronet-go/releases) contain `libcronet-linux-*.so` and `libcronet-windows-*.dll`.
 - **macOS and others:** build it from the `cronet-go` branch of [SagerNet/naiveproxy](https://github.com/SagerNet/naiveproxy).
 
+Tested so far: `libcronet-linux-amd64.so` of release `v150.0.7871.63-2`, by the `interop` job of this repository's CI, in both modes across a link that loses 3 % of the packets. Windows and macOS have not been tried yet.
+
 libcronet has its own licences, those of Chromium and its dependencies. Load only a file you trust: it runs inside the client.
 
 ## 4. Running the client
@@ -255,7 +257,7 @@ So `b2on` is responsible for nearly all of the gain, and it is the default. Not 
 
 An implementation of your own needs `kanade-proto` and, for recovery, a way to see the UDP datagrams of a QUIC connection and to add some. The server does it with a socket wrapper for quinn (`crates/kanade-server/src/tap.rs`). Chromium has no such hook, so the client puts a UDP relay on the loopback interface in between (`crates/kanade-client/src/relay.rs`) and points Chromium at it with a host resolver rule. TLS still runs from Chromium to the server; the relay handles only encrypted packets.
 
-`cargo test --workspace` needs neither libcronet nor a network: the end-to-end tests replace Chromium with quinn and drop packets on purpose.
+`cargo test --workspace` needs neither libcronet nor a network: the end-to-end tests replace Chromium with quinn and drop packets on purpose. `scripts/interop.sh` runs both programs with a real libcronet.
 
 ## 9. Inspiration and licences
 
