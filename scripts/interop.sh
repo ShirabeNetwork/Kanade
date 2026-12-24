@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# The two programs against each other with a real libcronet, across a path
+# that loses 3 % of the packets each way.
+#
+#   scripts/interop.sh <libcronet.so> [directory of the programs]
+#
+# Linux only. Needs root for a network namespace, and curl, openssl and
+# python3. Leaves nothing behind.
+set -euo pipefail
+
+library=$(realpath "$1")
+programs=$(realpath "${2:-target/debug}")
+name=proxy.example.org
+ns=kanade-interop-$$
+work=$(mktemp -d)
+
+cleanup() {
+    kill $(jobs -p) 2>/dev/null || true
+    ip netns pids "$ns" 2>/dev/null | xargs -r kill 2>/dev/null || true
+    ip netns del "$ns" 2>/dev/null || true
+    rm -rf "$work"
+}
+trap cleanup EXIT
+fail() {
+    echo "FAILED: $*" >&2
+    tail -n 40 "$work"/*.log >&2
+    exit 1
+}
+cd "$work"
+
+# The server and its target live behind a lossy link.
+ip netns add "$ns"
+ip link add kan0 type veth peer name kan1 netns "$ns"
+ip addr add 192.0.2.1/30 dev kan0
+ip link set kan0 up
+ip -n "$ns" addr add 192.0.2.2/30 dev kan1
+ip -n "$ns" link set kan1 up
+ip -n "$ns" link set lo up
+tc qdisc add dev kan0 root netem delay 10ms loss 3% limit 10000
+tc -n "$ns" qdisc add dev kan1 root netem delay 10ms loss 3% limit 10000
+
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 \
+    -subj "/CN=kanade interop root" -keyout ca.key -out ca.pem 2>/dev/null
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+    -subj "/CN=$name" -keyout key.pem -out leaf.csr 2>/dev/null
+openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 \
+    -extfile <(echo "subjectAltName=DNS:$name") -out cert.pem 2>/dev/null
+
+# GET returns the test file, POST the digest of what it got.
+head -c 4000000 /dev/urandom >data
+cat >target.py <<'PY'
+import hashlib, http.server
+class Handler(http.server.BaseHTTPRequestHandler):
+    def reply(self, body):
+        self.send_response(200)
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self):
+        self.reply(open("data", "rb").read())
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["content-length"]))
+        self.reply(hashlib.sha256(body).hexdigest().encode())
+http.server.ThreadingHTTPServer(("127.0.0.1", 8080), Handler).serve_forever()
+PY
+ip netns exec "$ns" python3 target.py >target.log 2>&1 &
+
+password=$(openssl rand -hex 16)
+cat >server.toml <<EOF
+listen = "192.0.2.2:443"
+allow_private_targets = true
+tls = { certificate = "cert.pem", key = "key.pem" }
+users = [{ name = "alice", password = "$password" }]
+fallback = { upstream = "127.0.0.1:8080" }
+EOF
+RUST_LOG=debug ip netns exec "$ns" "$programs/kanade-server" --config server.toml >server.log 2>&1 &
+
+for loss in b2on recovery; do
+    cat >client.toml <<EOF
+server = { name = "$name", ip = "192.0.2.2", username = "alice", password = "$password", ca = "ca.pem" }
+transport = { loss = "$loss" }
+cronet = { library = "$library" }
+socks5 = [{ listen = "127.0.0.1:1080" }]
+forward = [{ listen = "127.0.0.1:1081", target = "127.0.0.1:8080" }]
+EOF
+    RUST_LOG=kanade_client=debug "$programs/kanade-client" --config client.toml >"client-$loss.log" 2>&1 &
+    client=$!
+    want=$(sha256sum <data | cut -d' ' -f1)
+    fetch() { curl -sS --fail --max-time 60 "$@"; }
+    fetch --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:1081/ | cmp - data ||
+        fail "$loss: download through the forward"
+    for round in 1 2 3; do
+        fetch --proxy socks5h://127.0.0.1:1080 http://127.0.0.1:8080/ | cmp - data ||
+            fail "$loss: download $round"
+        got=$(fetch --proxy socks5h://127.0.0.1:1080 --data-binary @data http://127.0.0.1:8080/)
+        [ "$got" = "$want" ] || fail "$loss: upload $round"
+    done
+    if [ "$loss" = recovery ]; then
+        # The channel closes 30 s after the last tunnel and logs its counters.
+        for _ in $(seq 45); do
+            grep -q 'recovery: Stats' client-recovery.log && break
+            sleep 1
+        done
+        grep 'recovery: Stats' client-recovery.log || fail "the recovery channel never ended"
+        grep -Eq 'rebuilt: [1-9]' client-recovery.log || fail "nothing was rebuilt"
+    fi
+    kill "$client"
+    wait "$client" || true
+    echo "$loss: ok"
+done

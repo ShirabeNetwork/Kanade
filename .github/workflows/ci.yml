@@ -50,3 +50,24 @@ jobs:
             target
           key: test-${{ hashFiles('Cargo.lock') }}
       - run: cargo test --workspace --locked
+
+  # The end-to-end tests above use quinn as the client; this uses Chromium.
+  interop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      LIBCRONET: https://github.com/SagerNet/cronet-go/releases/download/v150.0.7871.63-2/libcronet-linux-amd64.so
+      LIBCRONET_SHA256: c3949c6ad64e1d8fcd1e3b1fae4e302b2e553d769665a4bd7576483564c3f026
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: interop-${{ hashFiles('Cargo.lock') }}
+      - run: |
+          curl -sSfL -o "$RUNNER_TEMP/libcronet.so" "$LIBCRONET"
+          echo "$LIBCRONET_SHA256  $RUNNER_TEMP/libcronet.so" | sha256sum --check
+      - run: cargo build --workspace --locked
+      - run: sudo scripts/interop.sh "$RUNNER_TEMP/libcronet.so"
