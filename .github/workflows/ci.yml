@@ -16,12 +16,16 @@ env:
   RUSTFLAGS: -D warnings
 
 jobs:
-  test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest]
-    runs-on: ${{ matrix.os }}
+  fmt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup component add rustfmt
+      - run: cargo fmt --all -- --check
+
+  clippy:
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -30,8 +34,19 @@ jobs:
           path: |
             ~/.cargo/registry
             target
-          key: ${{ matrix.os }}-${{ hashFiles('Cargo.lock') }}
-      - run: rustup component add clippy rustfmt
-      - run: cargo fmt --all -- --check
+          key: clippy-${{ hashFiles('Cargo.lock') }}
+      - run: rustup component add clippy
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: test-${{ hashFiles('Cargo.lock') }}
       - run: cargo test --workspace --locked

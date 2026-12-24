@@ -1,0 +1,284 @@
+//! CONNECT tunnels with padding.
+
+use std::io;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail, ensure};
+use kanade_link::random;
+use kanade_proto::basic::Credentials;
+use kanade_proto::padding::{self, Padder, Unpadder, Writer};
+use kanade_proto::target::Target;
+use socket2::SockRef;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::watch;
+use tokio::time::timeout;
+
+use crate::transport::{Head, Headers, Transport};
+
+/// Longer than the server's own limit, so that its answer arrives.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(20);
+const BUFFER: usize = 64 * 1024;
+
+/// One user on one server.
+#[derive(Debug)]
+pub struct Client<T> {
+    transport: T,
+    credentials: Credentials,
+    open: watch::Sender<usize>,
+}
+
+/// An accepted CONNECT request. Counts as open until dropped.
+#[derive(Debug)]
+pub struct Tunnel<S> {
+    stream: S,
+    padded: bool,
+    _open: Open,
+}
+
+#[derive(Debug)]
+struct Open(watch::Sender<usize>);
+
+impl Open {
+    fn new(count: &watch::Sender<usize>) -> Self {
+        count.send_modify(|n| *n += 1);
+        Self(count.clone())
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
+    }
+}
+
+/// The server answered, but not with a tunnel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Refused(pub u16);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let why = match self.0 {
+            // Web servers answer CONNECT like this, and so does ours unless
+            // it knows the user.
+            404 | 405 => "wrong user name or password, or not a proxy",
+            407 => "wrong user name or password",
+            502 | 504 => "the server cannot reach the target",
+            _ => "refused",
+        };
+        write!(f, "{why} (status {})", self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+impl<T: Transport> Client<T> {
+    pub fn new(transport: T, credentials: Credentials) -> Self {
+        Self {
+            transport,
+            credentials,
+            open: watch::Sender::new(0),
+        }
+    }
+
+    /// The number of tunnels that are open or being opened.
+    pub fn open_tunnels(&self) -> watch::Receiver<usize> {
+        self.open.subscribe()
+    }
+
+    /// An authenticated CONNECT request on the proxy connection.
+    pub(crate) async fn request(
+        &self,
+        authority: &str,
+        headers: Headers,
+    ) -> Result<(Head, T::Stream)> {
+        self.request_on(&self.transport, authority, headers).await
+    }
+
+    /// The same on another connection.
+    pub(crate) async fn request_on(
+        &self,
+        transport: &T,
+        authority: &str,
+        mut headers: Headers,
+    ) -> Result<(Head, T::Stream)> {
+        let credentials = self.credentials.as_header().to_owned();
+        headers.insert(0, ("proxy-authorization", credentials));
+        let answer = timeout(OPEN_TIMEOUT, transport.connect(authority, headers));
+        let (head, stream) = answer.await.context("the server does not answer")??;
+        if head.status != 200 {
+            bail!(Refused(head.status));
+        }
+        Ok((head, stream))
+    }
+
+    pub async fn open(&self, target: &Target) -> Result<Tunnel<T::Stream>> {
+        let open = Open::new(&self.open);
+        let headers = vec![
+            (padding::PADDING_HEADER, padding::header_value(random())),
+            (padding::REQUEST_HEADER, padding::OFFER.to_owned()),
+        ];
+        let (head, stream) = self.request(&target.to_string(), headers).await?;
+        let padded = padding::negotiated(
+            head.header(padding::REPLY_HEADER),
+            head.header(padding::PADDING_HEADER).is_some(),
+        )
+        .context("the server chose an unknown padding type")?;
+        Ok(Tunnel {
+            stream,
+            padded,
+            _open: open,
+        })
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Tunnel<S> {
+    /// Copy both ways until both directions have ended or one has failed.
+    /// `early` came from `local` before the tunnel was open.
+    pub async fn run(self, mut local: TcpStream, early: Vec<u8>) -> Result<()> {
+        let (mut from_server, mut to_server) = tokio::io::split(self.stream);
+        let (mut from_app, mut to_app) = local.split();
+        let result = tokio::try_join!(
+            upload(
+                early,
+                &mut from_app,
+                &mut to_server,
+                self.padded.then(|| Padder::new(Writer::Client)),
+            ),
+            download(
+                &mut from_server,
+                &mut to_app,
+                self.padded.then(Unpadder::default),
+            ),
+        );
+        if result.is_err() {
+            // A plain close would tell the application that it has
+            // everything.
+            let _ = SockRef::from(&local).set_linger(Some(Duration::ZERO));
+        }
+        result.map(|_| ())
+    }
+}
+
+async fn upload(
+    early: Vec<u8>,
+    from: &mut (impl AsyncRead + Unpin),
+    to: &mut (impl AsyncWrite + Unpin),
+    mut padder: Option<Padder>,
+) -> Result<()> {
+    let mut data = early;
+    let mut framed = Vec::new();
+    loop {
+        if data.is_empty() {
+            data.reserve(BUFFER);
+            if from.read_buf(&mut data).await? == 0 {
+                break;
+            }
+        }
+        let mut rest = &data[..];
+        while let Some(padder) = padder.as_mut().filter(|p| !p.is_done() && !rest.is_empty()) {
+            let [entropy] = random();
+            framed.clear();
+            let taken = padder.frame(rest, entropy, &mut framed);
+            rest = &rest[taken..];
+            write_frame(to, padder, taken, &framed).await?;
+        }
+        to.write_all(rest).await?;
+        to.flush().await?;
+        data.clear();
+    }
+    to.shutdown().await?;
+    Ok(())
+}
+
+async fn write_frame(
+    to: &mut (impl AsyncWrite + Unpin),
+    padder: &Padder,
+    payload: usize,
+    mut frame: &[u8],
+) -> io::Result<()> {
+    while !frame.is_empty() {
+        let [entropy] = random();
+        let piece = padder.piece(payload, entropy).unwrap_or(frame.len());
+        let (now, later) = frame.split_at(piece.min(frame.len()));
+        to.write_all(now).await?;
+        // Every piece is a write of its own.
+        to.flush().await?;
+        frame = later;
+    }
+    Ok(())
+}
+
+async fn download(
+    from: &mut (impl AsyncRead + Unpin),
+    to: &mut (impl AsyncWrite + Unpin),
+    mut unpadder: Option<Unpadder>,
+) -> Result<()> {
+    let mut buf = vec![0; BUFFER];
+    loop {
+        let mut len = from.read(&mut buf).await?;
+        if len == 0 {
+            break;
+        }
+        if let Some(unpadder) = &mut unpadder {
+            len = unpadder.strip(&mut buf[..len]);
+        }
+        to.write_all(&buf[..len]).await?;
+    }
+    ensure!(
+        unpadder.is_none_or(|u| u.at_boundary()),
+        "the tunnel ended inside a padding frame"
+    );
+    // An application that has already gone does not need to hear it.
+    let _ = to.shutdown().await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `early` was read before the tunnel opened, `rest` comes after.
+    async fn upload_arrives(early: usize, rest: usize) {
+        let (mut app, mut near) = tokio::io::duplex(1 << 20);
+        let (mut far, mut server) = tokio::io::duplex(1 << 10);
+        app.write_all(&vec![2; rest]).await.unwrap();
+        app.shutdown().await.unwrap();
+        let mut received = Vec::new();
+        let (copied, read) = tokio::join!(
+            upload(
+                vec![1; early],
+                &mut near,
+                &mut far,
+                Some(Padder::new(Writer::Client))
+            ),
+            server.read_to_end(&mut received),
+        );
+        copied.unwrap();
+        read.unwrap();
+        assert!(received.len() > early + rest);
+        let mut unpadder = Unpadder::default();
+        let len = unpadder.strip(&mut received);
+        assert!(unpadder.at_boundary());
+        assert_eq!(received[..len], [vec![1; early], vec![2; rest]].concat());
+    }
+
+    #[tokio::test]
+    async fn early_data_goes_first_and_is_framed() {
+        upload_arrives(5, 0).await;
+        upload_arrives(0, 700).await;
+        upload_arrives(300, 200_000).await;
+    }
+
+    #[tokio::test]
+    async fn a_cut_frame_is_an_error() {
+        let mut framed = Vec::new();
+        Padder::new(Writer::Server).frame(b"hello", 9, &mut framed);
+        let mut out = Vec::new();
+        let whole = download(&mut &framed[..], &mut out, Some(Unpadder::default())).await;
+        assert!(whole.is_ok() && out == b"hello");
+        let cut = &framed[..framed.len() - 1];
+        let cut = download(&mut &cut[..], &mut out, Some(Unpadder::default())).await;
+        assert!(cut.is_err());
+    }
+}

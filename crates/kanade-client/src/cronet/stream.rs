@@ -1,0 +1,478 @@
+//! One bidirectional stream as `AsyncRead` and `AsyncWrite`.
+
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::io;
+use std::ops::Range;
+use std::pin::Pin;
+use std::ptr::{self, NonNull};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll, Waker, ready};
+
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::oneshot;
+
+use super::{Engine, ffi, net_error};
+use crate::transport::{Head, Headers};
+
+const BUFFER: usize = 64 * 1024;
+/// `REQUEST_PRIORITY_MEDIUM`, what a page's own requests use.
+const PRIORITY: c_int = 3;
+
+static CALLBACKS: ffi::Callbacks = ffi::Callbacks {
+    on_stream_ready,
+    on_response_headers_received,
+    on_read_completed,
+    on_write_completed,
+    on_response_trailers_received,
+    on_succeeded,
+    on_failed,
+    on_canceled,
+};
+
+/// Cancelled when dropped.
+#[derive(Debug)]
+pub struct Stream {
+    shared: Arc<Shared>,
+}
+
+/// Owned by the [`Stream`] and, until its last callback, by Cronet's stream.
+#[derive(Debug)]
+struct Shared {
+    api: ffi::Api,
+    state: Mutex<State>,
+}
+
+#[derive(Debug)]
+struct State {
+    /// Null before the start and after the last callback.
+    stream: *mut ffi::Stream,
+    head: Option<oneshot::Sender<io::Result<Head>>>,
+    read: Read,
+    write: Write,
+    /// The network error that ended the stream.
+    failure: Option<c_int>,
+    read_buffer: Buffer,
+    write_buffer: Buffer,
+    reader: Option<Waker>,
+    writer: Option<Waker>,
+}
+
+// SAFETY: Cronet's functions may be called on any thread; the buffers follow
+// the rules that `Buffer` states, whatever the thread.
+unsafe impl Send for State {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Read {
+    /// Cronet owns the read buffer.
+    Pending,
+    /// This part of it has not been taken yet.
+    Ready(Range<usize>),
+    End,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Write {
+    Idle,
+    /// Cronet owns the write buffer.
+    Pending,
+    /// The end of the stream is on its way.
+    Ending,
+    Ended,
+}
+
+/// Memory that this code and Cronet's thread use in turns. No reference to
+/// it exists while Cronet has it, and it lives until the last callback.
+#[derive(Debug)]
+struct Buffer(NonNull<[u8; BUFFER]>);
+
+impl Buffer {
+    fn new() -> Self {
+        let zeros = vec![0; BUFFER].into_boxed_slice();
+        let array: Box<[u8; BUFFER]> = zeros.try_into().expect("the length is right");
+        Self(NonNull::from(Box::leak(array)))
+    }
+
+    fn as_ptr(&self) -> *mut c_char {
+        self.0.as_ptr().cast()
+    }
+
+    /// # Safety
+    /// Cronet must not have the buffer.
+    unsafe fn get(&mut self) -> &mut [u8; BUFFER] {
+        // SAFETY: the memory is initialized, and nobody else uses it now.
+        unsafe { self.0.as_mut() }
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        // SAFETY: it came from a box in `new`. `Shared` is dropped only
+        // after Cronet's last callback.
+        drop(unsafe { Box::from_raw(self.0.as_ptr()) });
+    }
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Ask for more data; the answer is a callback. Call this once per
+    /// response head and per completed read.
+    fn start_read(&self, state: &mut State) {
+        state.read = Read::Pending;
+        if !state.stream.is_null() {
+            // SAFETY: the stream is alive, and the buffer is not touched
+            // while the read is pending.
+            unsafe {
+                (self.api.stream_read)(state.stream, state.read_buffer.as_ptr(), BUFFER as c_int)
+            };
+        }
+    }
+
+    /// Send the first `len` bytes of the write buffer.
+    fn start_write(&self, state: &mut State, len: usize, end: bool) {
+        state.write = if end { Write::Ending } else { Write::Pending };
+        // SAFETY: the caller checked that the stream is alive; the buffer is
+        // not touched while the write is pending.
+        unsafe {
+            (self.api.stream_write)(state.stream, state.write_buffer.as_ptr(), len as c_int, end)
+        };
+    }
+}
+
+impl State {
+    fn broken(&self) -> io::Error {
+        match self.failure {
+            Some(code) => net_error(code),
+            None => io::ErrorKind::BrokenPipe.into(),
+        }
+    }
+}
+
+fn wake(waker: &mut Option<Waker>) {
+    if let Some(waker) = waker.take() {
+        waker.wake();
+    }
+}
+
+impl Stream {
+    pub(super) async fn connect(
+        engine: &Engine,
+        authority: &str,
+        headers: Headers,
+    ) -> io::Result<(Head, Self)> {
+        let (sender, head) = oneshot::channel();
+        // Dropping this, also when nobody awaits it any longer, cancels.
+        let stream = Self::start(engine, authority, headers, sender)?;
+        let head = head
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))??;
+        Ok((head, stream))
+    }
+
+    fn start(
+        engine: &Engine,
+        authority: &str,
+        headers: Headers,
+        head: oneshot::Sender<io::Result<Head>>,
+    ) -> io::Result<Self> {
+        // naiveproxy's extensions: the authority of a CONNECT request, and
+        // no protocol but HTTP/3 whatever happened before.
+        let control = [
+            ("-connect-authority", authority.to_owned()),
+            ("-force-quic", "true".to_owned()),
+        ];
+        let strings = control
+            .into_iter()
+            .chain(headers)
+            .map(|(k, v)| Ok((CString::new(k)?, CString::new(v)?)))
+            .collect::<Result<Vec<_>, std::ffi::NulError>>()?;
+        let array: Vec<_> = strings
+            .iter()
+            .map(|(k, v)| ffi::Header {
+                key: k.as_ptr(),
+                value: v.as_ptr(),
+            })
+            .collect();
+        let array = ffi::HeaderArray {
+            count: array.len(),
+            capacity: array.len(),
+            headers: array.as_ptr(),
+        };
+
+        let api = engine.api;
+        let shared = Arc::new(Shared {
+            api,
+            state: Mutex::new(State {
+                stream: ptr::null_mut(),
+                head: Some(head),
+                read: Read::Pending,
+                write: Write::Idle,
+                failure: None,
+                read_buffer: Buffer::new(),
+                write_buffer: Buffer::new(),
+                reader: None,
+                writer: None,
+            }),
+        });
+        // Callbacks wait for the lock until the stream is stored.
+        let mut state = shared.lock();
+        let annotation = Arc::into_raw(Arc::clone(&shared));
+        // SAFETY: the engine and the callbacks live for ever. The annotation
+        // is a reference count that the last callback gives back.
+        let stream = unsafe {
+            (api.stream_create)(
+                engine.streams,
+                annotation.cast::<c_void>().cast_mut(),
+                &CALLBACKS,
+            )
+        };
+        // SAFETY: the stream was just created; Cronet copies the strings.
+        let result = unsafe {
+            (api.stream_start)(
+                stream,
+                engine.url.as_ptr(),
+                PRIORITY,
+                c"CONNECT".as_ptr(),
+                &array,
+                false,
+            )
+        };
+        if result != 0 {
+            // SAFETY: a stream that did not start makes no callbacks, so
+            // both it and its reference count end here.
+            unsafe {
+                (api.stream_destroy)(stream);
+                drop(Arc::from_raw(annotation));
+            }
+            return Err(io::Error::other(format!(
+                "Cronet rejects the request ({result})"
+            )));
+        }
+        state.stream = stream;
+        drop(state);
+        Ok(Self { shared })
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        let state = self.shared.lock();
+        if !state.stream.is_null() {
+            // SAFETY: the stream is alive. The last callback, now or soon,
+            // frees it.
+            unsafe { (self.shared.api.stream_cancel)(state.stream) };
+        }
+    }
+}
+
+impl AsyncRead for Stream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let shared = &self.shared;
+        let mut state = shared.lock();
+        match state.read.clone() {
+            Read::End => Poll::Ready(Ok(())),
+            Read::Pending if state.failure.is_some() => Poll::Ready(Err(state.broken())),
+            // Finished without a failure: there is no more.
+            Read::Pending if state.stream.is_null() => Poll::Ready(Ok(())),
+            Read::Pending => {
+                state.reader = Some(cx.waker().clone());
+                Poll::Pending
+            }
+            Read::Ready(mut part) => {
+                let len = part.len().min(out.remaining());
+                // SAFETY: the read is complete, so Cronet is done with the
+                // buffer.
+                let buffer = unsafe { state.read_buffer.get() };
+                out.put_slice(&buffer[part.start..part.start + len]);
+                part.start += len;
+                if part.is_empty() {
+                    shared.start_read(&mut state);
+                } else {
+                    state.read = Read::Ready(part);
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+    }
+}
+
+impl Stream {
+    /// Wait until no write is pending.
+    fn poll_written(&self, cx: &Context<'_>) -> Poll<MutexGuard<'_, State>> {
+        let mut state = self.shared.lock();
+        let pending = matches!(state.write, Write::Pending | Write::Ending);
+        if pending && !state.stream.is_null() {
+            state.writer = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
+        Poll::Ready(state)
+    }
+}
+
+impl AsyncWrite for Stream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let mut state = ready!(self.poll_written(cx));
+        if state.stream.is_null() || state.write != Write::Idle {
+            return Poll::Ready(Err(state.broken()));
+        }
+        let len = data.len().min(BUFFER);
+        if len > 0 {
+            // SAFETY: no write is pending, so Cronet is done with the
+            // buffer.
+            unsafe { state.write_buffer.get() }
+            [..len].copy_from_slice(&data[..len]);
+            self.shared.start_write(&mut state, len, false);
+        }
+        Poll::Ready(Ok(len))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let state = ready!(self.poll_written(cx));
+        Poll::Ready(match state.failure {
+            Some(code) => Err(net_error(code)),
+            None => Ok(()),
+        })
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        loop {
+            let mut state = ready!(self.poll_written(cx));
+            if state.write == Write::Ended {
+                return Poll::Ready(Ok(()));
+            }
+            if state.stream.is_null() {
+                return Poll::Ready(Err(state.broken()));
+            }
+            // Goes round to wait for it.
+            self.shared.start_write(&mut state, 0, true);
+        }
+    }
+}
+
+/// # Safety
+/// `stream` comes from a callback that is not after the last one.
+unsafe fn shared<'a>(stream: *mut ffi::Stream) -> &'a Shared {
+    // SAFETY: the annotation is the reference count from `Stream::start`,
+    // which the last callback has not given back yet.
+    unsafe { &*(*stream).annotation.cast::<Shared>() }
+}
+
+extern "C" fn on_stream_ready(_: *mut ffi::Stream) {}
+
+extern "C" fn on_response_trailers_received(_: *mut ffi::Stream, _: *const ffi::HeaderArray) {}
+
+unsafe extern "C" fn on_response_headers_received(
+    stream: *mut ffi::Stream,
+    headers: *const ffi::HeaderArray,
+    protocol: *const c_char,
+) {
+    // SAFETY: called by Cronet before the last callback, with arrays and
+    // strings that are valid during the call.
+    let (shared, headers, protocol) = unsafe {
+        let array = &*headers;
+        let headers: Vec<_> = (0..array.count)
+            .map(|i| {
+                let header = &*array.headers.add(i);
+                (text(header.key).to_ascii_lowercase(), text(header.value))
+            })
+            .collect();
+        (shared(stream), headers, text(protocol))
+    };
+    let mut state = shared.lock();
+    let Some(sender) = state.head.take() else {
+        return;
+    };
+    let status = headers.iter().find(|(name, _)| name == ":status");
+    let status = status.and_then(|(_, value)| value.parse().ok());
+    let result = match status {
+        Some(_) if !(protocol.starts_with("quic") || protocol.starts_with("h3")) => Err(
+            io::Error::other(format!("the server answered over {protocol:?}, not HTTP/3")),
+        ),
+        Some(status) => Ok(Head { status, headers }),
+        None => Err(io::Error::other("a response without a status")),
+    };
+    shared.start_read(&mut state);
+    // Nobody waits any longer: then the stream has been cancelled.
+    let _ = sender.send(result);
+}
+
+/// # Safety
+/// `s` is null or a valid C string.
+unsafe fn text(s: *const c_char) -> String {
+    if s.is_null() {
+        return String::new();
+    }
+    // SAFETY: just checked, and the caller vouches for the rest.
+    unsafe { CStr::from_ptr(s) }.to_string_lossy().into_owned()
+}
+
+unsafe extern "C" fn on_read_completed(stream: *mut ffi::Stream, _: *mut c_char, len: c_int) {
+    // SAFETY: called by Cronet before the last callback.
+    let shared = unsafe { shared(stream) };
+    let mut state = shared.lock();
+    state.read = match usize::try_from(len) {
+        Ok(len @ 1..=BUFFER) => Read::Ready(0..len),
+        _ => Read::End,
+    };
+    wake(&mut state.reader);
+}
+
+unsafe extern "C" fn on_write_completed(stream: *mut ffi::Stream, _: *const c_char) {
+    // SAFETY: called by Cronet before the last callback.
+    let shared = unsafe { shared(stream) };
+    let mut state = shared.lock();
+    state.write = match state.write {
+        Write::Ending | Write::Ended => Write::Ended,
+        Write::Pending | Write::Idle => Write::Idle,
+    };
+    wake(&mut state.writer);
+}
+
+unsafe extern "C" fn on_succeeded(stream: *mut ffi::Stream) {
+    // SAFETY: this is the last callback.
+    unsafe { finish(stream, None) };
+}
+
+unsafe extern "C" fn on_failed(stream: *mut ffi::Stream, error: c_int) {
+    // SAFETY: this is the last callback.
+    unsafe { finish(stream, Some(error)) };
+}
+
+unsafe extern "C" fn on_canceled(stream: *mut ffi::Stream) {
+    const ERR_ABORTED: c_int = -3;
+    // SAFETY: this is the last callback.
+    unsafe { finish(stream, Some(ERR_ABORTED)) };
+}
+
+/// Free Cronet's stream and its share of the state.
+///
+/// # Safety
+/// Only for the last callback.
+unsafe fn finish(stream: *mut ffi::Stream, failure: Option<c_int>) {
+    // SAFETY: the reference count from `Stream::start`, given back once.
+    let shared = unsafe { Arc::from_raw((*stream).annotation.cast::<Shared>()) };
+    let mut state = shared.lock();
+    state.stream = ptr::null_mut();
+    state.failure = failure;
+    if failure.is_none() && state.write == Write::Ending {
+        state.write = Write::Ended;
+    }
+    // SAFETY: Cronet allows this in a callback and frees the stream after
+    // it. Nobody can use it any more: the pointer is gone from the state.
+    unsafe { (shared.api.stream_destroy)(stream) };
+    if let Some(head) = state.head.take() {
+        let _ = head.send(Err(state.broken()));
+    }
+    wake(&mut state.reader);
+    wake(&mut state.writer);
+}

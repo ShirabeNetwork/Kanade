@@ -9,9 +9,10 @@ use h3::server::RequestStream;
 use kanade_link::random;
 use kanade_proto::padding::{Padder, Unpadder, Writer};
 use kanade_proto::target::{Host, Target, is_public};
+use socket2::SockRef;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::tcp::{ReadHalf, WriteHalf};
 use tokio::time::timeout;
 
 pub type SendStream = RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
@@ -50,21 +51,26 @@ pub async fn run(
     tcp: TcpStream,
     padded: bool,
 ) -> Result<()> {
-    let (mut from_target, mut to_target) = tcp.into_split();
-    tokio::try_join!(
+    let mut tcp = tcp;
+    let (mut from_target, mut to_target) = tcp.split();
+    let result = tokio::try_join!(
         upload(recv, &mut to_target, padded.then(Unpadder::default)),
         download(
             &mut from_target,
             send,
             padded.then(|| Padder::new(Writer::Server))
         ),
-    )?;
-    Ok(())
+    );
+    if result.is_err() {
+        // A plain close would tell the target that it has heard everything.
+        let _ = SockRef::from(&tcp).set_linger(Some(Duration::ZERO));
+    }
+    result.map(|_| ())
 }
 
 async fn upload(
     recv: &mut RecvStream,
-    target: &mut OwnedWriteHalf,
+    target: &mut WriteHalf<'_>,
     mut unpadder: Option<Unpadder>,
 ) -> Result<()> {
     while let Some(mut data) = recv.recv_data().await? {
@@ -92,7 +98,7 @@ async fn upload(
 }
 
 async fn download(
-    target: &mut OwnedReadHalf,
+    target: &mut ReadHalf<'_>,
     send: &mut SendStream,
     mut padder: Option<Padder>,
 ) -> Result<()> {

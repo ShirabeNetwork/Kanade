@@ -1,0 +1,35 @@
+# kanade-client --config client.toml
+
+[server]
+# The domain name in the server's certificate.
+name = "proxy.example.org"
+port = 443
+username = "alice"
+password = "replace me with something long and random"
+# Connect to this address instead of resolving the name.
+# ip = "192.0.2.1"
+# Trust only the root certificates in this PEM file.
+# ca = "ca.pem"
+
+[transport]
+# How uploads survive packet loss. One of the two is always active:
+#   "b2on"      congestion control that tolerates loss (the default)
+#   "recovery"  rebuild lost packets from a second connection; needs a
+#               server that offers it
+loss = "b2on"
+
+[cronet]
+# The libcronet shared library; see the manual for where to get it.
+library = "libcronet.so"
+
+# SOCKS5, CONNECT only. Any number of these sections.
+[[socks5]]
+listen = "127.0.0.1:1080"
+# username = "local"
+# password = "secret"
+
+# Everything that connects to `listen` goes to `target`, a name or address
+# as the server sees it. Any number of these sections.
+[[forward]]
+listen = "127.0.0.1:2222"
+target = "ssh.example.net:22"

@@ -7,20 +7,38 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::task::{Context, Poll, Waker};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use kanade_link::Link;
+use kanade_link::{Link, random};
 use kanade_proto::aged::AgedMap;
 use kanade_proto::pairing::Flow;
 use quinn::udp::{RecvMeta, Transmit};
-use quinn::{AsyncUdpSocket, UdpPoller};
+use quinn::{AsyncUdpSocket, ConnectionId, ConnectionIdGenerator, UdpPoller};
 
 /// Length of the connection IDs this server issues.
-pub const CID_LEN: usize = 8;
+const CID_LEN: usize = 8;
 /// Clients whose current connection ID is remembered.
 const MAX_FLOWS: usize = 16 * 1024;
 /// Rebuilt datagrams waiting for the QUIC stack.
 const MAX_INJECTED: usize = 4096;
+
+/// Issues the connection IDs that [`Tap`] looks for.
+#[derive(Debug)]
+pub struct ConnectionIds;
+
+impl ConnectionIdGenerator for ConnectionIds {
+    fn generate_cid(&mut self) -> ConnectionId {
+        ConnectionId::new(&random::<CID_LEN>())
+    }
+
+    fn cid_len(&self) -> usize {
+        CID_LEN
+    }
+
+    fn cid_lifetime(&self) -> Option<Duration> {
+        None
+    }
+}
 
 /// A connection is identified by its client's address: clients open one
 /// socket per connection, and only the QUIC stack could follow a change.

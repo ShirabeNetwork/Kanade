@@ -1,1 +1,91 @@
+//! A minimal kanade client.
+//!
+//! It accepts SOCKS5 connections and static forwards and carries them to one
+//! server in HTTP/3 CONNECT tunnels. There is no routing, no DNS and no
+//! system integration.
+//!
+//! - [`config`]: the TOML file;
+//! - [`cronet`]: HTTP/3 as Chromium speaks it;
+//! - [`tunnel`]: CONNECT with padding, over any [`transport`];
+//! - [`relay`] and [`recovery`]: the `recovery` loss strategy;
+//! - [`inbound`]: what listens on this machine.
 
+pub mod config;
+pub mod cronet;
+pub mod inbound;
+pub mod recovery;
+pub mod relay;
+pub mod transport;
+pub mod tunnel;
+mod udp;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use kanade_proto::basic::Credentials;
+use tokio::net::TcpListener;
+use tokio::task::JoinSet;
+
+use config::{Config, Loss};
+use cronet::{Engine, Library};
+use relay::Relay;
+use tunnel::Client;
+
+/// Run the client until something fails.
+pub async fn run(config: Config) -> Result<()> {
+    let credentials = Credentials::new(&config.server.username, &config.server.password)
+        .context("the user name or password contains a colon or control character")?;
+    // Listen first: it is cheap, and starting twice is the likely mistake.
+    let mut listeners = Vec::new();
+    for inbound in &config.socks5 {
+        listeners.push((
+            listen(inbound.listen).await?,
+            inbound::Kind::Socks5(inbound.login()),
+        ));
+    }
+    for forward in &config.forward {
+        listeners.push((
+            listen(forward.listen).await?,
+            inbound::Kind::Forward(forward.target()?),
+        ));
+    }
+
+    let library = Library::open(&config.cronet.library)?;
+    let engine =
+        |connect_to| Engine::start(library, &config.server, config.transport.loss, connect_to);
+    let mut tasks = JoinSet::new();
+    let client = match config.transport.loss {
+        Loss::B2on => {
+            // Without an address, Chromium resolves the name.
+            let address = config.server.ip.map(|ip| (ip, config.server.port).into());
+            Arc::new(Client::new(engine(address)?, credentials))
+        }
+        Loss::Recovery => {
+            let relay = Relay::bind(config.server.upstream()).await?;
+            let client = Arc::new(Client::new(engine(Some(relay.proxy_addr()))?, credentials));
+            let channel = engine(Some(relay.channel_addr()))?;
+            tasks.spawn(recovery::supervise(Arc::clone(&client), channel, relay));
+            client
+        }
+    };
+    tracing::info!(
+        "{} ready, loss strategy {:?}",
+        library.version(),
+        config.transport.loss
+    );
+    for (listener, kind) in listeners {
+        tracing::info!("{} on {}", kind, listener.local_addr()?);
+        tasks.spawn(inbound::serve(listener, kind, Arc::clone(&client)));
+    }
+    while let Some(ended) = tasks.join_next().await {
+        ended?;
+    }
+    Ok(())
+}
+
+async fn listen(address: SocketAddr) -> Result<TcpListener> {
+    TcpListener::bind(address)
+        .await
+        .with_context(|| format!("cannot listen on {address}"))
+}
