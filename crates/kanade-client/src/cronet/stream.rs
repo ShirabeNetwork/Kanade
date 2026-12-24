@@ -329,8 +329,8 @@ impl AsyncWrite for Stream {
         if len > 0 {
             // SAFETY: no write is pending, so Cronet is done with the
             // buffer.
-            unsafe { state.write_buffer.get() }
-            [..len].copy_from_slice(&data[..len]);
+            let buffer = unsafe { state.write_buffer.get() };
+            buffer[..len].copy_from_slice(&data[..len]);
             self.shared.start_write(&mut state, len, false);
         }
         Poll::Ready(Ok(len))

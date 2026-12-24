@@ -51,7 +51,7 @@ pub async fn supervise<T: Transport>(
         if ended.is_ok() || started.elapsed() > STABLE {
             retry = RETRY.0;
         }
-        match ended {
+        match &ended {
             Ok(()) => tracing::debug!("recovery: ended"),
             Err(e) => tracing::info!("recovery: {e:#}; next attempt in {retry:?}"),
         }
