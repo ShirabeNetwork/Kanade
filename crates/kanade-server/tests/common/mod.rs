@@ -1,5 +1,7 @@
 //! A server, a client transport without Chromium, and a bad network.
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -215,11 +217,11 @@ pub async fn lossy(server: SocketAddr, delay: Duration, one_in: u32) -> SocketAd
     let near = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let address = near.local_addr().unwrap();
     tokio::spawn(async move {
-        let mut paths = std::collections::HashMap::new();
+        let mut paths = HashMap::new();
         let mut buf = [0; 2048];
         loop {
             let (len, client) = near.recv_from(&mut buf).await.unwrap();
-            if !paths.contains_key(&client) {
+            if let Entry::Vacant(path) = paths.entry(client) {
                 let far = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
                 let up = later(Arc::clone(&far), server, delay);
                 let down = later(Arc::clone(&near), client, delay);
@@ -231,7 +233,7 @@ pub async fn lossy(server: SocketAddr, delay: Duration, one_in: u32) -> SocketAd
                         }
                     }
                 });
-                paths.insert(client, up);
+                path.insert(up);
             }
             if !lost(one_in) {
                 let _ = paths[&client].send(buf[..len].to_vec());
