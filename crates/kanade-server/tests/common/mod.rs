@@ -250,7 +250,7 @@ fn later(
     to: SocketAddr,
     delay: Duration,
 ) -> mpsc::UnboundedSender<Vec<u8>> {
-    let (sender, mut queue) = mpsc::unbounded_channel();
+    let (sender, mut queue) = mpsc::unbounded_channel::<Vec<u8>>();
     tokio::spawn(async move {
         while let Some(packet) = queue.recv().await {
             let socket = Arc::clone(&socket);

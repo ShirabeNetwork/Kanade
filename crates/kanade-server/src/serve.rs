@@ -376,10 +376,8 @@ async fn write_channel(link: &Link, send: &mut SendStream) -> Result<()> {
 }
 
 /// Look every now and then.
-fn until(condition: impl Fn() -> bool) -> impl Future<Output = ()> {
-    async move {
-        while !condition() {
-            tokio::time::sleep(ADDRESS_CHECK).await;
-        }
+async fn until(condition: impl Fn() -> bool) {
+    while !condition() {
+        tokio::time::sleep(ADDRESS_CHECK).await;
     }
 }
