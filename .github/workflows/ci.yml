@@ -53,11 +53,22 @@ jobs:
 
   # The end-to-end tests above use quinn as the client; this uses Chromium.
   interop:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: linux-x64, runner: ubuntu-latest, sha256: 57eaf74d1a3166b4f7d510da0c35609bcf0c74a67ca7988a801a26c3aab07792 }
+          - { target: macos-arm64, runner: macos-latest, sha256: c69339898722bd2cbc38b72d13d2c2b9868932e56eccf16cdec439bb0041b576 }
+          - { target: windows-x64, runner: windows-latest, sha256: 11d8b9da4c931ec67b14a45a8f42e51a40a0677a7d6e81cb605a4a6665ebef43 }
+    name: interop ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     env:
-      LIBCRONET: https://github.com/SagerNet/cronet-go/releases/download/v150.0.7871.63-2/libcronet-linux-amd64.so
-      LIBCRONET_SHA256: c3949c6ad64e1d8fcd1e3b1fae4e302b2e553d769665a4bd7576483564c3f026
+      RELEASE: https://github.com/ShirabeNetwork/Kanade-Cronet/releases/download/v154.0.8037.49-1
+      ARCHIVE: libcronet-154.0.8037.49-${{ matrix.target }}.tar.gz
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache@v4
@@ -65,10 +76,15 @@ jobs:
           path: |
             ~/.cargo/registry
             target
-          key: interop-${{ hashFiles('Cargo.lock') }}
+          key: interop-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
       - run: |
-          curl -sSfL -o "$RUNNER_TEMP/libcronet.so" "$LIBCRONET"
-          echo "$LIBCRONET_SHA256  $RUNNER_TEMP/libcronet.so" | sha256sum --check
+          curl -sSfLO "$RELEASE/$ARCHIVE"
+          python=$(command -v python3 || command -v python)
+          "$python" -c 'import hashlib, sys; sys.exit(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest() != sys.argv[2])' "$ARCHIVE" ${{ matrix.sha256 }}
+          mkdir libcronet
+          tar xzf "$ARCHIVE" --strip-components 1 -C libcronet
       - run: cargo build --workspace --locked
-      - run: sudo scripts/interop.sh "$RUNNER_TEMP/libcronet.so"
-      - run: python3 scripts/loopback.py "$RUNNER_TEMP/libcronet.so"
+      - run: $(command -v python3 || command -v python) scripts/loopback.py libcronet/libcronet.*
+      # On a link that loses packets.
+      - if: runner.os == 'Linux'
+        run: sudo scripts/interop.sh libcronet/libcronet.so

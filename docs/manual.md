@@ -69,10 +69,11 @@ Unknown keys are errors. `RUST_LOG=debug` shows why individual requests fail; it
 
 The client needs a shared library with Cronet's C API **and** two extensions of the naiveproxy forks: the request headers `-connect-authority` and `-force-quic`. A libcronet from the Chromium project itself does not have them.
 
-- **Linux and Windows:** the releases of [SagerNet/cronet-go](https://github.com/SagerNet/cronet-go/releases) contain `libcronet-linux-*.so` and `libcronet-windows-*.dll`.
-- **macOS and others:** build it from the `cronet-go` branch of [SagerNet/naiveproxy](https://github.com/SagerNet/naiveproxy).
+[ShirabeNetwork/Kanade-Cronet](https://github.com/ShirabeNetwork/Kanade-Cronet/releases) has builds for Linux and macOS (x64 and arm64) and Windows (x64), made from public source by that repository's workflow. Unpack the archive for your system and set `cronet.library` to the library in it.
 
-Tested so far: `libcronet-linux-amd64.so` of release `v150.0.7871.63-2`, by the `interop` job of this repository's CI, in both modes across a link that loses 3 % of the packets. Windows and macOS have not been tried yet.
+For another system, build it from a `cronet-go` branch of [SagerNet/naiveproxy](https://github.com/SagerNet/naiveproxy), as Kanade-Cronet does.
+
+Tested: release `v154.0.8037.49-1`, in both modes. On all five targets the two programs have exchanged data on one machine (`scripts/loopback.py`); on Linux also across a link that loses 3 % of the packets (`scripts/interop.sh`). Real networks on Windows and macOS have not been tried yet.
 
 libcronet has its own licences, those of Chromium and its dependencies. Load only a file you trust: it runs inside the client.
 
@@ -257,7 +258,7 @@ So `b2on` is responsible for nearly all of the gain, and it is the default. Not 
 
 An implementation of your own needs `kanade-proto` and, for recovery, a way to see the UDP datagrams of a QUIC connection and to add some. The server does it with a socket wrapper for quinn (`crates/kanade-server/src/tap.rs`). Chromium has no such hook, so the client puts a UDP relay on the loopback interface in between (`crates/kanade-client/src/relay.rs`) and points Chromium at it with a host resolver rule. TLS still runs from Chromium to the server; the relay handles only encrypted packets.
 
-`cargo test --workspace` needs neither libcronet nor a network: the end-to-end tests replace Chromium with quinn and drop packets on purpose. `scripts/interop.sh` runs both programs with a real libcronet.
+`cargo test --workspace` needs neither libcronet nor a network: the end-to-end tests replace Chromium with quinn and drop packets on purpose. `scripts/loopback.py` runs both programs with a real libcronet on any system, `scripts/interop.sh` on Linux across a link that loses packets.
 
 ## 9. Inspiration and licences
 
