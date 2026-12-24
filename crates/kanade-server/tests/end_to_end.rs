@@ -1,0 +1,205 @@
+//! Client and server over real sockets, with quinn in Chromium's place.
+
+mod common;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::{H3, Running, USER, echo, lossy, server};
+use http::{Method, StatusCode};
+use kanade_client::inbound::{self, Kind};
+use kanade_client::recovery::{self, Status};
+use kanade_client::relay::{Relay, Upstream};
+use kanade_client::tunnel::Client;
+use kanade_link::Link;
+use kanade_proto::basic::Credentials;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
+
+fn client(server: &Running, address: SocketAddr) -> Arc<Client<H3>> {
+    let credentials = Credentials::new(USER.0, USER.1).unwrap();
+    Arc::new(Client::new(H3::new(server, address), credentials))
+}
+
+async fn listen(kind: Kind, client: &Arc<Client<H3>>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(inbound::serve(listener, kind, Arc::clone(client)));
+    address
+}
+
+/// A SOCKS5 CONNECT to an IPv4 address. Returns the reply code.
+async fn socks5(inbound: SocketAddr, target: SocketAddr) -> (TcpStream, u8) {
+    let SocketAddr::V4(target) = target else {
+        panic!("not IPv4")
+    };
+    let mut tcp = TcpStream::connect(inbound).await.unwrap();
+    let mut request = b"\x05\x01\x00\x05\x01\x00\x01".to_vec();
+    request.extend_from_slice(&target.ip().octets());
+    request.extend_from_slice(&target.port().to_be_bytes());
+    tcp.write_all(&request).await.unwrap();
+    let mut reply = [0; 12];
+    tcp.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply[..3], [5, 0, 5]);
+    (tcp, reply[3])
+}
+
+/// Send `len` bytes, end the stream and expect all of them back.
+async fn round_trip(tcp: TcpStream, len: usize) {
+    let sent: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+    let mut received = Vec::new();
+    let (mut from, mut to) = tcp.into_split();
+    let both = async {
+        tokio::join!(
+            async {
+                to.write_all(&sent).await.unwrap();
+                to.shutdown().await.unwrap();
+            },
+            async { from.read_to_end(&mut received).await.unwrap() },
+        )
+    };
+    timeout(Duration::from_secs(30), both).await.unwrap();
+    assert!(received == sent, "{} of {len} bytes", received.len());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tunnels() {
+    let server = server(None, true);
+    let client = client(&server, server.address);
+    let target = echo().await;
+    let socks = listen(Kind::Socks5(None), &client).await;
+    let mut transfers = tokio::task::JoinSet::new();
+    for len in [0, 1, 99, 700, 70_000, 3_000_000] {
+        transfers.spawn(async move {
+            let (tcp, reply) = socks5(socks, target).await;
+            assert_eq!(reply, 0);
+            round_trip(tcp, len).await;
+        });
+    }
+    let kind = Kind::Forward(target.to_string().parse().unwrap());
+    let forward = listen(kind, &client).await;
+    transfers.spawn(async move {
+        round_trip(TcpStream::connect(forward).await.unwrap(), 5000).await;
+    });
+    while let Some(done) = transfers.join_next().await {
+        done.unwrap();
+    }
+    let mut open = client.open_tunnels();
+    let closed = open.wait_for(|n| *n == 0);
+    timeout(Duration::from_secs(5), closed)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refusals() {
+    // Private targets are off limits unless allowed.
+    let strict = server(None, false);
+    let target = echo().await;
+    let socks = listen(Kind::Socks5(None), &client(&strict, strict.address)).await;
+    assert_eq!(socks5(socks, target).await.1, 4);
+
+    let wrong = Credentials::new(USER.0, "wrong").unwrap();
+    let stranger = Client::new(H3::new(&strict, strict.address), wrong);
+    let error = stranger.open(&target.to_string().parse().unwrap()).await;
+    assert!(error.unwrap_err().to_string().contains("405"));
+
+    let visitor = H3::new(&strict, strict.address);
+    let (status, _, body) = visitor.fetch(Method::GET, "/", None).await;
+    assert_eq!((status, &body[..]), (StatusCode::NOT_FOUND, ""));
+}
+
+/// A site that says what it was asked.
+async fn site() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                // Complete once the headers are there and, if there is a
+                // body, its last chunk.
+                while !(request.ends_with(b"\r\n\r\n")
+                    && (request.starts_with(b"GET") || request.ends_with(b"0\r\n\r\n")))
+                {
+                    if tcp.read_buf(&mut request).await.unwrap() == 0 {
+                        return;
+                    }
+                }
+                let head = format!(
+                    "HTTP/1.1 203 OK\r\ncontent-length: {}\r\nserver: site\r\n\
+                     connection: x-hop, close\r\nx-hop: 1\r\n\r\n",
+                    request.len()
+                );
+                tcp.write_all(head.as_bytes()).await.unwrap();
+                tcp.write_all(&request).await.unwrap();
+            });
+        }
+    });
+    address
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn everybody_else_gets_the_website() {
+    let server = server(Some(site().await), false);
+    let visitor = H3::new(&server, server.address);
+    let (status, headers, body) = visitor.fetch(Method::GET, "/a?b=c", None).await;
+    assert_eq!(status, 203);
+    assert_eq!(headers["server"], "site");
+    assert!(!headers.contains_key("x-hop") && !headers.contains_key("connection"));
+    assert!(body.starts_with("GET /a?b=c HTTP/1.1\r\n"), "{body}");
+    assert!(body.contains("host: proxy.example.org\r\n"), "{body}");
+    assert!(body.contains("x-forwarded-for: 127.0.0.1\r\n"), "{body}");
+    assert!(!body.contains("transfer-encoding"), "{body}");
+
+    let (status, _, body) = visitor.fetch(Method::POST, "/form", Some("field=1")).await;
+    assert_eq!(status, 203);
+    assert!(body.contains("7\r\nfield=1\r\n0\r\n"), "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recovery_rebuilds_lost_packets_both_ways() {
+    let server = server(None, true);
+    let path = lossy(server.address, Duration::from_millis(20), 10).await;
+    let relay = Relay::bind(Upstream::Address(path)).await.unwrap();
+    let client = client(&server, relay.proxy_addr());
+    let channel = H3::new(&server, relay.channel_addr());
+    let status = Status::new(None);
+    let mut link = status.subscribe();
+    tokio::spawn(recovery::supervise(
+        Arc::clone(&client),
+        channel,
+        relay,
+        status,
+    ));
+
+    let socks = listen(Kind::Socks5(None), &client).await;
+    let (tcp, reply) = socks5(socks, echo().await).await;
+    assert_eq!(reply, 0);
+    let up = timeout(Duration::from_secs(20), link.wait_for(Option::is_some));
+    let link: Arc<Link> = up.await.unwrap().unwrap().clone().unwrap();
+
+    let (mut from, mut to) = tcp.into_split();
+    let writer = tokio::spawn(async move {
+        for _ in 0..800 {
+            to.write_all(&[7; 1000]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        to.shutdown().await.unwrap();
+    });
+    let mut received = Vec::new();
+    let read = timeout(Duration::from_secs(40), from.read_to_end(&mut received));
+    read.await.unwrap().unwrap();
+    writer.await.unwrap();
+    assert!(received.len() == 800_000 && received.iter().all(|b| *b == 7));
+
+    let stats = link.stats();
+    // The server reported what this end lost on the way up and got repairs;
+    // this end rebuilt what was lost on the way down.
+    assert!(stats.loss > 0.01, "{stats:?}");
+    assert!(stats.repairs_sent > 0, "{stats:?}");
+    assert!(stats.rebuilt > 0, "{stats:?}");
+}

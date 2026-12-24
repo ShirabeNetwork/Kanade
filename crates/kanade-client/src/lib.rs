@@ -65,7 +65,12 @@ pub async fn run(config: Config) -> Result<()> {
             let relay = Relay::bind(config.server.upstream()).await?;
             let client = Arc::new(Client::new(engine(Some(relay.proxy_addr()))?, credentials));
             let channel = engine(Some(relay.channel_addr()))?;
-            tasks.spawn(recovery::supervise(Arc::clone(&client), channel, relay));
+            tasks.spawn(recovery::supervise(
+                Arc::clone(&client),
+                channel,
+                relay,
+                recovery::Status::new(None),
+            ));
             client
         }
     };

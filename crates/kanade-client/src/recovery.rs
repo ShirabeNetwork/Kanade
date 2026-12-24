@@ -28,9 +28,17 @@ const RETRY: (Duration, Duration) = (Duration::from_secs(2), Duration::from_secs
 /// A channel that lasted this long was not a failure.
 const STABLE: Duration = Duration::from_secs(60);
 
+/// The channel in use, if any.
+pub type Status = watch::Sender<Option<Arc<Link>>>;
+
 /// Never returns. `channel` must reach the server through
 /// [`Relay::channel_addr`], `client` through [`Relay::proxy_addr`].
-pub async fn supervise<T: Transport>(client: Arc<Client<T>>, channel: T, relay: Relay) {
+pub async fn supervise<T: Transport>(
+    client: Arc<Client<T>>,
+    channel: T,
+    relay: Relay,
+    status: Status,
+) {
     let mut tunnels = client.open_tunnels();
     let mut retry = RETRY.0;
     loop {
@@ -38,7 +46,8 @@ pub async fn supervise<T: Transport>(client: Arc<Client<T>>, channel: T, relay: 
             return;
         }
         let started = Instant::now();
-        let ended = session(&client, &channel, &relay, &mut tunnels).await;
+        let ended = session(&client, &channel, &relay, &status, &mut tunnels).await;
+        status.send_replace(None);
         if ended.is_ok() || started.elapsed() > STABLE {
             retry = RETRY.0;
         }
@@ -58,6 +67,7 @@ async fn session<T: Transport>(
     client: &Client<T>,
     channel: &T,
     relay: &Relay,
+    status: &Status,
     tunnels: &mut watch::Receiver<usize>,
 ) -> Result<()> {
     let mut connections = relay.proxy_connections();
@@ -86,6 +96,7 @@ async fn session<T: Transport>(
     let link = Arc::new(Link::new(Role::Client));
     link.start(token.epoch());
     let attached = flow.attach(Arc::clone(&link));
+    status.send_replace(Some(Arc::clone(&link)));
     tracing::info!("recovery: up");
     let (reader, writer) = tokio::io::split(stream);
     let ended = tokio::select! {
