@@ -1,6 +1,6 @@
 """The two programs against each other with a real libcronet, on one machine.
 
-    python3 scripts/loopback.py <libcronet> [directory of the programs]
+    python3 scripts/loopback.py <libcronet> [directories of the programs]
 
 For every system that kanade runs on; needs curl and openssl. Nothing gets
 lost on this path: scripts/interop.sh, for Linux, covers loss.
@@ -111,7 +111,9 @@ def run(library, programs, work):
     def start(program, config, log):
         (work / f"{log}.toml").write_text(config, "utf-8")
         out = open(work / f"{log}.log", "wb")
-        path = next(p for p in (programs / program, programs / f"{program}.exe") if p.is_file())
+        path = next(
+            p for d in programs for p in (d / program, d / f"{program}.exe") if p.is_file()
+        )
         running.append(subprocess.Popen(
             [path, "--config", f"{log}.toml"], cwd=work, stdout=out, stderr=out,
             env={**os.environ, "RUST_LOG": "kanade_client=debug,kanade_server=debug"},
@@ -167,6 +169,6 @@ forward = [{{ listen = "127.0.0.1:{forward}", target = "{website}" }}]
 with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
     run(
         pathlib.Path(sys.argv[1]).resolve(),
-        pathlib.Path(sys.argv[2] if len(sys.argv) > 2 else "target/debug").resolve(),
+        [pathlib.Path(d).resolve() for d in sys.argv[2:] or ["target/debug"]],
         pathlib.Path(directory).resolve(),
     )

@@ -42,10 +42,24 @@ Downloads depend on the server's congestion control, whatever the client chooses
 UDP is carried by HTTP/3 requests too, but the packets travel in QUIC datagrams next to the streams. QUIC neither sends a lost datagram again nor puts datagrams in order, and neither does kanade: a packet is handed over the moment it arrives, and no packet waits for another. In a stream, every packet behind a lost one would.
 
 - *Loss.* With `b2on`, UDP loses what the network loses; congestion control only decides when packets leave. With `recovery`, most lost packets are rebuilt a few milliseconds later, but anything above a few Mbit/s is slowed down as uploads are.
-- *Size.* Chromium's QUIC packets have 1250 bytes and stay like that, so 1210 bytes of UDP payload fit into one, or 1190 if the server's address is IPv6. In [bound flows](#bound-flows) it is 7 bytes less, or 19 for targets with an IPv6 address. A larger packet, up to four times that, is cut into parts and put together at the other end. Only that packet waits for its parts, half a second at most; if one of them is lost, the packet is. So cut packets get lost about twice as often.
-- *Congestion.* When the connection cannot keep up, packets are dropped after about one round trip, not queued.
+- *Size.* Chromium's QUIC packets have 1250 bytes and stay like that, so 1210 bytes of UDP payload fit into one, or 1190 if the server's address is IPv6. In [bound flows](#bound-flows) it is 7 bytes less, or 19 for targets with an IPv6 address. A larger packet is cut into parts, at most four, and put together at the other end. Up to 4600 bytes always work; a little more does as long as the server's own packets are not at QUIC's minimum of 1200 bytes. Still larger ones are dropped. Only that packet waits for its parts, half a second at most; if one of them is lost, the packet is. So cut packets get lost about twice as often.
+- *Congestion.* When the connection cannot keep up, packets are dropped after about one round trip, not queued. A new connection sends slowly at first, so a sudden burst of some 40 kB right at the start loses packets.
 
 **Browsers.** The HTTP/3 of a website fits through, but every full packet a browser sends is cut in two, and a second congestion control runs inside the first. In [the measurements](#udp-1) TCP through the same tunnel was faster in every case. Whatever sends a browser's traffic here should therefore block UDP port 443, so that the browser uses TCP. Browsers that use this client as their SOCKS5 proxy do that by themselves: none of them sends UDP over SOCKS5 today.
+
+### Getting the programs
+
+The [releases](https://github.com/ShirabeNetwork/Kanade/releases) have archives for these systems. Each has the program, an example of its configuration and the licences.
+
+| | Linux x64, arm64 | macOS arm64, x64 | Windows x64 |
+|---|:---:|:---:|:---:|
+| `kanade-client` | ✓ | ✓ | ✓ |
+| `kanade-server` | ✓ | | |
+| needs | glibc 2.34 | macOS 13 | Windows 10 |
+
+The client needs [libcronet](#3-libcronet) in addition. On macOS the files have only an ad hoc signature, so the system refuses them if a browser downloaded them. This allows them: `xattr -d com.apple.quarantine kanade-client libcronet.dylib`.
+
+`cargo build --release` builds both programs, for other systems too. It takes Rust 1.88, a C compiler and CMake.
 
 ## 2. Running the server
 
@@ -86,11 +100,11 @@ Unknown keys are errors. `RUST_LOG=debug` shows why individual requests fail; it
 
 The client needs a shared library with Cronet's C API **and** two extensions of the naiveproxy forks: the request headers `-connect-authority` and `-force-quic`. A libcronet from the Chromium project itself does not have them. UDP needs a third, the datagram functions that Kanade-Cronet adds with [a patch](https://github.com/ShirabeNetwork/Kanade-Cronet/tree/main/patches) since release `v154.0.8037.49-2`; with other libraries the client works without UDP.
 
-[ShirabeNetwork/Kanade-Cronet](https://github.com/ShirabeNetwork/Kanade-Cronet/releases) has builds for Linux and macOS (x64 and arm64) and Windows (x64), made from public source by that repository's workflow. Unpack the archive for your system and set `cronet.library` to the library in it.
+[ShirabeNetwork/Kanade-Cronet](https://github.com/ShirabeNetwork/Kanade-Cronet/releases) has builds for Linux and macOS (x64 and arm64) and Windows (x64), made from public source by that repository's workflow. Unpack the archive for your system and set `cronet.library` to the library in it, or put the library next to `client.toml`. `scripts/libcronet.py` does the download and compares the digest.
 
 For another system, build it from a `cronet-go` branch of [SagerNet/naiveproxy](https://github.com/SagerNet/naiveproxy), as Kanade-Cronet does.
 
-Tested: release `v154.0.8037.49-2`, in both modes, with TCP and UDP. On all five targets the two programs have exchanged data on one machine (`scripts/loopback.py`); on Linux also across a link that loses 3 % of the packets (`scripts/interop.sh`). Real networks on Windows and macOS have not been tried yet.
+Tested: release `v154.0.8037.49-2`, in both modes, with TCP and UDP. On all five targets the two programs have exchanged data on one machine (`scripts/loopback.py`); on Linux also across a link that loses 3 % of the packets (`scripts/interop.sh`). Clients on Windows (x64) and macOS (arm64) have also carried UDP over a real network, with `b2on`.
 
 libcronet has its own licences, those of Chromium and its dependencies. Load only a file you trust: it runs inside the client.
 
@@ -567,6 +581,29 @@ These numbers do come from the programs in this repository, on December 25, 2026
 
 Fetching 100 kB, handshakes included, was also faster over TCP every time. The QUIC stack at both ends was quinn, not a browser's.
 
+### UDP limits: large packets and changing ports
+
+Measured on December 25, 2026, with the programs of release 0.1.0 and `scripts/udp_limits.py`: packets to an echo server and back.
+
+![Four charts of UDP through kanade 0.1.0. Packets above 1472 bytes are lost without a proxy and arrive with kanade up to 4600 bytes. On a lossy path, packets that are cut into more parts get lost more often. The first packet from a new port takes one round trip more. Up to 100 new ports per second are served in full.](udp-limits.svg)
+
+*(a) 500 packets of each size in random order, 250 per second, from a Windows PC on Wi-Fi to a server 106 ms away, with `b2on`. (b) The same on a simulated path with a 40 ms round trip and 3 % independent loss each way. Bars are 95 % intervals; the dashed line is what remains if every one of k parts has to arrive both ways. (c) 24 senders at once, 12 times each: a new source port, one of 16 target ports, 100 to 4500 bytes, and two packets one after the other. (d) One packet of 100 bytes from each new port, 5 s per point. (c) and (d) are from the same path as (a). Vertical lines in (a) and (b) mark where another part is needed.*
+
+| Payload in bytes | Parts | Real network: no proxy | `b2on` | 3 % loss: `b2on` | `recovery` |
+|---:|---:|---:|---:|---:|---:|
+| 1203 | 1 | 100 % | 100 % | 94.4 % | 98.6 % |
+| 1472 | 2 | 99.8 % | 100 % | 89.2 % | 96.4 % |
+| 1900 | 2 | 1.4 % | 99.6 % | 85.6 % | 98.4 % |
+| 3000 | 3 | 0.6 % | 99.8 % | 82.8 % | 97.6 % |
+| 4600 | 4 | 0.2 % | 99.8 % | 78.2 % | 91.8 % |
+| 5200 | | 0.2 % | 0 | 0 | 0 |
+
+- *Large packets.* Without a proxy, IP cuts whatever exceeds the network's MTU, and this network dropped nearly all of those fragments. Many do. kanade cuts packets itself, into QUIC packets of ordinary size, so they passed.
+- *A new port* costs one round trip, since its flow has to be opened first: the median was 214 ms for the first packet and 107 ms for the second, against 106 ms without a proxy. All 576 packets came back.
+- *Many new ports.* Up to 100 per second were served in full. Of 150 to 300 per second, 93 to 130 were: the client has at most 256 flows at once, and one makes room for another only after two seconds without a packet. Until then, packets from further new ports are dropped, while a port in use keeps its flow.
+
+This is one run on one network, not a statement about networks in general.
+
 ## 8. Source code
 
 | Crate | Contents | I/O |
@@ -578,7 +615,7 @@ Fetching 100 kB, handshakes included, was also faster over TCP every time. The Q
 
 An implementation of your own needs `kanade-proto` and, for recovery, a way to see the UDP datagrams of a QUIC connection and to add some. The server does it with a socket wrapper for quinn (`crates/kanade-server/src/tap.rs`). Chromium has no such hook, so the client puts a UDP relay on the loopback interface in between (`crates/kanade-client/src/relay.rs`) and points Chromium at it with a host resolver rule. TLS still runs from Chromium to the server; the relay handles only encrypted packets.
 
-`cargo test --workspace` needs neither libcronet nor a network: the end-to-end tests replace Chromium with quinn and drop packets on purpose. `scripts/loopback.py` runs both programs with a real libcronet on any system, `scripts/interop.sh` on Linux across a link that loses packets. Both need a libcronet that carries UDP.
+`cargo test --workspace` needs neither libcronet nor a network: the end-to-end tests replace Chromium with quinn and drop packets on purpose. `scripts/loopback.py` runs both programs with a real libcronet on any system, `scripts/interop.sh` on Linux across a link that loses packets. Both need a libcronet that carries UDP. `scripts/udp_limits.py` made [these measurements](#udp-limits-large-packets-and-changing-ports).
 
 ## 9. Inspiration and licences
 

@@ -89,6 +89,10 @@ A proxy protocol that looks like Chromium talking HTTP/3 to a website, because i
 
 UDP travels in QUIC datagrams, so a lost packet does not hold up the ones after it. This is for calls, games and DNS. For websites a browser is better off with TCP, [here is why](docs/manual.md#udp).
 
+![Four charts of UDP through kanade 0.1.0; the manual describes them.](docs/udp-limits.svg)
+
+*UDP packets to an echo server and back, one run. (a) Without a proxy, this network drops what exceeds its MTU; kanade carries up to 4600 bytes. (b) On a lossy path, `recovery` rebuilds most of what gets lost. (c) The first packet from a new port takes one round trip more. (d) Up to 100 new ports per second are served in full. [Method and numbers](docs/manual.md#udp-limits-large-packets-and-changing-ports).*
+
 On lossy networks, uploads are the weak side of HTTP/3 clients. kanade always uses one of two answers:
 
 | `loss =` | How it works | Cost |
@@ -98,13 +102,13 @@ On lossy networks, uploads are the weak side of HTTP/3 clients. kanade always us
 
 ## Quick start
 
-Build both programs with a stable Rust toolchain (1.88 or later), a C compiler and CMake:
+The [releases](https://github.com/ShirabeNetwork/Kanade/releases) have the client for Linux and macOS (x64 and arm64) and Windows (x64), and the server for Linux. Or build both with a stable Rust toolchain (1.88 or later), a C compiler and CMake:
 
 ```sh
 cargo build --release
 ```
 
-**Server.** Copy [`examples/server.toml`](examples/server.toml), set a certificate, a user and a fallback website, then:
+**Server.** Take `server.toml` from the archive or [`examples/`](examples/server.toml), set a certificate, a user and a fallback website, then:
 
 ```sh
 kanade-server --config server.toml
@@ -112,7 +116,7 @@ kanade-server --config server.toml
 
 It listens on UDP 443. Let your usual web server listen on TCP 443 for the same name and send `Alt-Svc: h3=":443"`, as any site with HTTP/3 does.
 
-**Client.** Get a libcronet for your system ([where from](docs/manual.md#3-libcronet)), copy [`examples/client.toml`](examples/client.toml), then:
+**Client.** Get a libcronet for your system ([where from](docs/manual.md#3-libcronet)) and put it next to `client.toml`, from the archive or [`examples/`](examples/client.toml). Set your server there, then:
 
 ```sh
 kanade-client --config client.toml
