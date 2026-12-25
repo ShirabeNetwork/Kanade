@@ -63,6 +63,9 @@ pub fn server(fallback: Option<SocketAddr>, allow_private_targets: bool) -> Runn
         },
         congestion: Congestion::Bbr,
         allow_private_targets,
+        deny_targets: Vec::new(),
+        max_tunnels: None,
+        max_tunnels_per_user: None,
         front: None,
     })
     .unwrap();

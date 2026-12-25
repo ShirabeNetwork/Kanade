@@ -12,10 +12,8 @@ password = "replace me with something long and random"
 # ca = "ca.pem"
 
 [transport]
-# How uploads survive packet loss. One of the two is always active:
-#   "b2on"      congestion control that tolerates loss (the default)
-#   "recovery"  rebuild lost packets from a second connection; needs a
-#               server that offers it
+# "b2on" uses BBRv2 on the main connection (default).
+# "recovery" keeps B2ON and adds a repair channel on compatible servers.
 loss = "b2on"
 
 [cronet]

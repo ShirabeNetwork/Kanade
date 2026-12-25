@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -23,6 +24,12 @@ pub struct Config {
     /// Let users reach loopback, private and otherwise reserved addresses.
     #[serde(default)]
     pub allow_private_targets: bool,
+    /// Explicit destinations to refuse even when private access is enabled.
+    #[serde(default)]
+    pub deny_targets: Vec<IpAddr>,
+    /// Concurrent authenticated CONNECT requests, including UDP and repair streams.
+    pub max_tunnels: Option<NonZeroU16>,
+    pub max_tunnels_per_user: Option<NonZeroU16>,
     /// An Envoy on this machine that hands the users' requests to this
     /// server. Linux only.
     pub front: Option<Front>,
@@ -231,6 +238,17 @@ mod tests {
     }
 
     #[test]
+    fn limits_must_be_positive_and_denials_must_be_addresses() {
+        for line in [
+            "max_tunnels = 0",
+            "max_tunnels_per_user = -1",
+            "deny_targets = ['example.org']",
+        ] {
+            assert!(toml::from_str::<Config>(&format!("{line}\n{MINIMAL}")).is_err());
+        }
+    }
+
+    #[test]
     fn mistakes_are_reported() {
         assert!(toml::from_str::<Config>(&format!("typo = 1\n{MINIMAL}")).is_err());
         for users in [
@@ -360,6 +378,14 @@ mod tests {
     #[test]
     fn the_example_is_valid() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/server.toml");
-        Config::load(&path).unwrap();
+        let loaded = Config::load(&path);
+        if cfg!(target_os = "linux") {
+            let config = loaded.unwrap();
+            let front = config.front.unwrap();
+            assert!(config.listen.ip().is_loopback() && front.socket.is_some());
+            assert!(!front.recovery);
+        } else {
+            assert!(loaded.is_err());
+        }
     }
 }

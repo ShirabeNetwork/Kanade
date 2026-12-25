@@ -15,7 +15,7 @@ use tokio::net::tcp::{ReadHalf, WriteHalf};
 use tokio::time::timeout;
 
 use crate::http3::{RecvStream, SendStream};
-use crate::reach::{Access, access};
+use crate::reach::{Access, Policy};
 
 /// What the client sends in a stream.
 pub trait Source: Send {
@@ -52,7 +52,7 @@ const READ_SIZE: usize = 64 * 1024;
 
 /// The addresses of a target, at least one. Those that are not allowed are
 /// refused after name resolution, on the very addresses that are then used.
-pub async fn addresses(target: &Target, allow_private: bool) -> Result<Vec<SocketAddr>> {
+pub async fn addresses(target: &Target, policy: &Policy) -> Result<Vec<SocketAddr>> {
     let addresses: Vec<SocketAddr> = match &target.host {
         Host::Ip(ip) => vec![(*ip, target.port).into()],
         Host::Name(name) => tokio::net::lookup_host((name.as_str(), target.port))
@@ -62,15 +62,15 @@ pub async fn addresses(target: &Target, allow_private: bool) -> Result<Vec<Socke
     };
     let allowed: Vec<_> = addresses
         .into_iter()
-        .filter(|a| access(a.ip(), allow_private) == Access::Allowed)
+        .filter(|a| policy.access(a.ip()) == Access::Allowed)
         .collect();
     ensure!(!allowed.is_empty(), "no address this server may connect to");
     Ok(allowed)
 }
 
 /// Open the TCP side.
-pub async fn connect(target: &Target, allow_private: bool) -> Result<TcpStream> {
-    let allowed = addresses(target, allow_private).await?;
+pub async fn connect(target: &Target, policy: &Policy) -> Result<TcpStream> {
+    let allowed = addresses(target, policy).await?;
     let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(&allowed[..]))
         .await
         .context("timed out")??;

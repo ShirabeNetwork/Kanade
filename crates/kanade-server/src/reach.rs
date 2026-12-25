@@ -1,5 +1,6 @@
 //! Which addresses the users of this server may reach through it.
 
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket};
 
 use kanade_proto::target::is_public;
@@ -14,7 +15,30 @@ pub enum Access {
     Refused,
 }
 
-pub fn access(ip: IpAddr, allow_private: bool) -> Access {
+#[derive(Debug)]
+pub struct Policy {
+    allow_private: bool,
+    denied: HashSet<IpAddr>,
+}
+
+impl Policy {
+    pub fn new(allow_private: bool, denied: &[IpAddr]) -> Self {
+        Self {
+            allow_private,
+            denied: denied.iter().map(IpAddr::to_canonical).collect(),
+        }
+    }
+
+    pub fn access(&self, ip: IpAddr) -> Access {
+        let ip = ip.to_canonical();
+        if self.denied.contains(&ip) {
+            return Access::Refused;
+        }
+        access(ip, self.allow_private)
+    }
+}
+
+fn access(ip: IpAddr, allow_private: bool) -> Access {
     if allow_private {
         Access::Allowed
     } else if !is_public(ip) {
@@ -57,6 +81,18 @@ fn is_own(ip: IpAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_addresses_are_denied_in_both_ip_forms() {
+        let v4 = "192.0.2.3".parse().unwrap();
+        let mapped = "::ffff:192.0.2.3".parse().unwrap();
+        for denied in [v4, mapped] {
+            let policy = Policy::new(true, &[denied]);
+            assert_eq!(policy.access(v4), Access::Refused);
+            assert_eq!(policy.access(mapped), Access::Refused);
+            assert_eq!(policy.access("127.0.0.1".parse().unwrap()), Access::Allowed);
+        }
+    }
 
     #[test]
     fn own_addresses() {

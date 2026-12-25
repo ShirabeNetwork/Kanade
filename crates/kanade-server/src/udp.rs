@@ -19,7 +19,7 @@ use tokio::net::UdpSocket;
 use tokio::time::{Instant as Deadline, timeout_at};
 
 use crate::http3::{RecvStream, SendStream};
-use crate::reach::{Access, access, source};
+use crate::reach::{Access, Policy, source};
 use crate::tunnel::addresses;
 
 /// RFC 4787 wants at least two minutes for a mapping without traffic.
@@ -68,7 +68,7 @@ pub struct Bound {
     v4: Option<UdpSocket>,
     v6: Option<UdpSocket>,
     addresses: Vec<SocketAddr>,
-    allow_private: bool,
+    policy: Arc<Policy>,
     /// Of the addresses that the client has used.
     access: Mutex<HashMap<IpAddr, Access>>,
 }
@@ -277,7 +277,7 @@ impl Sockets {
 }
 
 impl Bound {
-    pub async fn new(allow_private: bool) -> Result<Self> {
+    pub async fn new(policy: Arc<Policy>) -> Result<Self> {
         // Addresses for documentation. Nothing is sent to them.
         let v4 = source(Ipv4Addr::new(192, 0, 2, 1).into());
         let v6 = source(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).into());
@@ -287,7 +287,7 @@ impl Bound {
             v4: None,
             v6: None,
             addresses: Vec::new(),
-            allow_private,
+            policy,
             access: Mutex::default(),
         };
         for ip in [v4, v6].into_iter().flatten() {
@@ -312,7 +312,7 @@ impl Bound {
         }
         let access = *known
             .entry(to.ip())
-            .or_insert_with_key(|ip| access(*ip, self.allow_private));
+            .or_insert_with_key(|ip| self.policy.access(*ip));
         match access {
             _ if to.port() == 0 => false,
             Access::Allowed => true,
@@ -360,8 +360,8 @@ async fn bind(v6: bool) -> io::Result<UdpSocket> {
 }
 
 /// A socket that talks to `target` only.
-pub async fn connect(target: &Target, allow_private: bool) -> Result<UdpSocket> {
-    let address = addresses(target, allow_private).await?[0];
+pub async fn connect(target: &Target, policy: &Policy) -> Result<UdpSocket> {
+    let address = addresses(target, policy).await?[0];
     let socket = bind(address.is_ipv6()).await?;
     socket.connect(address).await?;
     Ok(socket)
@@ -458,7 +458,10 @@ mod tests {
         let packet = bound::encode(peer.local_addr().unwrap(), b"early");
         let datagram = [&[4], &packet[..]].concat();
         let flows = Flows::default();
-        let open = flows.open(0, Sockets::Any(Bound::new(true).await.unwrap()));
+        let open = flows.open(
+            0,
+            Sockets::Any(Bound::new(Arc::new(Policy::new(true, &[]))).await.unwrap()),
+        );
         let flow = &open.flow;
         for _ in 0..MAX_EARLY + 5 {
             flow.datagram(&datagram);
@@ -496,11 +499,20 @@ mod tests {
     async fn bound_flows_check_every_target() {
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let packet = bound::encode(peer.local_addr().unwrap(), b"private");
-        let strict = Sockets::Any(Bound::new(false).await.unwrap());
+        let strict = Sockets::Any(Bound::new(Arc::new(Policy::new(false, &[]))).await.unwrap());
         let error = strict.send(&packet).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert!(strict.send(&packet[..3]).is_err());
-        let open = Sockets::Any(Bound::new(true).await.unwrap());
+        let open = Sockets::Any(Bound::new(Arc::new(Policy::new(true, &[]))).await.unwrap());
+        let blocked = Arc::new(Policy::new(true, &[peer.local_addr().unwrap().ip()]));
+        let denied = Sockets::Any(Bound::new(Arc::clone(&blocked)).await.unwrap());
+        assert_eq!(
+            denied.send(&packet).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let target = peer.local_addr().unwrap().to_string().parse().unwrap();
+        assert!(connect(&target, &blocked).await.is_err());
+        assert!(crate::tunnel::connect(&target, &blocked).await.is_err());
         open.send(&packet).unwrap();
         assert_eq!(peer.recv(&mut [0; 100]).await.unwrap(), 7);
     }

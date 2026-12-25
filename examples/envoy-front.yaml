@@ -93,6 +93,9 @@ static_resources:
                             - header: { key: x-kanade-peer, value: "%DOWNSTREAM_REMOTE_ADDRESS%" }
                               append_action: OVERWRITE_IF_EXISTS_OR_ADD
                         # END user routes
+                        # Never pass an unmatched tunnel request to the website.
+                        - match: { connect_matcher: {} }
+                          direct_response: { status: 403 }
                         - match: { prefix: / }
                           # Never send proxy credentials or peer metadata to the website.
                           request_headers_to_remove: [proxy-authorization, x-kanade-peer]

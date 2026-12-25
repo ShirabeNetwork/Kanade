@@ -113,6 +113,9 @@ cat >server.toml <<EOF
 listen = "127.0.0.1:8443"
 front = { port = 443, socket = "$work/backend.sock" }
 allow_private_targets = true
+deny_targets = ["192.0.2.99"]
+max_tunnels = 4096
+max_tunnels_per_user = 1024
 users = [{ name = "other", password = "unused" }, { name = "alice", password = "$password" }]
 [tls]
 certificate = "fullchain.pem"
@@ -179,6 +182,17 @@ website 1.1 "" --http1.1
 website 2 "" --http2
 website_headers 1.1 --http1.1
 website_headers 2 --http2
+# The website listener cannot open tunnels, even to its own origin.
+ip netns exec "$ns" python3 - "$name" "$address" <<'PYTEST'
+import socket, ssl, sys
+ctx = ssl.create_default_context(cafile="ca.pem")
+ctx.set_alpn_protocols(["http/1.1"])
+with socket.create_connection((sys.argv[2], 443), 5) as conn:
+    with ctx.wrap_socket(conn, server_hostname=sys.argv[1]) as tls:
+        tls.sendall(b"CONNECT 127.0.0.1:8081 HTTP/1.1\r\nHost: 127.0.0.1:8081\r\n\r\n")
+        status = tls.makefile("rb").readline()
+        assert status.startswith(b"HTTP/1.1 403 "), status
+PYTEST
 python3 "$verify" --config server.toml --kanade-bin "$programs/kanade-server" \
     --domain "$name" --connect-ip "$address" --ca-file ca.pem --path /health --expect-status 200 || fail "front verification"
 for tls in 1.2 1.3; do

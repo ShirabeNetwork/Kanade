@@ -11,6 +11,7 @@
 //! - [`link`]: `kanade://` links for its users;
 //! - [`Server`]: the running server.
 
+mod admission;
 pub mod config;
 mod envoy;
 mod fallback;

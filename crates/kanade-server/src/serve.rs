@@ -24,6 +24,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
+use crate::admission::Admission;
 use crate::config::{Config, Congestion, Tls};
 use crate::envoy::request::Request;
 use crate::envoy::{self, code, endpoint, tls};
@@ -34,6 +35,7 @@ use crate::http3::{self, RecvStream, SendStream, WrongLength, dated};
 use crate::known::Known;
 #[cfg(target_os = "linux")]
 use crate::plain::{self, FromFront, ToFront};
+use crate::reach::Policy;
 use crate::tap::Tap;
 use crate::tunnel::{self, Sink, Source};
 use crate::udp::{self, Bound, Flows, Sockets};
@@ -68,7 +70,8 @@ enum Proxy {
 struct Shared {
     users: Vec<Credentials>,
     fallback: Option<SocketAddr>,
-    allow_private: bool,
+    policy: Arc<Policy>,
+    admission: Admission,
     tap: Arc<Tap>,
     tokens: Mutex<Tokens<Proxy>>,
     known: Known,
@@ -127,7 +130,15 @@ impl Server {
         let shared = Shared {
             users: config.credentials()?,
             fallback: config.fallback.address()?,
-            allow_private: config.allow_private_targets,
+            policy: Arc::new(Policy::new(
+                config.allow_private_targets,
+                &config.deny_targets,
+            )),
+            admission: Admission::new(
+                config.max_tunnels,
+                config.max_tunnels_per_user,
+                config.users.len(),
+            ),
             tap,
             tokens: Mutex::default(),
             known: Known::default(),
@@ -481,6 +492,9 @@ impl Shared {
             };
             return send.answer(status).await;
         };
+        let Some(_permits) = self.admission.try_open(user) else {
+            return send.answer(StatusCode::TOO_MANY_REQUESTS).await;
+        };
         self.known
             .insert(Instant::now(), quic.remote_address().ip());
         if let Some(protocol) = &request.protocol {
@@ -515,7 +529,7 @@ impl Shared {
         send: &mut SendStream,
         recv: &mut RecvStream,
     ) -> Result<()> {
-        let tcp = match tunnel::connect(target, self.allow_private).await {
+        let tcp = match tunnel::connect(target, &self.policy).await {
             Ok(tcp) => tcp,
             Err(e) => {
                 tracing::debug!("{target}: {e:#}");
@@ -544,11 +558,11 @@ impl Shared {
     ) -> Result<()> {
         udp::check(quic)?;
         let sockets = match target {
-            Some(target) => udp::connect(target, self.allow_private)
+            Some(target) => udp::connect(target, &self.policy)
                 .await
                 .with_context(|| target.to_string())
                 .map(Sockets::One),
-            None => Bound::new(self.allow_private).await.map(Sockets::Any),
+            None => Bound::new(Arc::clone(&self.policy)).await.map(Sockets::Any),
         };
         let sockets = match sockets {
             Ok(sockets) => sockets,
@@ -730,6 +744,9 @@ impl Shared {
         let Some(user) = self.authenticate(headers) else {
             return refuse(StatusCode::NOT_FOUND);
         };
+        let Some(_permits) = self.admission.try_open(user) else {
+            return refuse(StatusCode::TOO_MANY_REQUESTS);
+        };
         let authority = head.uri.authority().map_or("", |a| a.as_str());
         let mut recv = FromFront::new(body);
         let mut send;
@@ -762,7 +779,7 @@ impl Shared {
                 let Ok(target) = authority.parse::<Target>() else {
                     return refuse(StatusCode::BAD_REQUEST);
                 };
-                let tcp = match tunnel::connect(&target, self.allow_private).await {
+                let tcp = match tunnel::connect(&target, &self.policy).await {
                     Ok(tcp) => tcp,
                     Err(e) => {
                         tracing::debug!("{target}: {e:#}");
