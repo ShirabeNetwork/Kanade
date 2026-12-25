@@ -1,3 +1,5 @@
+<img src="docs/logo.svg" alt="A red feather, the kanade logo" width="72">
+
 # kanade
 
 > [!IMPORTANT]
