@@ -1,0 +1,53 @@
+# Website on TCP 443. Run independently of the UDP listener in envoy-front.yaml.
+#
+#     envoy --disable-hot-restart -c envoy-front-tcp.yaml
+#
+# Use the same certificate and website in both files. If the UDP port changes,
+# update Alt-Svc here too. This process needs no Kanade logins or runtime flags.
+static_resources:
+  listeners:
+    # HTTP/1.1 and HTTP/2: only the website.
+    - address:
+        socket_address: { address: 0.0.0.0, port_value: 443 }
+      listener_filters:
+        - name: envoy.filters.listener.tls_inspector
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector
+      filter_chains:
+        - transport_socket:
+            name: envoy.transport_sockets.tls
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+              common_tls_context:
+                alpn_protocols: [h2, http/1.1]
+                tls_certificates:
+                  - certificate_chain: { filename: fullchain.pem }
+                    private_key: { filename: privkey.pem }
+          filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: tcp
+                use_remote_address: true
+                server_header_transformation: PASS_THROUGH
+                http_filters:
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+                      suppress_envoy_headers: true
+                route_config:
+                  response_headers_to_add:
+                    - header: { key: alt-svc, value: 'h3=":443"; ma=86400' }
+                  virtual_hosts:
+                    - name: website
+                      domains: ["*"]
+                      routes:
+                        - match: { prefix: / }
+                          route: { cluster: website, timeout: 0s }
+  clusters:
+    - name: website
+      load_assignment:
+        cluster_name: website
+        endpoints:
+          - lb_endpoints:
+              - endpoint: { address: { socket_address: { address: 127.0.0.1, port_value: 8081 } } }

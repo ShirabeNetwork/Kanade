@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# As interop.sh, but with a real Envoy between the network and kanade-server.
+# As interop.sh, with independent TCP and HTTP/3 Envoy processes.
 #
 #   scripts/front.sh <libcronet.so> <directory of the programs> <envoy>
 #
@@ -13,7 +13,7 @@ set -euo pipefail
 library=$(realpath "$1")
 programs=$(realpath "$2")
 envoy=$(realpath "$3")
-config=$(realpath "$(dirname "$0")/../examples/envoy-front.yaml")
+examples=$(realpath "$(dirname "$0")/../examples")
 loss_rate=${LOSS:-0.03}
 udp=$(realpath "$(dirname "$0")/udp.py")
 ends=$(realpath "$(dirname "$0")/ends.py")
@@ -72,7 +72,7 @@ openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
 openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 \
     -extfile <(echo "subjectAltName=DNS:$name") -out fullchain.pem 2>/dev/null
 
-# GET returns the test file, POST the digest of what it got.
+# A small page for repeated TLS checks, a full download and an upload.
 head -c 4000000 /dev/urandom >data
 cat >target.py <<'PY'
 import hashlib, http.server
@@ -83,7 +83,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
     def do_GET(self):
-        self.reply(open("data", "rb").read())
+        self.reply(b"ready" if self.path == "/health" else open("data", "rb").read())
     def do_POST(self):
         body = self.rfile.read(int(self.headers["content-length"]))
         self.reply(hashlib.sha256(body).hexdigest().encode())
@@ -103,19 +103,56 @@ EOF
 RUST_LOG=debug ip netns exec "$ns" "$programs/kanade-server" --config server.toml >server.log 2>&1 &
 
 login=$(printf 'alice:%s' "$password" | base64 -w0)
-sed "s|Basic [A-Za-z0-9+/=]*|Basic $login|; s|/etc/.*crt|ca.pem|" "$config" >envoy.yaml
-ip netns exec "$ns" "$envoy" -c envoy.yaml --concurrency "${WORKERS:-2}" --disable-hot-restart >envoy.log 2>&1 &
-for _ in $(seq 100); do
-    grep -qs 'starting main dispatch loop' envoy.log && break
-    sleep 0.1
+sed "s|Basic [A-Za-z0-9+/=]*|Basic $login|; s|/etc/.*crt|ca.pem|" "$examples/envoy-front.yaml" >h3.yaml
+cp "$examples/envoy-front-tcp.yaml" tcp.yaml
+if grep -Eq 'allow_multiplexed_upstream_half_close|proxy-authorization' tcp.yaml; then
+    fail "the TCP website must have neither the tunnel runtime setting nor logins"
+fi
+
+start_envoy() {
+    local service=$1
+    ip netns exec "$ns" "$envoy" -c "$service.yaml" --concurrency "${WORKERS:-2}" \
+        --disable-hot-restart >"$service.log" 2>&1 &
+    envoy_pid=$!
+    for _ in $(seq 100); do
+        kill -0 "$envoy_pid" 2>/dev/null || fail "$service stopped at startup"
+        if grep -qs 'starting main dispatch loop' "$service.log"; then return; fi
+        sleep 0.1
+    done
+    fail "$service was not ready in time"
+}
+
+website() {
+    local version=$1 path=$2 result
+    shift 2
+    result=$(curl -q -fsS --noproxy '*' --max-time 25 --cacert ca.pem --resolve "$name:443:$address" \
+        --output response --write-out '%{http_version} %{response_code}' "$@" "https://$name/$path") ||
+        fail "website, HTTP/$version $*"
+    [ "$result" = "$version 200" ] || fail "expected HTTP/$version 200, got $result"
+    if [ "$path" = health ]; then
+        printf ready | cmp - response || fail "website health, HTTP/$version"
+    else
+        cmp data response || fail "website download, HTTP/$version"
+    fi
+}
+
+start_envoy tcp
+tcp=$envoy_pid
+start_envoy h3
+h3=$envoy_pid
+website 1.1 "" --http1.1
+website 2 "" --http2
+for tls in 1.2 1.3; do
+    website 1.1 health --http1.1 "--tlsv$tls" --tls-max "$tls"
+    website 2 health --http2 "--tlsv$tls" --tls-max "$tls"
 done
 
-# TCP is only for the website.
-for version in --http1.1 --http2; do
-    curl -sS --fail --max-time 20 $version --cacert ca.pem --resolve "$name:443:$address" "https://$name/" | cmp - data ||
-        fail "the website over TCP, $version"
-done
-
+# Stop the TCP website. The real client below must still work in both modes.
+kill "$tcp"
+wait "$tcp" || fail "TCP shutdown"
+if curl --version | grep -qw HTTP3; then
+    website 3 health --http3-only
+fi
 for loss in b2on recovery; do
     cat >client.toml <<EOF
 server = { name = "$name", ip = "$address", username = "alice", password = "$password", ca = "ca.pem" }
@@ -158,3 +195,13 @@ EOF
     wait "$client" || true
     echo "$loss: ok"
 done
+
+# Restart TCP and stop HTTP/3. Neither service may own the other's port.
+start_envoy tcp
+tcp=$envoy_pid
+kill "$h3"
+wait "$h3" || fail "HTTP/3 shutdown"
+website 1.1 health --http1.1
+website 2 health --http2
+kill -0 "$tcp" || fail "TCP did not survive the HTTP/3 shutdown"
+echo "independent front services: ok"

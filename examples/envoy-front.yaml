@@ -1,10 +1,7 @@
-# Envoy in front of the website and of kanade-server, on one Linux machine:
+# HTTP/3 on UDP 443. Run the website on TCP in a separate Envoy process.
 #
-#     TCP 443 ──► Envoy ──► website, 127.0.0.1:8081
-#     UDP 443 ──► Envoy ─┬► website                        everybody else
-#                        └► kanade-server, 127.0.0.1:8443  CONNECT with a login
-#
-#     envoy -c envoy-front.yaml      tested with 1.40.2 as it is released
+#     envoy --disable-hot-restart -c envoy-front.yaml
+#     envoy --disable-hot-restart -c envoy-front-tcp.yaml
 #
 # server.toml needs `listen = "127.0.0.1:8443"` and `front = { port = 443 }`.
 # To change here: the logins (two places for each user), the server's name
@@ -13,6 +10,7 @@ layered_runtime:
   layers:
     - name: static
       static_layer:
+        # Process-wide. Keep this setting out of the TCP website process.
         # Off by default. Without it, a target that ends its half of a TCP
         # connection first cuts off what the client still sends.
         envoy.reloadable_features.allow_multiplexed_upstream_half_close: true
@@ -44,7 +42,7 @@ static_resources:
                 common_tls_context:
                   # The files that kanade-server uses. Envoy reads them once;
                   # restart it after a renewal.
-                  tls_certificates: &certificate
+                  tls_certificates:
                     - certificate_chain: { filename: fullchain.pem }
                       private_key: { filename: privkey.pem }
           filters:
@@ -56,7 +54,7 @@ static_resources:
                 use_remote_address: true
                 server_header_transformation: PASS_THROUGH
                 http3_protocol_options: { allow_extended_connect: true, disable_qpack: true }
-                http_filters: &filters
+                http_filters:
                   - name: envoy.filters.http.router
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
@@ -92,38 +90,6 @@ static_resources:
                           request_headers_to_add:
                             - header: { key: x-kanade-peer, value: "%DOWNSTREAM_REMOTE_ADDRESS%" }
                               append_action: OVERWRITE_IF_EXISTS_OR_ADD
-                        - match: { prefix: / }
-                          route: { cluster: website, timeout: 0s }
-    # HTTP/1.1 and HTTP/2: only the website.
-    - address:
-        socket_address: { address: 0.0.0.0, port_value: 443 }
-      listener_filters:
-        - name: envoy.filters.listener.tls_inspector
-          typed_config:
-            "@type": type.googleapis.com/envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector
-      filter_chains:
-        - transport_socket:
-            name: envoy.transport_sockets.tls
-            typed_config:
-              "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
-              common_tls_context:
-                alpn_protocols: [h2, http/1.1]
-                tls_certificates: *certificate
-          filters:
-            - name: envoy.filters.network.http_connection_manager
-              typed_config:
-                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
-                stat_prefix: tcp
-                use_remote_address: true
-                server_header_transformation: PASS_THROUGH
-                http_filters: *filters
-                route_config:
-                  response_headers_to_add:
-                    - header: { key: alt-svc, value: 'h3=":443"; ma=86400' }
-                  virtual_hosts:
-                    - name: website
-                      domains: ["*"]
-                      routes:
                         - match: { prefix: / }
                           route: { cluster: website, timeout: 0s }
   clusters:

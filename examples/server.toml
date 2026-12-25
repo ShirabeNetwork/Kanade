@@ -11,8 +11,8 @@ congestion = "bbr"
 allow_private_targets = false
 
 # On Linux: an Envoy on this machine has UDP 443 and passes the users' requests
-# on, see envoy-front.yaml. Then nobody else reaches this server, and
-# [fallback] is not needed.
+# on. Use envoy-front.yaml for UDP and envoy-front-tcp.yaml for TCP in
+# separate processes. Remove the [fallback] section below in this mode.
 # front = { port = 443 }
 
 # PEM files, relative to this file. Obtain and renew them with another tool

@@ -122,25 +122,36 @@ The server does not check that it is Envoy that answers there.
 On Linux, Envoy can have UDP 443 as well and pass on only what users send. It is the released program, version 1.40.2 in the tests, without a change or an extension.
 
 ```text
-TCP 443 ──► Envoy ──► website, 127.0.0.1:8081
-UDP 443 ──► Envoy ─┬► website                        everybody else
-                   └► kanade-server, 127.0.0.1:8443  CONNECT with a login
+TCP 443 ──► Envoy (TCP) ──► website, 127.0.0.1:8081
+UDP 443 ──► Envoy (H3) ─┬► website                        everybody else
+                        └► kanade-server, 127.0.0.1:8443  CONNECT with a login
 ```
 
-[`examples/envoy-front.yaml`](../examples/envoy-front.yaml) is a complete configuration for this. `server.toml` needs two lines more, and no `fallback`:
+Run two independent services. [`envoy-front-tcp.yaml`](../examples/envoy-front-tcp.yaml) serves HTTP/1.1 and HTTP/2. [`envoy-front.yaml`](../examples/envoy-front.yaml) serves HTTP/3 and passes authenticated tunnels to kanade-server. The HTTP/3 process needs the process-wide `allow_multiplexed_upstream_half_close` setting so a target can finish sending while the client continues to upload. Separate processes keep the TCP website on the default settings and let either listener restart independently. Both serve the website directly.
+
+Use the same certificate and website address in both files. Change the server name and both login entries for each user in the HTTP/3 file. Keep that file private. If you used the combined example, copy your settings into both new files before replacing the old service. The new `envoy-front.yaml` listens only on UDP.
+
+Run each command in its own service, with the certificate paths relative to its working directory. For hot restart, use [distinct base IDs](https://www.envoyproxy.io/docs/envoy/latest/operations/cli#cmdoption-base-id) in place of `--disable-hot-restart`.
+
+```sh
+envoy --disable-hot-restart -c envoy-front-tcp.yaml
+envoy --disable-hot-restart -c envoy-front.yaml
+```
+
+Set these two values in `server.toml` and remove the entire `[fallback]` section.
 
 ```toml
 listen = "127.0.0.1:8443"
 front = { port = 443 }
 ```
 
-The server keeps its certificate, since Envoy passes UDP on over HTTP/3. After a renewal, send it `SIGHUP` and restart Envoy.
+The server keeps its certificate, since Envoy passes UDP on over HTTP/3. After a renewal, send it `SIGHUP` and restart both Envoy services. If you change the public UDP port, update the UDP listener, `front.port` and the `Alt-Svc` header in the TCP configuration together.
 
 Clients notice nothing: their configuration and their links stay the same.
 
 **Which one?** Strangers talk to Envoy itself here, so how it retransmits, paces and closes is Envoy's too, and the server has [nothing to imitate](#what-strangers-see). In return,
 
-- every user is in both files, in Envoy's with `Basic ` and the Base64 of `name:password`. A login that is missing there gets the answer that strangers get;
+- every user must appear in `server.toml` and `envoy-front.yaml`. The latter uses `Basic ` followed by the Base64 of `name:password`. A login missing there gets the answer that strangers get;
 - Envoy's congestion control decides about downloads, not `congestion`;
 - it takes [more work](#envoy-in-front) for the same traffic.
 
@@ -729,7 +740,7 @@ Envoy and the server together took about twice the processor time of the server 
 
 An implementation of your own needs `kanade-proto` and, for recovery, a way to see the UDP datagrams of a QUIC connection and to add some. The server does it with a socket wrapper for quinn (`crates/kanade-server/src/tap.rs`), and behind an Envoy with a packet socket (`front.rs`). Chromium has no such hook, so the client puts a UDP relay on the loopback interface in between (`crates/kanade-client/src/relay.rs`) and points Chromium at it with a host resolver rule. TLS still runs from Chromium to the server; the relay handles only encrypted packets.
 
-`cargo test --workspace` needs neither libcronet nor a network: the end-to-end tests replace Chromium with quinn and drop packets on purpose. `scripts/loopback.py` runs both programs with a real libcronet on any system, `scripts/interop.sh` on Linux across a link that loses packets. Both need a libcronet that carries UDP. `scripts/front.sh` does the same with an Envoy in front of the server. `scripts/envoy.py` compares the server with Envoy. `scripts/udp_limits.py` made [these measurements](#udp-limits-large-packets-and-changing-ports).
+`cargo test --workspace` needs neither libcronet nor a network: the end-to-end tests replace Chromium with quinn and drop packets on purpose. `scripts/loopback.py` runs both programs with a real libcronet on any system, `scripts/interop.sh` on Linux across a link that loses packets. Both need a libcronet that carries UDP. `scripts/front.sh` also checks the two front services together and separately, including TLS negotiation and tunnel half-close. `scripts/envoy.py` compares the server with Envoy. `scripts/udp_limits.py` made [these measurements](#udp-limits-large-packets-and-changing-ports).
 
 ## 9. Inspiration and licences
 
