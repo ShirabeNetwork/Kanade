@@ -13,7 +13,7 @@ use quinn::crypto::rustls::QuicServerConfig;
 use quinn::crypto::{self, ExportKeyingMaterialError, KeyPair, Keys, UnsupportedVersion};
 use quinn_proto::transport_parameters::TransportParameters;
 use quinn_proto::{Side, TransportError, TransportErrorCode};
-use rustls::quic::{KeyChange, Secrets, ServerConnection, Version};
+use rustls::quic::{KeyChange, Secrets, ServerConnection, Space, Version};
 use rustls::server::ProducesTickets;
 
 /// QUIC version 1.
@@ -105,6 +105,7 @@ impl crypto::ServerConfig for Config {
         Box::new(Session {
             config: self,
             tls,
+            space: Space::Initial,
             next: None,
         })
     }
@@ -179,6 +180,8 @@ fn theirs(parameters: &[u8]) -> Vec<u8> {
 struct Session {
     config: Arc<Config>,
     tls: ServerConnection,
+    /// Where the client's next handshake message is.
+    space: Space,
     next: Option<Secrets>,
 }
 
@@ -216,17 +219,21 @@ impl crypto::Session for Session {
     }
 
     fn read_handshake(&mut self, data: &[u8]) -> Result<bool, TransportError> {
-        match self.tls.read_hs(data) {
-            Ok(()) => Ok(false),
-            Err(error) => Err(match self.tls.alert() {
-                Some(alert) => TransportError {
-                    code: TransportErrorCode::crypto(alert.into()),
-                    frame: None,
-                    reason: describe(alert.into(), &error),
-                },
-                None => TransportError::PROTOCOL_VIOLATION(error.to_string()),
-            }),
-        }
+        let Err(error) = self.tls.read_hs_in_space(data, self.space) else {
+            return Ok(false);
+        };
+        let (code, reason) = match self.tls.alert() {
+            Some(alert) => (
+                TransportErrorCode::crypto(alert.into()),
+                describe(self.space, alert.into(), &error),
+            ),
+            None => (TransportErrorCode::PROTOCOL_VIOLATION, error.to_string()),
+        };
+        Err(TransportError {
+            code,
+            frame: None,
+            reason,
+        })
     }
 
     fn transport_parameters(&self) -> Result<Option<TransportParameters>, TransportError> {
@@ -240,7 +247,10 @@ impl crypto::Session for Session {
 
     fn write_handshake(&mut self, out: &mut Vec<u8>) -> Option<Keys> {
         let keys = match self.tls.write_hs(out)? {
-            KeyChange::Handshake { keys } => keys,
+            KeyChange::Handshake { keys } => {
+                self.space = Space::Handshake;
+                keys
+            }
             KeyChange::OneRtt { keys, next } => {
                 self.next = Some(next);
                 keys
@@ -271,21 +281,19 @@ impl crypto::Session for Session {
         false
     }
 
+    /// Nothing here asks for it.
     fn export_keying_material(
         &self,
-        out: &mut [u8],
-        label: &[u8],
-        context: &[u8],
+        _: &mut [u8],
+        _: &[u8],
+        _: &[u8],
     ) -> Result<(), ExportKeyingMaterialError> {
-        self.tls
-            .export_keying_material(out, label, Some(context))
-            .map(|_| ())
-            .map_err(|_| ExportKeyingMaterialError)
+        Err(ExportKeyingMaterialError)
     }
 }
 
 /// Words for a failed handshake, those of Envoy's TLS library where known.
-fn describe(alert: u8, error: &rustls::Error) -> String {
+fn describe(space: Space, alert: u8, error: &rustls::Error) -> String {
     let text = match alert {
         50 => {
             "decode error. SSLErrorStack:[extensions.cc:1561] error:100000be:SSL \
@@ -297,7 +305,11 @@ fn describe(alert: u8, error: &rustls::Error) -> String {
         }
         _ => &error.to_string(),
     };
-    format!("28:TLS handshake failure (ENCRYPTION_INITIAL) {alert}: {text}")
+    let level = match space {
+        Space::Initial => "INITIAL",
+        _ => "HANDSHAKE",
+    };
+    format!("28:TLS handshake failure (ENCRYPTION_{level}) {alert}: {text}")
 }
 
 #[cfg(test)]

@@ -80,3 +80,24 @@ jobs:
       # On a link that loses packets.
       - if: runner.os == 'Linux'
         run: sudo scripts/interop.sh libcronet/libcronet.so
+
+  # What strangers see, next to a real Envoy.
+  envoy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: envoy-${{ hashFiles('Cargo.lock') }}
+      - run: cargo build -p kanade-server --locked
+      - run: python3 -m venv venv && venv/bin/pip install aioquic==1.10.0
+      - run: venv/bin/python scripts/envoy.py target/debug/kanade-server answers
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: answers
+          path: answers

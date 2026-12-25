@@ -166,9 +166,10 @@ forward = [{{ listen = "127.0.0.1:{forward}", target = "{website}" }}]
         target.shutdown()
 
 
-with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
-    run(
-        pathlib.Path(sys.argv[1]).resolve(),
-        [pathlib.Path(d).resolve() for d in sys.argv[2:] or ["target/debug"]],
-        pathlib.Path(directory).resolve(),
-    )
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+        run(
+            pathlib.Path(sys.argv[1]).resolve(),
+            [pathlib.Path(d).resolve() for d in sys.argv[2:] or ["target/debug"]],
+            pathlib.Path(directory).resolve(),
+        )

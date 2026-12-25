@@ -2,7 +2,8 @@
 
     python3 scripts/probe.py <port on 127.0.0.1>      needs aioquic 1.x
 
-Prints one JSON object. scripts/envoy.py compares two of them.
+Prints one JSON object; scripts/envoy.py compares two of them. The site behind the server
+is the one in that script.
 """
 
 import asyncio
@@ -251,13 +252,33 @@ def many(count):
     return request("GET", b"/", *((b"x-%d" % i, b"1") for i in range(count - 5)))
 
 
+def large(size):
+    """A request whose fields count this much (RFC 9114, section 4.2.2)."""
+    fields = [*request(), (b"x-big", b""), (b"x-big", b"")]
+    missing = size - sum(len(k) + len(v) + 32 for k, v in fields)
+    return [*fields[:-2], *((b"x-big", b"a" * n) for n in (missing // 2, missing - missing // 2))]
+
+
 TARGET = (b":authority", b"example.com:443")
+SIGNS = "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"
 WRONG = (b"proxy-authorization", b"Basic YTpi")
 MASQUE = b"/.well-known/masque/udp/192.0.2.1/53/"
 REQUESTS = {
     "GET /": request(),
     "GET /none": request(path=b"/none"),
     "GET /big": request(path=b"/big"),
+    "GET /chunked": request(path=b"/chunked"),
+    "GET /204": request(path=b"/204"),
+    "GET /304": request(path=b"/304"),
+    "GET /hints": request(path=b"/hints"),
+    "GET /close": request(path=b"/close"),
+    "GET /garbage": request(path=b"/garbage"),
+    "GET /half": request(path=b"/half"),
+    "HEAD /chunked": request("HEAD", b"/chunked"),
+    "HEAD /close": request("HEAD", b"/close"),
+    "GET without an end": (request(), None, False),
+    "POST without an end": (request("POST"), b"a=b", False),
+    "POST /early without an end": (request("POST", b"/early"), b"a=b", False),
     "HEAD /": request("HEAD"),
     "POST /": (request("POST"), b"a=b"),
     "PUT /none": (request("PUT", b"/none"), b"a=b"),
@@ -298,7 +319,6 @@ REQUESTS = {
     "empty authority": request(authority=b""),
     "authority with user": request(authority=b"a@" + HOST),
     "authority with port": request(authority=HOST + b":443"),
-    "authority with slash": request(authority=HOST + b"/"),
     "authority with space": request(authority=b"a b"),
     "authority in capitals": request(authority=HOST.upper()),
     "host and authority": request("GET", b"/", (b"host", HOST)),
@@ -314,14 +334,7 @@ REQUESTS = {
     "path with space": request(path=b"/a b"),
     "path //": request(path=b"//none"),
     "path with ..": request(path=b"/a/../none"),
-    "path with %": request(path=b"/%"),
     "path with %00": request(path=b"/%00"),
-    "path with quote": request(path=b'/"a'),
-    "path with <": request(path=b"/<a>"),
-    "path with ^": request(path=b"/^a"),
-    "path with `": request(path=b"/`a"),
-    "path with backslash": request(path=b"/\\a"),
-    "path with {|}": request(path=b"/{|}"),
     "path with bytes above 127": request(path=b"/\xc3\xa9"),
     "path with control character": request(path=b"/\x01"),
     "query with <": request(path=b"/?<a>"),
@@ -342,7 +355,6 @@ REQUESTS = {
     "response pseudo-header": [(b":status", b"200"), *request()],
     "pseudo-header after others": [*request()[:3], (b"accept", b"*/*"), request()[3]],
     "upper-case name": request("GET", b"/", (b"X-Foo", b"1")),
-    "empty name": request("GET", b"/", (b"", b"1")),
     "name with space": request("GET", b"/", (b"a b", b"1")),
     "value with newline": request("GET", b"/", (b"x-foo", b"a\nb")),
     "value with NUL": request("GET", b"/", (b"x-foo", b"a\0b")),
@@ -352,8 +364,6 @@ REQUESTS = {
     "value with 0x7f": request("GET", b"/", (b"x-foo", b"a\x7fb")),
     "value with tab": request("GET", b"/", (b"x-foo", b"a\tb")),
     "empty value": request("GET", b"/", (b"x-foo", b"")),
-    "name with colon": request("GET", b"/", (b"x:foo", b"1")),
-    "name with other signs": request("GET", b"/", (b"x!#$%&'*+.^`|~-1", b"1")),
     "value with spaces around it": request("GET", b"/", (b"x-foo", b" a ")),
     "connection: close": request("GET", b"/", (b"connection", b"close")),
     "transfer-encoding: chunked": request("GET", b"/", (b"transfer-encoding", b"chunked")),
@@ -365,7 +375,6 @@ REQUESTS = {
     "proxy-connection": request("GET", b"/", (b"proxy-connection", b"close")),
     "http2-settings": request("GET", b"/", (b"http2-settings", b"a")),
     "trailer": request("GET", b"/", (b"trailer", b"x-foo")),
-    "name with underscore": request("GET", b"/", (b"x_foo", b"1")),
     "content-length: a": request("GET", b"/", (b"content-length", b"a")),
     "content-length: 0": request("GET", b"/", (b"content-length", b"0")),
     "content-length: +0": request("GET", b"/", (b"content-length", b"+0")),
@@ -379,13 +388,14 @@ REQUESTS = {
     "two content-lengths": (request("POST", b"/", (b"content-length", b"3"),
                                     (b"content-length", b"4")), b"a=b"),
     "expect: 100-continue": (request("POST", b"/", (b"expect", b"100-continue")), b"a=b"),
-    "headers of 40 kB": request("GET", b"/", (b"x-big", b"a" * 40_000)),
-    "headers of 59 kB": request("GET", b"/", (b"x-big", b"a" * 59_000)),
-    "headers of 61 kB": request("GET", b"/", *(((b"x-big", b"a" * 30_500),) * 2)),
-    "headers of 90 kB": request("GET", b"/", *(((b"x-big", b"a" * 30_000),) * 3)),
-    "95 headers": many(95),
-    "96 headers": many(96),
-    "97 headers": many(97),
+    "headers of 40 kB": large(40_000),
+    "headers of 60 KiB": large(60 << 10),
+    "headers of 60 KiB and a byte": large((60 << 10) + 1),
+    "headers of 90 kB": large(90_000),
+    "method with other signs": request("!#$%&'*+.^`|~-"),
+    **{f"authority with {c}": request(authority=b"a" + c.encode()) for c in SIGNS},
+    **{f"path with {c}": request(path=b"/a" + c.encode()) for c in SIGNS},
+    **{f"name with {c}": request("GET", b"/", (b"x" + c.encode(), b"1")) for c in SIGNS},
     "100 headers": many(100),
     "101 headers": many(101),
     "120 headers": many(120),
@@ -414,6 +424,7 @@ ON_REQUEST_STREAM = {
     "unknown frame, then GET": (b"\x21\1a" + HEADERS, True),
     "HEADERS that are garbage": (b"\1\4\xff\xff\xff\xff", False),
     "HEADERS that are empty": (b"\1\0", True),
+    "HEADERS with an empty name": (b"\1" + encode_uint_var(len(GET) + 3) + GET + b"\x20\1a", True),
     "HEADERS that use the dynamic table": (b"\1\3\2\0\x80", True),
     "HEADERS that end early": (b"\1\x0a\0\0\xd1", True),
     "HEADERS of 1 GB": (b"\1" + encode_uint_var(1 << 30) + b"\0\0", False),
@@ -639,7 +650,7 @@ def frames(b):
 
 
 async def packet_sizes(client):
-    """The sizes of the packets that carry a large answer."""
+    """The size of the packets that carry a large answer."""
     await client.ask(request(path=b"/big"), seconds=6)
     sizes = {}
     for trace in client._quic.configuration.quic_logger.to_dict()["traces"]:
@@ -647,7 +658,7 @@ async def packet_sizes(client):
             if e["name"].endswith("packet_received"):
                 size = e["data"]["raw"]["length"]
                 sizes[size] = sizes.get(size, 0) + 1
-    return sorted(sizes.items(), key=lambda s: -s[1])[:3]
+    return max(sizes, key=sizes.get)
 
 
 def udp(port, data, seconds=0.6):
@@ -684,7 +695,7 @@ async def main(port):
     for Connection.length in (9, 18, 20):
         first[f"the server's ID after {Connection.length} bytes"] = await with_client(port, ids)
     Connection.length = 8
-    out["packet sizes"] = await with_client(port, packet_sizes)
+    out["packet size"] = await with_client(port, packet_sizes)
     out["framing"] = await with_client(port, framing, raw=True)
     out["tickets"] = await with_client(port, tickets)
 
