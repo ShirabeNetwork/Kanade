@@ -196,8 +196,14 @@ def run(program, work, results):
 
     config = configuration(sites, {n: p for (who, n), p in ports.items() if who == "envoy"})
     (work / "envoy.json").write_text(json.dumps(config))
-    start("envoy", envoy(work), "-c", "envoy.json", "--concurrency", "1",
-          "--disable-hot-restart")
+    theirs = envoy(work)
+    # The example for users has the names of its files.
+    for name, file in (("fullchain.pem", "cert.pem"), ("privkey.pem", "key.pem")):
+        (work / name).symlink_to(file)
+    example = pathlib.Path(__file__).resolve().parent.parent / "examples/envoy.yaml"
+    subprocess.run([theirs, "--mode", "validate", "-c", example], cwd=work, check=True,
+                   stderr=subprocess.DEVNULL)
+    start("envoy", theirs, "-c", "envoy.json", "--concurrency", "1", "--disable-hot-restart")
     for (who, name), port in ports.items():
         if who == "kanade":
             fallback = f'upstream = "127.0.0.1:{sites[name]}"' if name in sites else ""

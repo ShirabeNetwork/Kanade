@@ -264,9 +264,8 @@ pub async fn control(quic: Connection) -> Result<()> {
     Err(close(&quic, fault))
 }
 
-/// Types of unidirectional streams.
+/// Types of unidirectional streams. The one in between is for pushes.
 const CONTROL: u64 = 0;
-const PUSH: u64 = 1;
 const ENCODER: u64 = 2;
 const DECODER: u64 = 3;
 

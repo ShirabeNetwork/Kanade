@@ -1,0 +1,57 @@
+# Envoy next to kanade-server, for the same website on TCP 443. Envoy speaks
+# HTTP/1.1 and HTTP/2 there, kanade-server HTTP/3 on UDP 443.
+#
+#     envoy -c envoy.yaml      1.40.2 is what kanade-server looks like
+static_resources:
+  listeners:
+    - address:
+        socket_address: { address: "::", port_value: 443, ipv4_compat: true }
+      listener_filters:
+        - name: envoy.filters.listener.tls_inspector
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector
+      filter_chains:
+        - transport_socket:
+            name: envoy.transport_sockets.tls
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+              common_tls_context:
+                alpn_protocols: [h2, http/1.1]
+                # The files that kanade-server uses. Envoy reads them once;
+                # restart it after a renewal.
+                tls_certificates:
+                  - certificate_chain: { filename: fullchain.pem }
+                    private_key: { filename: privkey.pem }
+          filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: website
+                # As kanade-server does it: the website's headers and no others.
+                server_header_transformation: PASS_THROUGH
+                http2_protocol_options: { allow_connect: true }
+                http_filters:
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+                      suppress_envoy_headers: true
+                route_config:
+                  virtual_hosts:
+                    - name: website
+                      domains: ["*"]
+                      # Tells browsers that there is HTTP/3.
+                      response_headers_to_add:
+                        - header: { key: alt-svc, value: 'h3=":443"; ma=86400' }
+                      routes:
+                        - match: { prefix: / }
+                          route: { cluster: website, timeout: 0s }
+  clusters:
+    - name: website
+      load_assignment:
+        cluster_name: website
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    # The same as `fallback.upstream` in server.toml.
+                    socket_address: { address: 127.0.0.1, port_value: 8080 }

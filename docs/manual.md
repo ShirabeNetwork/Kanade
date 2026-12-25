@@ -76,7 +76,7 @@ kanade-server --config server.toml --link proxy.example.org   # print links for 
 | `allow_private_targets` | `false` | Let users reach loopback, private and reserved addresses, and every address of the server itself. The check applies to resolved addresses. |
 | `tls.certificate`, `tls.key` | required | PEM files, relative to the configuration file. |
 | `users[].name`, `users[].password` | required | At least one user. Names must not contain a colon. |
-| `fallback.upstream` | none | `host:port` of a plain HTTP/1.1 server. Without it, visitors get an empty 404. |
+| `fallback.upstream` | none | `host:port` of a plain HTTP/1.1 server. Without it, visitors get an empty 404. See [below](#what-strangers-see). |
 
 Unknown keys are errors. `RUST_LOG=debug` shows why individual requests fail; it also shows the targets users connect to.
 
@@ -84,17 +84,43 @@ Unknown keys are errors. `RUST_LOG=debug` shows why individual requests fail; it
 
 **Certificate.** Any tool that writes PEM files will do. On Unix, send the server `SIGHUP` after a renewal. Existing connections stay, and if the new files are unusable the server keeps the old certificate.
 
-**TCP 443.** The server only speaks HTTP/3, over UDP. A site that answers on UDP 443 and not on TCP 443 is unusual. Run a normal web server for the same name on TCP 443, let it send `Alt-Svc: h3=":443"; ma=86400`, and use the same content as the fallback.
+**TCP 443.** The server only speaks HTTP/3, over UDP. A site that answers on UDP 443 and not on TCP 443 is unusual. Run a web server for the same name on TCP 443, let it send `Alt-Svc: h3=":443"; ma=86400`, and use the same content as the fallback. The best choice is Envoy, because that is what the server [looks like](#what-strangers-see); [`examples/envoy.yaml`](../examples/envoy.yaml) is a complete configuration.
 
 **UDP.** Every flow has sockets of its own. A flow for one target receives nothing from anybody else. A [bound flow](#bound-flows) has a port for IPv4 and one for IPv6, through which the client reaches all targets and anybody reaches the client; `allow_private_targets` is checked for every packet it sends. A flow ends with its request or after three minutes without a packet. Raise the limit on open files (`LimitNOFILE` in systemd) for many users.
 
-**Fallback.** Requests go to `fallback.upstream` with the original path, headers and body, plus `X-Forwarded-For` and `X-Forwarded-Proto: https`. Connection-specific headers are removed. A CONNECT request without valid credentials gets a 405, as from a web server that does not know the method.
+**Fallback.** Requests go to `fallback.upstream` with the original path, headers and body, plus `X-Forwarded-For` and `X-Forwarded-Proto: https`. Connection-specific headers are removed. A request with a body that does not say how long it is arrives with `Transfer-Encoding: chunked`.
 
 **The server's own addresses.** Connections from a machine to itself usually pass its firewall, so users could reach services that are closed to the internet. Without `allow_private_targets` the server refuses its machine's public addresses too, and with them a website on the same machine. Only [bound flows](#bound-flows) reach each other there. It cannot know addresses that only something in front of it has: a router that translates addresses, or the host of its container. Close such services there.
 
 **Privileges.** Port 443 needs root or `CAP_NET_BIND_SERVICE`. Nothing else does; prefer the capability.
 
 **Socket buffers.** The server asks for 4 MiB each way. On Linux, `net.core.rmem_max` and `net.core.wmem_max` limit what it gets.
+
+### What strangers see
+
+Somebody who suspects a proxy can ask it questions that no browser asks, such as malformed requests and packets of connections that never existed. Every HTTP/3 implementation reacts in its own way, and one that no web server uses stands out.
+
+To everybody who is not a user, this server looks like [Envoy](https://www.envoyproxy.io) 1.40.2 in front of the fallback website. Envoy is widely used, and it is one of few servers that can have extended CONNECT and HTTP datagrams switched on, which this server has to announce for UDP. The resemblance covers:
+
+- the handshake: transport parameters, session tickets, address tokens and the errors of a failed one;
+- connection IDs, stateless resets and version negotiation;
+- the control stream, and how headers and packets are written;
+- what happens to malformed frames, headers and requests, down to the error codes and texts.
+
+| Request | Answer |
+|---|---|
+| anything but CONNECT | the fallback's, or an empty 404 without a fallback |
+| the same if the fallback does not answer | 503 with Envoy's text |
+| CONNECT without valid credentials | an empty 404 |
+| extended CONNECT without valid credentials | an empty 403, or an empty 404 without a fallback |
+
+`scripts/envoy.py` puts more than 300 questions to this server and to a real Envoy, with a website, with one that is down, and with none. CI runs it for every change and fails if an answer differs that is not on this list:
+
+KNOWN
+
+The Envoy it is compared with has this configuration, apart from certificate and route: `allow_extended_connect`, `disable_qpack`, `max_concurrent_streams: 512`, `server_header_transformation: PASS_THROUGH`, `suppress_envoy_headers`, `enable_early_data: false`, and a route `timeout` of `0s`. None of Envoy's code is in this server.
+
+**What this costs.** Envoy derives the token of a stateless reset from the connection ID with a public hash. This server has to do the same, so somebody who sees the packets of a connection can end it with a single forged packet, as with every Envoy. They cannot read or change it. The client connects again.
 
 ## 3. libcronet
 
@@ -449,7 +475,7 @@ A flow is an extended CONNECT request (RFC 9220) as in RFC 9298, "Proxying UDP i
 
 A 200 response opens the flow. `kanade-udp-parts: 1` in it says that the server can put packets together too; only then may either end send parts. Without the header this is plain RFC 9298, and either end works with other software that uses this path. Both ends ignore the capsules in the body, except in [bound flows](#bound-flows). The end of the body is the end of the flow.
 
-The server announces `SETTINGS_ENABLE_CONNECT_PROTOCOL` and `SETTINGS_H3_DATAGRAM`; a server that does not has no UDP. A request without valid credentials gets the same 405 as any other CONNECT, one with another protocol or path a 400, and one for a target that is not allowed or cannot be resolved a 502.
+The server announces `SETTINGS_ENABLE_CONNECT_PROTOCOL` and `SETTINGS_H3_DATAGRAM`; a server that does not has no UDP. A request without valid credentials gets a 403, or a 404 if the server has no fallback. With valid ones, another protocol or path gets a 400, and a target that is not allowed or cannot be resolved a 502.
 
 An HTTP datagram (RFC 9297) of a flow starts with a context ID:
 
@@ -505,7 +531,7 @@ The address is that of the target on the way to the server and that of the sende
 
 ## 6. What it protects against, and what not
 
-**Protected.** The content of tunnels, their targets and the credentials are inside TLS 1.3 between Chromium and the server. An observer sees a QUIC connection of Chromium's to the server's name and address. Somebody who probes the server without credentials sees the fallback website.
+**Protected.** The content of tunnels, their targets and the credentials are inside TLS 1.3 between Chromium and the server. An observer sees a QUIC connection of Chromium's to the server's name and address. Somebody who probes the server without credentials sees the fallback website behind what looks like [Envoy](#what-strangers-see).
 
 **Not protected.**
 
@@ -513,7 +539,7 @@ The address is that of the target on the way to the server and that of the sende
 - *Traffic analysis.* Padding covers the first eight frames, not the volume or timing of a whole connection.
 - *The port of a bound UDP flow.* Whoever finds it can send packets to the application behind it, as with any NAT that lets peers connect. The application has to know its peers itself.
 - *The sizes of UDP packets.* They are not padded. A call looks like a call from outside.
-- *The server's own fingerprint.* The server's QUIC and HTTP/3 are quinn's and h3's, not those of a common web server, and the 405 for CONNECT may differ from that of the website behind it. It announces extended CONNECT and HTTP datagrams to everybody, which few websites do. Somebody who looks for this server in particular can find signs of it.
+- *The server's own fingerprint.* The server [imitates Envoy](#what-strangers-see), but only what the comparison asks for. How it retransmits, paces and acknowledges packets is quinn's way, not Envoy's. Few websites run an Envoy with extended CONNECT and HTTP datagrams switched on. Somebody who looks for this server in particular can still find signs of it.
 - *`recovery` mode.* Two connections with correlated traffic to the same server are not what a browser does. The mode also relays QUIC over the loopback interface, where any local process can send packets to the server from your address. It cannot read or forge the connection.
 - *Repairs as an attack.* A peer that lies on the channel can only make the other side's QUIC stack receive packets that fail authentication. It can waste traffic and time, but it is an authenticated user or your own server.
 - *You against the server's operator.* They see every target and all traffic that is not encrypted by itself.
@@ -611,11 +637,11 @@ This is one run on one network, not a statement about networks in general.
 | `kanade-proto` | Padding, credentials, targets, links, SOCKS5, UDP datagrams, pairing, recovery | none: no sockets, clock, threads or random generator; time and randomness are arguments |
 | `kanade-link` | A recovery engine behind a lock, with a clock and a wake-up | clock only |
 | `kanade-client` | Cronet binding, relay, supervisor, listeners | all |
-| `kanade-server` | QUIC, HTTP/3, tunnels, fallback | all |
+| `kanade-server` | QUIC, HTTP/3, tunnels, fallback; in `envoy`, what the bytes on the wire look like | all; `envoy` none |
 
 An implementation of your own needs `kanade-proto` and, for recovery, a way to see the UDP datagrams of a QUIC connection and to add some. The server does it with a socket wrapper for quinn (`crates/kanade-server/src/tap.rs`). Chromium has no such hook, so the client puts a UDP relay on the loopback interface in between (`crates/kanade-client/src/relay.rs`) and points Chromium at it with a host resolver rule. TLS still runs from Chromium to the server; the relay handles only encrypted packets.
 
-`cargo test --workspace` needs neither libcronet nor a network: the end-to-end tests replace Chromium with quinn and drop packets on purpose. `scripts/loopback.py` runs both programs with a real libcronet on any system, `scripts/interop.sh` on Linux across a link that loses packets. Both need a libcronet that carries UDP. `scripts/udp_limits.py` made [these measurements](#udp-limits-large-packets-and-changing-ports).
+`cargo test --workspace` needs neither libcronet nor a network: the end-to-end tests replace Chromium with quinn and drop packets on purpose. `scripts/loopback.py` runs both programs with a real libcronet on any system, `scripts/interop.sh` on Linux across a link that loses packets. Both need a libcronet that carries UDP. `scripts/envoy.py` compares the server with Envoy. `scripts/udp_limits.py` made [these measurements](#udp-limits-large-packets-and-changing-ports).
 
 ## 9. Inspiration and licences
 

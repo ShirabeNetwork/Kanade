@@ -20,6 +20,7 @@ name = "alice"
 password = "replace me with something long and random"
 
 # A plain HTTP/1.1 server that answers everybody who is not a user.
-# Without it, they get an empty 404.
+# Without it, they get an empty 404. envoy.yaml puts the same website on
+# TCP 443.
 [fallback]
 upstream = "127.0.0.1:8080"
