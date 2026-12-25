@@ -42,7 +42,7 @@ Downloads depend on the server's congestion control, whatever the client chooses
 A UDP flow, that is a local port and a target, is an HTTP/3 request too, but its packets travel in QUIC datagrams next to the streams. QUIC neither sends a lost datagram again nor puts datagrams in order, and neither does kanade: a packet is handed over the moment it arrives, and no packet waits for another. In a stream, every packet behind a lost one would.
 
 - *Loss.* With `b2on`, UDP loses what the network loses; congestion control only decides when packets leave. With `recovery`, most lost packets are rebuilt a few milliseconds later, but anything above a few Mbit/s is slowed down as uploads are.
-- *Size.* Chromium's QUIC packets have 1250 bytes and stay like that, so about 1200 bytes of UDP payload fit into one. A larger packet, up to about 4600 bytes, is cut into parts and put together at the other end. Only that packet waits for its parts, half a second at most; if one of them is lost, the packet is. So cut packets get lost about twice as often.
+- *Size.* Chromium's QUIC packets have 1250 bytes and stay like that, so 1210 bytes of UDP payload fit into one, or 1190 if the server's address is IPv6. A larger packet, up to four times that, is cut into parts and put together at the other end. Only that packet waits for its parts, half a second at most; if one of them is lost, the packet is. So cut packets get lost about twice as often.
 - *Congestion.* When the connection cannot keep up, packets are dropped after about one round trip, not queued.
 
 **Browsers.** The HTTP/3 of a website fits through, but every full packet a browser sends is cut in two, and a second congestion control runs inside the first. In [the measurements](#udp-1) TCP through the same tunnel was faster in every case. Whatever sends a browser's traffic here should therefore block UDP port 443, so that the browser uses TCP. Browsers that use this client as their SOCKS5 proxy do that by themselves: none of them sends UDP over SOCKS5 today.
@@ -512,6 +512,8 @@ These numbers do come from the programs in this repository, on December 25, 2026
 | | `recovery` | 3.88 % | 0.87 % | 76.7 ms |
 
 *A single flow* with 60 packets of 120 bytes per second at 40 ms and 3 % loss: 3.06 % lost with `b2on`, 0.11 % with `recovery`.
+
+*What that costs:* the ten flows took 0.97 Mbit/s on the wire with `b2on` and 1.36 Mbit/s with `recovery`, each way; the single flow 100 and 251 kbit/s.
 
 *Packets of 1350 bytes*, which are cut, 200 per second under the same conditions: 6.00 % lost with `b2on`, 0.95 % with `recovery`. At 400 per second, 4 Mbit/s, `recovery` lost a third of them, since its congestion control allows less than that.
 
