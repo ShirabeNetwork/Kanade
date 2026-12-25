@@ -57,14 +57,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { target: linux-x64, runner: ubuntu-latest, sha256: 57eaf74d1a3166b4f7d510da0c35609bcf0c74a67ca7988a801a26c3aab07792 }
-          - { target: macos-arm64, runner: macos-latest, sha256: c69339898722bd2cbc38b72d13d2c2b9868932e56eccf16cdec439bb0041b576 }
-          - { target: windows-x64, runner: windows-latest, sha256: 11d8b9da4c931ec67b14a45a8f42e51a40a0677a7d6e81cb605a4a6665ebef43 }
+          - { target: linux-x64, runner: ubuntu-latest, sha256: a91d88109681594d68567a064e56fec0263442b07ba7747b20f461c2d6a8173e }
+          - { target: macos-arm64, runner: macos-latest, sha256: 85c2099baa1b58fc26195a26a5750d9c5c39250db4a44040c7a74e4cd96fccb0 }
+          - { target: windows-x64, runner: windows-latest, sha256: eb2f2dac9e5f0f46f8b4fa8dfc4e1d0670b5e5fda0a02caa1a0aeab66ba545cc }
     name: interop ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     env:
-      RELEASE: https://github.com/ShirabeNetwork/Kanade-Cronet/releases/download/v154.0.8037.49-1
+      RELEASE: https://github.com/ShirabeNetwork/Kanade-Cronet/releases/download/v154.0.8037.49-2
       ARCHIVE: libcronet-154.0.8037.49-${{ matrix.target }}.tar.gz
     defaults:
       run:
