@@ -53,6 +53,11 @@ const ADDRESS_CHECK: Duration = Duration::from_secs(1);
 #[cfg(target_os = "linux")]
 const GONE: Duration = Duration::from_secs(120);
 
+/// Envoy sends its clients packets of 1200 bytes and drops datagrams that do
+/// not fit. This leaves room for the headers.
+#[cfg(target_os = "linux")]
+const LARGEST_DATAGRAM: usize = 1170;
+
 /// The proxy connection that a recovery channel belongs to.
 #[derive(Debug, Clone)]
 enum Proxy {
@@ -381,10 +386,20 @@ impl Shared {
         }
         let flow = flows.open(send.send_id().index(), sockets);
         send.send_response(response.body(())?).await?;
-        flow.run(quic, send, &mut recv, parts).await?;
+        flow.run(quic, send, &mut recv, parts, self.largest_datagram())
+            .await?;
         recv.stop_sending(Code::H3_NO_ERROR);
         send.finish().await?;
         Ok(())
+    }
+
+    /// What fits between this server and the client.
+    fn largest_datagram(&self) -> usize {
+        #[cfg(target_os = "linux")]
+        if self.front.is_some() {
+            return LARGEST_DATAGRAM;
+        }
+        usize::MAX
     }
 
     /// The connection between the client and whatever it sees as the server,

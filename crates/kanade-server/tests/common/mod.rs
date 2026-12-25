@@ -62,6 +62,7 @@ pub fn server(fallback: Option<SocketAddr>, allow_private_targets: bool) -> Runn
         },
         congestion: Congestion::Bbr,
         allow_private_targets,
+        front: None,
     })
     .unwrap();
     server.reload_certificate().unwrap();
