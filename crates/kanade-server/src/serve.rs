@@ -9,7 +9,7 @@ use http::header::{self, HeaderMap, HeaderName, HeaderValue, PROXY_AUTHORIZATION
 use http::{Method, StatusCode};
 use kanade_link::{Link, random};
 use kanade_proto::basic::Credentials;
-use kanade_proto::pairing::{self, Token, Tokens};
+use kanade_proto::pairing::{self, Flow, Token, Tokens};
 use kanade_proto::recovery::Role;
 use kanade_proto::{bound, datagram, padding, target::Target};
 use quinn::congestion::{BbrConfig, ControllerFactory, CubicConfig};
@@ -188,7 +188,7 @@ fn transport(congestion: Congestion, discovery: Option<MtuDiscoveryConfig>) -> T
         .mtu_discovery_config(discovery)
         .initial_rtt(envoy::INITIAL_RTT)
         .max_idle_timeout(Some(IdleTimeout::from(VarInt::from_u32(
-            envoy::IDLE_TIMEOUT_MS,
+            envoy::IDLE_TIMEOUT_MS + envoy::IDLE_GRACE_MS as u32,
         ))))
         .congestion_controller_factory(match congestion {
             Congestion::Bbr => {
@@ -206,7 +206,10 @@ async fn connection(shared: Arc<Shared>, incoming: quinn::Incoming) -> Result<()
         .then(|| Arc::clone(&shared.known_config()));
     let mut connecting = endpoint::accept(incoming, config)?;
     // Only then is it known that the client allows streams.
-    timeout(HANDSHAKE_TIMEOUT, connecting.handshake_data()).await??;
+    let id = {
+        let data = timeout(HANDSHAKE_TIMEOUT, connecting.handshake_data()).await??;
+        data.downcast_ref::<Option<Flow>>().copied().flatten()
+    };
     // What the server says first goes out with its part of the handshake.
     let (quic, handshake) = connecting
         .into_0rtt()
@@ -227,7 +230,15 @@ async fn connection(shared: Arc<Shared>, incoming: quinn::Incoming) -> Result<()
         quic.close(VarInt::default(), b"");
     }
     loop {
-        let (send, recv) = quic.accept_bi().await?;
+        let (send, recv) = match quic.accept_bi().await {
+            Ok(streams) => streams,
+            Err(e) => {
+                if let Some(id) = id {
+                    shared.tap.ended(id, quic.remote_address(), None);
+                }
+                return Err(e.into());
+            }
+        };
         let shared = Arc::clone(&shared);
         let flows = Arc::clone(&flows);
         let quic = quic.clone();

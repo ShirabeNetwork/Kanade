@@ -719,6 +719,115 @@ def udp(port, data, seconds=0.6):
             return None
 
 
+def after_the_end(port, end):
+    """Which packets for a connection that is over get an answer, and what."""
+    quic = quic_client.QuicConnection(configuration=configuration())
+    quic.connect(("127.0.0.1", port), time.monotonic())
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.connect(("127.0.0.1", port))
+
+        def receive(seconds):
+            s.settimeout(seconds)
+            try:
+                return s.recv(2048)
+            except OSError:
+                return None
+
+        def talk(seconds, last=None):
+            until = time.monotonic() + seconds
+            while (now := time.monotonic()) < until:
+                if (timer := quic.get_timer()) and timer <= now:
+                    quic.handle_timer(now)
+                for data, _ in quic.datagrams_to_send(now):
+                    s.send(data)
+                if data := receive(0.02):
+                    last = data
+                    quic.receive_datagram(data, ("127.0.0.1", port), time.monotonic())
+            return last
+
+        talk(1)
+        if end == "by the client":
+            quic.close(error_code=0x100)
+        else:
+            stream = quic.get_next_available_stream_id(is_unidirectional=True)
+            quic.send_stream_data(stream, b"\0\0\0")
+        last, out = talk(0.5), {}
+        for n in range(1, 20):
+            s.send(b"\x41" + quic._peer_cid.cid + os.urandom(51))
+            if answer := receive(0.08):
+                out[n] = "the last packet again" if answer == last else len(answer)
+        return out
+
+
+def idle(port):
+    """Whether a connection lasts longer than the client has said, and what comes then."""
+    quic = quic_client.QuicConnection(configuration=configuration())
+    quic.configuration.idle_timeout = 1.0
+    quic.connect(("127.0.0.1", port), 0.0)
+    out = {}
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.connect(("127.0.0.1", port))
+        s.settimeout(0.3)
+        for _ in range(8):
+            for data, _ in quic.datagrams_to_send(0.0):
+                s.send(data)
+            try:
+                quic.receive_datagram(s.recv(2048), ("127.0.0.1", port), 0.0)
+            except OSError:
+                break
+        start = time.monotonic()
+        for seconds in (2, 6):
+            time.sleep(start + seconds - time.monotonic())
+            s.send(b"\x41" + quic._peer_cid.cid + os.urandom(51))
+            try:
+                out[f"after {seconds} s"] = len(s.recv(2048))
+            except OSError:
+                out[f"after {seconds} s"] = None
+    return out
+
+
+def many_resets(port):
+    """How often packets of unknown connections get an answer."""
+    sockets = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(30)]
+    for s in sockets:
+        s.connect(("127.0.0.1", port))
+        s.send(b"\x40" + os.urandom(59))
+    time.sleep(0.5)
+    seconds, answered = [], 0
+    for s in sockets:
+        s.settimeout(0.01)
+        try:
+            answered += len(s.recv(2048)) > 0
+        except OSError:
+            pass
+    start = time.monotonic()
+    for _ in range(25):
+        sockets[0].send(b"\x40" + os.urandom(59))
+        sockets[0].settimeout(0.1)
+        try:
+            sockets[0].recv(2048)
+            seconds.append(int(time.monotonic() - start + 0.5))
+        except OSError:
+            pass
+        time.sleep(0.02)
+    for s in sockets:
+        s.close()
+    return {"30 clients at once": answered, "25 packets in 3 s": seconds}
+
+
+def stray(port):
+    """Packets with long headers that belong to nothing."""
+    out = {}
+    for length in (0, 7, 8, 20):
+        ids = bytes([length]) + os.urandom(length) + b"\x08" + os.urandom(8)
+        for name, first in {"Initial": 0xC3, "0-RTT": 0xD3, "Handshake": 0xE3, "Retry": 0xF3}.items():
+            head = bytes([first]) + b"\0\0\0\1" + ids + b"\0" * (name == "Initial")
+            left = 1198 - len(head)
+            answer = udp(port, head + struct.pack("!H", 0x4000 | left) + os.urandom(left), 0.2)
+            out[f"{name} for {length} bytes of ID"] = answer and len(answer)
+    return out
+
+
 def unfinished(port):
     """What the server repeats for somebody who starts a handshake and falls silent."""
     quic = quic_client.QuicConnection(configuration=configuration())
@@ -751,7 +860,15 @@ def versions(port, size, in_order=True):
 
 async def main(port):
     out = {}
-    silence = asyncio.create_task(asyncio.to_thread(unfinished, port))
+    slow = {
+        "silence after the first packet": (unfinished, port),
+        "packets after an end by the client": (after_the_end, port, "by the client"),
+        "packets after an end by the server": (after_the_end, port, "by the server"),
+        "idle connection": (idle, port),
+        "many stateless resets": (many_resets, port),
+        "stray packets": (stray, port),
+    }
+    slow = {k: asyncio.create_task(asyncio.to_thread(*v)) for k, v in slow.items()}
     first, *others = await asyncio.gather(*(with_client(port, basics) for _ in range(4)))
     if isinstance(first, list):
         sys.exit(f"no handshake: {first}")
@@ -759,7 +876,8 @@ async def main(port):
     orders = {tuple(p[0] for p in h["transport parameters"]) for h in (first, *others)}
     out["handshake"]["order of parameters is random"] = len(orders) > 1
     first["transport parameters"].sort()
-    first["tokens"] += [t for h in others for t in h["tokens"]]
+    # Now and then, Envoy puts more into one.
+    first["tokens"] = min(t for h in (first, *others) for t in h["tokens"])
     for Connection.length in (9, 18, 20):
         first[f"the server's ID after {Connection.length} bytes"] = await with_client(port, ids)
     Connection.length = 8
@@ -797,8 +915,8 @@ async def main(port):
         jobs.append(probe("TLS", k, asking(request()), config=config))
     await asyncio.gather(*jobs)
 
-    out["silence after the first packet"] = await silence
-
+    for name, work in slow.items():
+        out[name] = await work
     out["version negotiation"] = versions(port, 1200)
     out["version negotiation, small packet"] = versions(port, 300)
     out["order of versions is random"] = len({str(versions(port, 1200, False)) for _ in range(8)}) > 1

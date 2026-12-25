@@ -70,7 +70,7 @@ impl fmt::Debug for Token {
 }
 
 /// A connection ID of at least one byte, as it appears in short headers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Flow {
     len: u8,
     id: [u8; Self::MAX],
@@ -79,15 +79,23 @@ pub struct Flow {
 impl Flow {
     const MAX: usize = 20;
 
-    /// The destination connection ID of a short-header packet, given the
-    /// length its owner uses. `None` for a long header.
-    pub fn of_packet(datagram: &[u8], len: usize) -> Option<Self> {
-        if !(1..=Self::MAX).contains(&len) || datagram.first()? & 0x80 != 0 {
+    pub fn new(connection_id: &[u8]) -> Option<Self> {
+        let len = connection_id.len();
+        if !(1..=Self::MAX).contains(&len) {
             return None;
         }
         let mut id = [0; Self::MAX];
-        id[..len].copy_from_slice(datagram.get(1..1 + len)?);
+        id[..len].copy_from_slice(connection_id);
         Some(Self { len: len as u8, id })
+    }
+
+    /// The destination connection ID of a short-header packet, given the
+    /// length its owner uses. `None` for a long header.
+    pub fn of_packet(datagram: &[u8], len: usize) -> Option<Self> {
+        if datagram.first()? & 0x80 != 0 {
+            return None;
+        }
+        Self::new(datagram.get(1..1 + len)?)
     }
 
     /// Whether a packet starts like one sent to this connection ID.

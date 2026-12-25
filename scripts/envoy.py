@@ -37,6 +37,8 @@ KNOWN = {
     ("handshake", "the server's other IDs"),
     # The text has another line number of the TLS library than with a wrong protocol.
     ("TLS", "no protocols"),
+    # Envoy sends what it would have said if it had closed the connection, not a reset.
+    ("idle connection", "after 6 s"),
     # Closed by HTTP/3 and not by QUIC, with the same number and text.
     ("on a request stream", "GET, trailers with a pseudo-header"),
 }
@@ -46,6 +48,9 @@ class Site(socketserver.StreamRequestHandler):
     """A website that says what it was asked, and has some strange pages."""
 
     def head(self, status, *headers):
+        # Otherwise Envoy sometimes uses a connection that is just closing.
+        if "connection" not in dict(headers):
+            headers = (*headers, ("connection", "close"))
         lines = [f"HTTP/1.1 {status}", *(f"{k}: {v}" for k, v in headers), "", ""]
         self.wfile.write("\r\n".join(lines).encode())
 
@@ -84,6 +89,7 @@ class Site(socketserver.StreamRequestHandler):
                       ("connection", "keep-alive"), ("content-type", "text/plain"))
             if method != "HEAD":
                 self.wfile.write(b"5\r\nhello\r\n0\r\n\r\n")
+            self.handle()
         else:
             if path == "/hints":
                 self.head("103 Early Hints", ("link", "</a.css>; rel=preload"))

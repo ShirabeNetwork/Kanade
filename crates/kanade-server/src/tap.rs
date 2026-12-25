@@ -15,10 +15,11 @@ use kanade_proto::pairing::Flow;
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
 
-use crate::envoy::endpoint::{self, CID_LEN, Handshakes, is_handshake};
+use crate::envoy::ended::{Answer, Ended};
+use crate::envoy::endpoint::{self, CID_LEN, Handshakes, Outgoing, is_handshake};
 
 /// Clients whose current connection ID is remembered.
-const MAX_FLOWS: usize = 16 * 1024;
+const MAX_CLIENTS: usize = 16 * 1024;
 /// Rebuilt datagrams waiting for the QUIC stack.
 const MAX_INJECTED: usize = 4096;
 
@@ -30,9 +31,18 @@ pub struct Tap {
     links: RwLock<HashMap<SocketAddr, Arc<Link>>>,
     /// `links.len()`, so that servers without recovery take no lock.
     linked: AtomicUsize,
-    flows: Mutex<AgedMap<SocketAddr, Flow>>,
+    clients: Mutex<AgedMap<SocketAddr, Client>>,
     injected: Mutex<Injected>,
     handshakes: Mutex<Handshakes>,
+    ended: Mutex<Ended>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Client {
+    /// The connection ID that it last used.
+    flow: Flow,
+    /// The connection is over.
+    ended: bool,
 }
 
 #[derive(Debug, Default)]
@@ -51,15 +61,29 @@ impl Tap {
             inner,
             links: RwLock::default(),
             linked: AtomicUsize::new(0),
-            flows: Mutex::new(AgedMap::new(MAX_FLOWS)),
+            clients: Mutex::new(AgedMap::new(MAX_CLIENTS)),
             injected: Mutex::default(),
             handshakes: Mutex::default(),
+            ended: Mutex::default(),
         }
     }
 
     /// The connection ID `client` last used towards this server.
     pub fn flow(&self, client: SocketAddr) -> Option<Flow> {
-        lock(&self.flows).get(&client).copied()
+        lock(&self.clients).get(&client).map(|c| c.flow)
+    }
+
+    /// The connection `id` of `client` is over; `close` was its last packet
+    /// if this end has closed it.
+    pub fn ended(&self, id: Flow, client: SocketAddr, close: Option<&[u8]>) {
+        let close = close.map(<[u8]>::to_vec);
+        lock(&self.ended).insert(Instant::now(), id, close);
+        // The address may belong to another connection by now.
+        if let Some(client) = lock(&self.clients).get_mut(&client)
+            && client.flow == id
+        {
+            client.ended = true;
+        }
     }
 
     /// Show `link` the client's datagrams until the guard is dropped or
@@ -121,21 +145,68 @@ impl Tap {
         n
     }
 
-    fn observe(&self, client: SocketAddr, received: &[u8], stride: usize) {
-        let datagrams = || received.chunks(stride.max(1));
+    /// Look at datagrams from one client before the QUIC stack does. Whether
+    /// it should.
+    fn observe(&self, meta: &RecvMeta, received: &[u8]) -> bool {
+        let client = meta.addr;
+        let datagrams = || received.chunks(meta.stride.max(1));
         endpoint::received(datagrams());
+        if datagrams().any(endpoint::is_ignored) {
+            return false;
+        }
         if datagrams().any(is_handshake) {
             lock(&self.handshakes).received(Instant::now(), client);
         }
         if let Some(flow) = datagrams().find_map(|d| Flow::of_packet(d, CID_LEN)) {
-            let mut flows = lock(&self.flows);
-            if flows.get(&client) != Some(&flow) {
-                flows.insert(Instant::now(), client, flow);
+            let known = lock(&self.clients).get(&client).copied();
+            if known.is_none_or(|c| c.ended || c.flow != flow) {
+                if self.is_over(meta, flow, datagrams()) {
+                    return false;
+                }
+                let new = Client { flow, ended: false };
+                lock(&self.clients).insert(Instant::now(), client, new);
             }
         }
         if let Some(link) = self.link(client) {
             self.inject(client, link.received(datagrams()));
         }
+        true
+    }
+
+    /// Answer datagrams to a connection if it is over.
+    fn is_over<'a>(
+        &self,
+        meta: &RecvMeta,
+        flow: Flow,
+        datagrams: impl Iterator<Item = &'a [u8]>,
+    ) -> bool {
+        for datagram in datagrams {
+            let answer = lock(&self.ended).answer(Instant::now(), flow, datagram);
+            match answer {
+                Answer::Unknown => return false,
+                Answer::Nothing => {}
+                // It may get lost, like every datagram.
+                Answer::Datagram(contents) => {
+                    let _ = self.inner.try_send(&Transmit {
+                        destination: meta.addr,
+                        ecn: None,
+                        contents: &contents,
+                        segment_size: None,
+                        src_ip: meta.dst_ip,
+                    });
+                }
+            }
+        }
+        true
+    }
+
+    /// Send a datagram in place of another.
+    fn send_instead(&self, contents: &[u8], transmit: &Transmit<'_>) -> io::Result<()> {
+        self.inner.try_send(&Transmit {
+            contents,
+            segment_size: None,
+            ..transmit.clone()
+        })
     }
 }
 
@@ -154,20 +225,23 @@ impl AsyncUdpSocket for Tap {
                 return Ok(());
             }
             if allowed < count {
-                return self.inner.try_send(&Transmit {
-                    contents: &transmit.contents[..size],
-                    segment_size: None,
-                    ..transmit.clone()
-                });
+                return self.send_instead(&transmit.contents[..size], transmit);
             }
         }
-        if transmit.segment_size.is_none()
-            && let Some(contents) = endpoint::rewrite(transmit.contents)
-        {
-            return self.inner.try_send(&Transmit {
-                contents: &contents,
-                ..transmit.clone()
-            });
+        if transmit.segment_size.is_none() {
+            let client = transmit.destination;
+            match endpoint::outgoing(transmit.contents) {
+                Outgoing::Packet => {}
+                Outgoing::Close(id) => self.ended(id, client, Some(transmit.contents)),
+                Outgoing::Versions(new) => return self.send_instead(&new, transmit),
+                Outgoing::Reset(new) => {
+                    return if lock(&self.ended).may_reset(Instant::now(), client) {
+                        self.send_instead(&new, transmit)
+                    } else {
+                        Ok(())
+                    };
+                }
+            }
         }
         self.inner.try_send(transmit)?;
         if let Some(link) = self.link(transmit.destination) {
@@ -189,8 +263,10 @@ impl AsyncUdpSocket for Tap {
             return Poll::Ready(Ok(n));
         }
         let received = std::task::ready!(self.inner.poll_recv(cx, bufs, meta))?;
-        for (buf, meta) in bufs.iter().zip(&*meta).take(received) {
-            self.observe(meta.addr, &buf[..meta.len], meta.stride);
+        for (buf, meta) in bufs.iter().zip(meta).take(received) {
+            if !self.observe(meta, &buf[..meta.len]) {
+                meta.len = 0;
+            }
         }
         Poll::Ready(Ok(received))
     }

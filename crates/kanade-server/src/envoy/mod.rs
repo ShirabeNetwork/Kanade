@@ -10,6 +10,7 @@
 //! Everything here works on bytes, without I/O.
 //!
 //! - [`endpoint`]: connection IDs and the packets outside connections;
+//! - [`ended`]: what is said after the end of a connection;
 //! - [`tls`]: the handshake with its transport parameters;
 //! - [`frames`]: the client's frames and the server's control stream;
 //! - [`qpack`]: compressed headers;
@@ -19,6 +20,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub mod ended;
 pub mod endpoint;
 pub mod frames;
 pub mod qpack;
@@ -52,7 +54,10 @@ pub const MAX_UNIDIRECTIONAL_STREAMS: u32 = MAX_STREAMS + 3;
 /// How much a client can send ahead, per stream and per connection.
 pub const STREAM_WINDOW: u32 = 16 << 20;
 pub const CONNECTION_WINDOW: u32 = 24 << 20;
+/// What the client is told.
 pub const IDLE_TIMEOUT_MS: u32 = 300_000;
+/// How much longer the server waits, so that the client gives up first.
+pub const IDLE_GRACE_MS: u64 = 3000;
 /// What to assume about a new client. What it does not acknowledge is sent
 /// again after three times that.
 pub const INITIAL_RTT: Duration = Duration::from_millis(100);

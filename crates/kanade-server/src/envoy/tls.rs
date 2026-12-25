@@ -6,15 +6,21 @@ use std::fmt;
 use std::sync::Arc;
 
 use anyhow::Result;
+use bytes::BytesMut;
 use kanade_link::random;
 use kanade_proto::datagram::{put_varint, take_varint};
+use kanade_proto::pairing::Flow;
 use quinn::ConnectionId;
 use quinn::crypto::rustls::QuicServerConfig;
-use quinn::crypto::{self, ExportKeyingMaterialError, KeyPair, Keys, UnsupportedVersion};
+use quinn::crypto::{
+    self, CryptoError, ExportKeyingMaterialError, KeyPair, Keys, UnsupportedVersion,
+};
 use quinn_proto::transport_parameters::TransportParameters;
 use quinn_proto::{Side, TransportError, TransportErrorCode};
-use rustls::quic::{KeyChange, Secrets, ServerConnection, Space, Version};
+use rustls::quic::{KeyChange, PacketKey, Secrets, ServerConnection, Space, Version};
 use rustls::server::ProducesTickets;
+
+use super::{IDLE_GRACE_MS, IDLE_TIMEOUT_MS, endpoint};
 
 /// QUIC version 1.
 const V1: u32 = 1;
@@ -24,6 +30,8 @@ const TICKET_LIFETIME: u32 = 172_800;
 const TICKET_STATE: usize = 120;
 
 /// Transport parameters (RFC 9000, section 18.2).
+const MAX_IDLE_TIMEOUT: u64 = 0x01;
+const INITIAL_SOURCE_CONNECTION_ID: u64 = 0x0f;
 const ACTIVE_CONNECTION_ID_LIMIT: u64 = 0x0e;
 /// RFC 9368.
 const VERSION_INFORMATION: u64 = 0x11;
@@ -107,6 +115,7 @@ impl crypto::ServerConfig for Config {
             tls,
             space: Space::Initial,
             next: None,
+            id: connection_id(&written),
         })
     }
 }
@@ -134,15 +143,25 @@ fn join(parameters: &[(u64, &[u8])]) -> Vec<u8> {
     out
 }
 
+/// The connection's first ID, which its owner has to confirm here.
+fn connection_id(parameters: &[u8]) -> Option<Flow> {
+    let all = split(parameters)?;
+    let (_, id) = all.iter().find(|p| p.0 == INITIAL_SOURCE_CONNECTION_ID)?;
+    Flow::new(id)
+}
+
 /// `quinn`'s parameters, which are in random order, made Envoy's.
 fn ours(parameters: &[u8]) -> Vec<u8> {
     let mut all = split(parameters).unwrap_or_default();
     all.retain(|(id, _)| ![MIN_ACK_DELAY, ACTIVE_CONNECTION_ID_LIMIT].contains(id));
-    let mut frame_size = Vec::new();
+    let [mut frame_size, mut idle_timeout] = [const { Vec::new() }; 2];
     put_varint(1 << 16, &mut frame_size);
+    put_varint(IDLE_TIMEOUT_MS.into(), &mut idle_timeout);
     for (id, value) in &mut all {
-        if *id == MAX_DATAGRAM_FRAME_SIZE {
-            *value = &frame_size;
+        match *id {
+            MAX_DATAGRAM_FRAME_SIZE => *value = &frame_size,
+            MAX_IDLE_TIMEOUT => *value = &idle_timeout,
+            _ => {}
         }
     }
     // The one in use, then all of them.
@@ -163,16 +182,28 @@ pub fn known_versions() -> [[u8; 4]; 2] {
 }
 
 /// The client's parameters. It gets one connection ID more than it needs,
-/// not as many as it can keep.
+/// not as many as it can keep. The time without a packet after which the
+/// connection ends is the client's or this server's, and a little more.
 fn theirs(parameters: &[u8]) -> Vec<u8> {
     let Some(mut all) = split(parameters) else {
         // `quinn` says what is wrong.
         return parameters.to_vec();
     };
+    let mut idle_timeout = Vec::new();
     for (id, value) in &mut all {
-        if *id == ACTIVE_CONNECTION_ID_LIMIT && take_varint(value).is_some_and(|(n, _)| n > 2) {
-            *value = &[2];
+        match (*id, take_varint(value)) {
+            (ACTIVE_CONNECTION_ID_LIMIT, Some((3.., _))) => *value = &[2],
+            // 0 means that there is none.
+            (MAX_IDLE_TIMEOUT, Some((ms @ 1.., []))) => {
+                let ms = ms.min(IDLE_TIMEOUT_MS.into()) + IDLE_GRACE_MS;
+                put_varint(ms, &mut idle_timeout);
+            }
+            _ => {}
         }
+    }
+    if !idle_timeout.is_empty() {
+        all.retain(|(id, _)| *id != MAX_IDLE_TIMEOUT);
+        all.push((MAX_IDLE_TIMEOUT, &idle_timeout));
     }
     join(&all)
 }
@@ -183,6 +214,8 @@ struct Session {
     /// Where the client's next handshake message is.
     space: Space,
     next: Option<Secrets>,
+    /// The connection's.
+    id: Option<Flow>,
 }
 
 impl fmt::Debug for Session {
@@ -198,11 +231,11 @@ impl crypto::Session for Session {
             .expect("version 1 is supported")
     }
 
-    /// There is nothing to tell, only a moment to wait for: when the
-    /// client's parameters are known.
+    /// There as soon as the client's parameters are known: an
+    /// `Option<Flow>`, the connection's ID.
     fn handshake_data(&self) -> Option<Box<dyn Any>> {
         self.tls.quic_transport_parameters()?;
-        Some(Box::new(()))
+        Some(Box::new(self.id))
     }
 
     fn peer_identity(&self) -> Option<Box<dyn Any>> {
@@ -257,7 +290,16 @@ impl crypto::Session for Session {
             }
             KeyChange::OneRtt { keys, next } => {
                 self.next = Some(next);
-                keys
+                return Some(Keys {
+                    header: KeyPair {
+                        local: Box::new(keys.local.header),
+                        remote: Box::new(keys.remote.header),
+                    },
+                    packet: KeyPair {
+                        local: Box::new(Watched(keys.local.packet, self.id)),
+                        remote: Box::new(keys.remote.packet),
+                    },
+                });
             }
         };
         Some(Keys {
@@ -275,7 +317,7 @@ impl crypto::Session for Session {
     fn next_1rtt_keys(&mut self) -> Option<KeyPair<Box<dyn crypto::PacketKey>>> {
         let keys = self.next.as_mut()?.next_packet_keys();
         Some(KeyPair {
-            local: Box::new(keys.local),
+            local: Box::new(Watched(keys.local, self.id)),
             remote: Box::new(keys.remote),
         })
     }
@@ -294,6 +336,54 @@ impl crypto::Session for Session {
     ) -> Result<(), ExportKeyingMaterialError> {
         Err(ExportKeyingMaterialError)
     }
+}
+
+/// A key that notices when its connection, which has this ID, is closed.
+struct Watched(Box<dyn PacketKey>, Option<Flow>);
+
+impl crypto::PacketKey for Watched {
+    fn encrypt(&self, packet: u64, buf: &mut [u8], header_len: usize) {
+        let closed = self.1.filter(|_| closes(&buf[header_len..]));
+        crypto::PacketKey::encrypt(&self.0, packet, buf, header_len);
+        if let Some(id) = closed {
+            endpoint::closing(id, buf);
+        }
+    }
+
+    fn decrypt(&self, packet: u64, header: &[u8], data: &mut BytesMut) -> Result<(), CryptoError> {
+        crypto::PacketKey::decrypt(&self.0, packet, header, data)
+    }
+
+    fn tag_len(&self) -> usize {
+        crypto::PacketKey::tag_len(&self.0)
+    }
+
+    fn confidentiality_limit(&self) -> u64 {
+        crypto::PacketKey::confidentiality_limit(&self.0)
+    }
+
+    fn integrity_limit(&self) -> u64 {
+        crypto::PacketKey::integrity_limit(&self.0)
+    }
+}
+
+/// Whether there is a CONNECTION_CLOSE frame in a packet. `quinn` sends only
+/// an acknowledgement with it, and that comes first.
+fn closes(frames: &[u8]) -> bool {
+    let frames = match frames {
+        [0x02 | 0x03, ..] => after_ack(frames),
+        _ => Some(frames),
+    };
+    matches!(frames, Some([0x1c | 0x1d, ..]))
+}
+
+/// What follows an ACK frame (RFC 9000, section 19.3).
+fn after_ack(frames: &[u8]) -> Option<&[u8]> {
+    let skip = |data, count| (0..count).try_fold(data, |data, _| Some(take_varint(data)?.1));
+    let (kind, rest) = take_varint(frames)?;
+    let (ranges, rest) = take_varint(skip(rest, 2)?)?;
+    let rest = skip(rest, 1 + 2 * ranges)?;
+    skip(rest, if kind == 3 { 3 } else { 0 })
 }
 
 /// Words for a failed handshake, those of Envoy's TLS library where known.
@@ -321,6 +411,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn finds_the_connection_id() {
+        let id = connection_id(b"\x01\x01\x05\x0f\x0812345678\x04\x01\x07");
+        assert_eq!(id, Flow::new(b"12345678"));
+        assert_eq!(connection_id(b"\x01\x01\x05"), None);
+    }
+
+    #[test]
+    fn close_frames() {
+        assert!(closes(b"\x1d\x41\0\0"));
+        assert!(closes(b"\x1c\x01\0\0"));
+        // Behind acknowledgements with one range, two ranges and ECN counts.
+        assert!(closes(b"\x02\x40\x05\0\0\x05\x1c"));
+        assert!(closes(b"\x02\x09\0\x01\0\x02\x03\x1d"));
+        assert!(closes(b"\x03\x05\0\0\x05\x01\x02\x03\x1d"));
+        assert!(!closes(b"\x02\x05\0\0\x05\x08\x1d"));
+        assert!(!closes(b"\x02\x05\0\x3f\x1d"));
+        assert!(!closes(b"\x08\x1d"));
+        assert!(!closes(b""));
+    }
+
+    #[test]
     fn tickets_have_one_length() {
         let tickets = Tickets(rustls::crypto::aws_lc_rs::Ticketer::new().unwrap());
         for len in [0, 1, 80, 118] {
@@ -335,8 +446,9 @@ mod tests {
 
     #[test]
     fn parameters() {
-        let given: [(u64, &[u8]); 5] = [
+        let given: [(u64, &[u8]); 6] = [
             (0x04, &[1]),
+            (MAX_IDLE_TIMEOUT, &[0x43, 0xe8]),
             (MIN_ACK_DELAY, &[2]),
             (MAX_DATAGRAM_FRAME_SIZE, &[0x7f, 0xff]),
             (ACTIVE_CONNECTION_ID_LIMIT, &[5]),
@@ -351,8 +463,9 @@ mod tests {
             assert_eq!(versions.len(), 12);
             assert_eq!(versions[..4], V1.to_be_bytes());
             assert!(versions[4..].chunks(4).any(|v| v == V1.to_be_bytes()));
-            let expected: [(u64, &[u8]); 3] = [
+            let expected: [(u64, &[u8]); 4] = [
                 (0x04, &[1]),
+                (MAX_IDLE_TIMEOUT, &[0x80, 0x04, 0x93, 0xe0]),
                 (MAX_DATAGRAM_FRAME_SIZE, &[0x80, 1, 0, 0]),
                 (0x03, &[3, 4]),
             ];
@@ -360,10 +473,9 @@ mod tests {
         }
         let theirs = theirs(&given);
         assert_eq!(theirs.len(), given.len());
-        assert!(
-            split(&theirs)
-                .unwrap()
-                .contains(&(ACTIVE_CONNECTION_ID_LIMIT, &[2]))
-        );
+        let theirs = split(&theirs).unwrap();
+        assert!(theirs.contains(&(ACTIVE_CONNECTION_ID_LIMIT, &[2])));
+        // 4 s instead of one.
+        assert!(theirs.contains(&(MAX_IDLE_TIMEOUT, &[0x4f, 0xa0])));
     }
 }

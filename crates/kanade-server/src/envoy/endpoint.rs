@@ -2,7 +2,7 @@
 //! `quinn` sends outside of connections.
 //!
 //! `quinn` leaves the first group to its user. For the second it has no
-//! hook, but sends them through the server's socket, where [`rewrite`] sees
+//! hook, but sends them through the server's socket, where [`outgoing`] sees
 //! them.
 
 use std::cell::Cell;
@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use kanade_link::random;
 use kanade_proto::aged::AgedMap;
+use kanade_proto::pairing::Flow;
 use quinn::crypto::{AeadKey, CryptoError, HandshakeTokenKey, HmacKey};
 use quinn::{
     Connecting, ConnectionError, ConnectionId, ConnectionIdGenerator, EndpointConfig, Incoming,
@@ -27,6 +28,7 @@ const TOKEN_LEN: usize = 16;
 /// Stateless resets have this length, or one byte less than what they are
 /// the answer to.
 const RESET_LEN: usize = 42;
+const MIN_RESET_LEN: usize = 21;
 const MAX_PACKET: u16 = 1472;
 /// Handshakes that are remembered.
 const MAX_HANDSHAKES: usize = 16 * 1024;
@@ -38,8 +40,10 @@ thread_local! {
     static NEXT: Cell<Option<ConnectionId>> = const { Cell::new(None) };
     /// The connection ID whose reset token was made last, and the token.
     static LAST: Cell<Option<([u8; CID_LEN], [u8; TOKEN_LEN])>> = const { Cell::new(None) };
-    /// The connection ID in the last datagram of `RESET_LEN` bytes.
-    static SHORT: Cell<Option<[u8; CID_LEN]>> = const { Cell::new(None) };
+    /// The connection ID in the last short datagram that came, and its length.
+    static LAST_SHORT: Cell<Option<([u8; CID_LEN], usize)>> = const { Cell::new(None) };
+    /// The end of the last packet that closes a connection.
+    static LAST_CLOSE: Cell<Option<(Flow, [u8; TOKEN_LEN])>> = const { Cell::new(None) };
 }
 
 pub fn config() -> anyhow::Result<EndpointConfig> {
@@ -48,6 +52,8 @@ pub fn config() -> anyhow::Result<EndpointConfig> {
         .cid_generator(|| Box::new(ConnectionIds))
         .supported_versions(vec![1])
         .grease_quic_bit(false)
+        // There is a limit elsewhere, per client.
+        .min_reset_interval(Duration::ZERO)
         .max_udp_payload_size(MAX_PACKET)?;
     Ok(config)
 }
@@ -192,38 +198,86 @@ impl Handshakes {
     }
 }
 
-/// Look at datagrams that have come in and may be answered on this thread.
-pub fn received<'a>(datagrams: impl Iterator<Item = &'a [u8]>) {
-    for datagram in datagrams {
-        if datagram.len() == RESET_LEN && datagram[0] & 0x80 == 0 {
-            SHORT.set(datagram[1..].first_chunk().copied());
-        }
-    }
+/// A datagram that `quinn` sends, as it goes out.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outgoing {
+    /// It belongs to a connection and stays as it is.
+    Packet,
+    /// So, but it is the last one: it closes the connection with this ID.
+    Close(Flow),
+    Reset(Vec<u8>),
+    Versions(Vec<u8>),
 }
 
-/// What to send in place of `datagram`, unless it can stay as it is.
-pub fn rewrite(datagram: &[u8]) -> Option<Vec<u8>> {
-    if datagram.first()? & 0x80 == 0 {
-        reset(datagram)
+/// Look at the start of a datagram, or of several.
+pub fn outgoing(datagram: &[u8]) -> Outgoing {
+    let new = if is_handshake(datagram) {
+        version_negotiation(datagram).map(Outgoing::Versions)
+    } else if let Some((id, tag)) = LAST_CLOSE.get()
+        && datagram.ends_with(&tag)
+    {
+        LAST_CLOSE.set(None);
+        Some(Outgoing::Close(id))
     } else {
-        version_negotiation(datagram)
-    }
+        reset(datagram).map(Outgoing::Reset)
+    };
+    new.unwrap_or(Outgoing::Packet)
+}
+
+/// `packet` is about to be sent and closes the connection `id`.
+pub fn closing(id: Flow, packet: &[u8]) {
+    LAST_CLOSE.set(packet.last_chunk().map(|tag| (id, *tag)));
+}
+
+/// Whether to act as if `datagram` had not come: a client has to choose a
+/// connection ID of 8 bytes at least (RFC 9000, section 7.2).
+pub fn is_ignored(datagram: &[u8]) -> bool {
+    is_handshake(datagram)
+        && datagram.get(1..5) == Some(&[0, 0, 0, 1])
+        && datagram.get(5).is_some_and(|len| *len < 8)
 }
 
 /// `quinn`'s stateless resets have a random length if they can.
 fn reset(datagram: &[u8]) -> Option<Vec<u8>> {
     let (id, token) = LAST.get()?;
-    if datagram.len() + 1 < RESET_LEN || !datagram.ends_with(&token) {
+    if !datagram.ends_with(&token) {
         return None;
     }
     LAST.set(None);
-    if datagram.len() + 1 == RESET_LEN && SHORT.take() == Some(id) {
-        return None;
-    }
-    let mut new = random::<RESET_LEN>();
+    // As long as possible if this cannot tell.
+    let len = match LAST_SHORT.take() {
+        Some((to, len)) if to == id => len,
+        _ => RESET_LEN + 1,
+    };
+    Some(with_token(token, len.max(datagram.len() + 1)))
+}
+
+/// The answer to a packet that has come after the end of its connection.
+pub fn stateless_reset(packet: &[u8]) -> Option<Vec<u8>> {
+    let id: &[u8; CID_LEN] = packet.get(1..)?.first_chunk()?;
+    let token = fnv1a_128(id).to_le_bytes();
+    (packet.len() > MIN_RESET_LEN).then(|| with_token(token, packet.len()))
+}
+
+/// A stateless reset for a packet of `len` bytes. It is shorter, so that two
+/// servers do not go on forever.
+fn with_token(token: [u8; TOKEN_LEN], len: usize) -> Vec<u8> {
+    let mut new = random::<RESET_LEN>().to_vec();
+    new.truncate(len - 1);
     new[0] = 0x40 | new[0] & 0x3f;
-    new[RESET_LEN - TOKEN_LEN..].copy_from_slice(&token);
-    Some(new.to_vec())
+    let start = new.len() - TOKEN_LEN;
+    new[start..].copy_from_slice(&token);
+    new
+}
+
+/// Look at datagrams that have come in and may be answered on this thread.
+pub fn received<'a>(datagrams: impl Iterator<Item = &'a [u8]>) {
+    for datagram in datagrams {
+        if datagram.len() <= RESET_LEN && !is_handshake(datagram) {
+            let id = datagram.get(1..).and_then(<[u8]>::first_chunk);
+            LAST_SHORT.set(id.map(|id| (*id, datagram.len())));
+        }
+    }
 }
 
 /// Version negotiation (RFC 9000, section 17.2.1) with other versions in it.
@@ -352,32 +406,56 @@ mod tests {
             ResetKey.sign(b"12345678", &mut token);
             [&vec![0x41; padding][..], &token].concat()
         };
-        // Short ones stay, and so does everything else.
-        assert_eq!(rewrite(&quinns(5)), None);
-        let long = quinns(100);
-        assert_eq!(rewrite(&[&long[..], b"!"].concat()), None);
-        let new = rewrite(&long).unwrap();
-        assert_eq!((new.len(), new[0] & 0xc0), (RESET_LEN, 0x40));
-        assert!(new.ends_with(&fnv1a_128(b"12345678").to_le_bytes()));
-        assert_eq!(rewrite(&long), None);
-
+        let token = fnv1a_128(b"12345678").to_le_bytes();
+        let sent = |padding| match outgoing(&quinns(padding)) {
+            Outgoing::Reset(new) => {
+                assert_eq!(new[0] & 0xc0, 0x40);
+                assert!(new.ends_with(&token));
+                new.len()
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(sent(100), RESET_LEN);
+        assert_eq!(sent(5), RESET_LEN);
         // One byte less than what came in, but not less than that.
-        let came_in = [b"\x4012345678", &[0; 33][..]].concat();
-        received([&came_in[..]].into_iter());
-        assert_eq!(rewrite(&quinns(25)), None);
-        assert_eq!(rewrite(&quinns(25)).unwrap().len(), RESET_LEN);
+        for (len, answer) in [(22, 21), (30, 29), (42, 41), (43, 42), (200, 42)] {
+            let packet = [b"\x4012345678", &vec![0; len - 9][..]].concat();
+            received([&packet[..]].into_iter());
+            assert_eq!(sent(5), answer);
+            assert_eq!(stateless_reset(&packet).unwrap().len(), answer);
+        }
+        assert_eq!(stateless_reset(&[0x40; 21]), None);
+        let other = [&quinns(100)[..], b"!"].concat();
+        assert_eq!(outgoing(&other), Outgoing::Packet);
+    }
+
+    #[test]
+    fn last_packets() {
+        let packet = [7; 60];
+        let id = Flow::new(b"12345678").unwrap();
+        assert_eq!(outgoing(&packet), Outgoing::Packet);
+        closing(id, &packet);
+        assert_eq!(outgoing(&[8; 60]), Outgoing::Packet);
+        assert_eq!(outgoing(&packet), Outgoing::Close(id));
+        assert_eq!(outgoing(&packet), Outgoing::Packet);
     }
 
     #[test]
     fn negotiation() {
         let head = b"\0\0\0\0\x02ab\x01c";
         let quinns = [&b"\xf3"[..], head, b"\x0a\x1a\x2a\x3a\0\0\0\x01"].concat();
-        let new = rewrite(&quinns).unwrap();
+        let Outgoing::Versions(new) = outgoing(&quinns) else {
+            panic!("not changed");
+        };
         assert_eq!(new.len(), quinns.len());
         assert_eq!(new[..10], *[&b"\xc0"[..], head].concat());
         assert!(new[10..].chunks(4).any(|v| v == [0, 0, 0, 1]));
         assert!(new[10..].chunks(4).any(|v| v[0] & 0x0f == 0x0a));
+        assert!(is_ignored(b"\xc0\0\0\0\x01\x07"));
+        assert!(!is_ignored(b"\xc0\0\0\0\x01\x08"));
+        assert!(!is_ignored(b"\x40\0\0\0\x01\x07"));
         // Packets of a connection have a version.
-        assert_eq!(rewrite(b"\xc0\0\0\0\x01\x02ab\x01c"), None);
+        let packet = b"\xc0\0\0\0\x01\x02ab\x01c";
+        assert_eq!(outgoing(packet), Outgoing::Packet);
     }
 }
