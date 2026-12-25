@@ -708,7 +708,8 @@ async def packet_sizes(client):
             if e["name"].endswith("packet_received"):
                 size = e["data"]["raw"]["length"]
                 sizes[size] = sizes.get(size, 0) + 1
-    return max(sizes, key=sizes.get)
+    # Those that carry the most: without a large answer, no size is frequent.
+    return max(sizes, key=lambda size: size * sizes[size])
 
 
 def udp(port, data, seconds=0.6):
@@ -787,19 +788,21 @@ def many_resets(port):
             answered += len(s.recv(2048)) > 0
         except OSError:
             pass
+    # A client gets one per second, and had one half a second ago. So answers
+    # come in the middle of these seconds.
     start = time.monotonic()
-    for _ in range(25):
+    while (now := time.monotonic() - start) < 3.2:
         sockets[0].send(b"\x40" + os.urandom(59))
         sockets[0].settimeout(0.1)
         try:
             sockets[0].recv(2048)
-            seconds.append(int(time.monotonic() - start + 0.5))
+            seconds.append(int(now))
         except OSError:
             pass
         time.sleep(0.02)
     for s in sockets:
         s.close()
-    return {"30 clients at once": answered, "25 packets in 3 s": seconds}
+    return {"30 clients at once": answered, "one client for 3 s": seconds}
 
 
 def stray(port):
@@ -918,6 +921,8 @@ async def main(port):
     out["stateless resets"] = unknown
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         s.settimeout(0.3)
+        # The port may be one that has just had an answer.
+        time.sleep(1.1)
         for _ in range(5):
             s.sendto(b"\x40" + os.urandom(99), ("127.0.0.1", port))
         answers = 0

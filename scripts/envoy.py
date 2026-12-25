@@ -267,7 +267,9 @@ fallback = {{ {fallback} }}
                         "--tcp-port", str(public[name]), "--ca-file", "ca.pem", "--skip-h3"],
                        cwd=work, check=True)
         prober = pathlib.Path(__file__).with_name("probe.py")
-        probes = {key: subprocess.Popen([sys.executable, prober, str(port)],
+        # The servers go first. When kanade-server has to wait for a processor,
+        # what it says at the end of a stream can come in another order.
+        probes = {key: subprocess.Popen(["nice", "-n", "19", sys.executable, prober, str(port)],
                                         stdout=open(work / f"{key[0]}, {key[1]}.json", "wb"))
                   for key, port in ports.items()}
         for key, probe in probes.items():
