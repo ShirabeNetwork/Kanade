@@ -11,6 +11,7 @@
 pub mod config;
 mod fallback;
 pub mod link;
+mod reach;
 mod serve;
 mod tap;
 mod tunnel;

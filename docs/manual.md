@@ -59,7 +59,7 @@ kanade-server --config server.toml --link proxy.example.org   # print links for 
 |---|---|---|
 | `listen` | `"[::]:443"` | UDP address. `[::]` includes IPv4. |
 | `congestion` | `"bbr"` | Congestion control for what the server sends: `"bbr"` or `"cubic"`. |
-| `allow_private_targets` | `false` | Let users reach loopback, private and reserved addresses. The check applies to resolved addresses. |
+| `allow_private_targets` | `false` | Let users reach loopback, private and reserved addresses, and every address of the server itself. The check applies to resolved addresses. |
 | `tls.certificate`, `tls.key` | required | PEM files, relative to the configuration file. |
 | `users[].name`, `users[].password` | required | At least one user. Names must not contain a colon. |
 | `fallback.upstream` | none | `host:port` of a plain HTTP/1.1 server. Without it, visitors get an empty 404. |
@@ -75,6 +75,8 @@ Unknown keys are errors. `RUST_LOG=debug` shows why individual requests fail; it
 **UDP.** Every flow has sockets of its own. A flow for one target receives nothing from anybody else. A [bound flow](#bound-flows) has a port for IPv4 and one for IPv6, through which the client reaches all targets and anybody reaches the client; `allow_private_targets` is checked for every packet it sends. A flow ends with its request or after three minutes without a packet. Raise the limit on open files (`LimitNOFILE` in systemd) for many users.
 
 **Fallback.** Requests go to `fallback.upstream` with the original path, headers and body, plus `X-Forwarded-For` and `X-Forwarded-Proto: https`. Connection-specific headers are removed. A CONNECT request without valid credentials gets a 405, as from a web server that does not know the method.
+
+**The server's own addresses.** Connections from a machine to itself usually pass its firewall, so users could reach services that are closed to the internet. Without `allow_private_targets` the server refuses its machine's public addresses too, and with them a website on the same machine. Only [bound flows](#bound-flows) reach each other there. It cannot know addresses that only something in front of it has: a router that translates addresses, or the host of its container. Close such services there.
 
 **Privileges.** Port 443 needs root or `CAP_NET_BIND_SERVICE`. Nothing else does; prefer the capability.
 

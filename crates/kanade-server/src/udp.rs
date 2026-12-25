@@ -2,7 +2,7 @@
 //!
 //! A flow is for one target, or [bound](kanade_proto::bound) and for all.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -12,12 +12,13 @@ use anyhow::{Context, Result, ensure};
 use bytes::{Buf, Bytes};
 use kanade_proto::bound::{self, Capsule, Capsules};
 use kanade_proto::datagram::{Joiner, PART, Payloads, Splitter, put_varint, take_varint};
-use kanade_proto::target::{Target, is_public};
+use kanade_proto::target::Target;
 use quinn::SendDatagramError;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::time::{Instant as Deadline, timeout_at};
 
+use crate::reach::{Access, access, source};
 use crate::tunnel::{RecvStream, SendStream, addresses};
 
 /// RFC 4787 wants at least two minutes for a mapping without traffic.
@@ -29,6 +30,13 @@ const BATCH: usize = 32;
 /// Datagrams of a bound flow that wait for the capsule that says what they
 /// are, which can get lost and come later.
 const MAX_EARLY: usize = 32;
+/// Addresses for which a bound flow remembers whether they are allowed;
+/// asking the system for every packet would be slow.
+const MAX_KNOWN: usize = 1024;
+
+/// The ports of all bound flows; `true` is IPv6. Two users of this server
+/// find each other there, at an address of the server's own.
+static PORTS: Mutex<BTreeSet<(bool, u16)>> = Mutex::new(BTreeSet::new());
 
 /// The flows of one connection, by quarter stream ID (RFC 9297).
 #[derive(Debug, Default)]
@@ -60,6 +68,8 @@ pub struct Bound {
     v6: Option<UdpSocket>,
     addresses: Vec<SocketAddr>,
     allow_private: bool,
+    /// Of the addresses that the client has used.
+    access: Mutex<HashMap<IpAddr, Access>>,
 }
 
 /// What the client's datagrams mean.
@@ -266,8 +276,8 @@ impl Sockets {
 impl Bound {
     pub async fn new(allow_private: bool) -> Result<Self> {
         // Addresses for documentation. Nothing is sent to them.
-        let v4 = route(Ipv4Addr::new(192, 0, 2, 1).into());
-        let v6 = route(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).into());
+        let v4 = source(Ipv4Addr::new(192, 0, 2, 1).into());
+        let v6 = source(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).into());
         // Without any, there may still be neighbours.
         let v4 = v4.or_else(|| v6.is_none().then_some(Ipv4Addr::UNSPECIFIED.into()));
         let mut bound = Self {
@@ -275,11 +285,13 @@ impl Bound {
             v6: None,
             addresses: Vec::new(),
             allow_private,
+            access: Mutex::default(),
         };
         for ip in [v4, v6].into_iter().flatten() {
             let socket = bind(ip.is_ipv6()).await?;
             let address = SocketAddr::new(ip, socket.local_addr()?.port());
             bound.addresses.push(address);
+            lock(&PORTS).insert((address.is_ipv6(), address.port()));
             let place = if ip.is_ipv4() {
                 &mut bound.v4
             } else {
@@ -291,7 +303,19 @@ impl Bound {
     }
 
     fn allows(&self, to: SocketAddr) -> bool {
-        to.port() != 0 && (self.allow_private || is_public(to.ip()))
+        let mut known = lock(&self.access);
+        if known.len() >= MAX_KNOWN {
+            known.clear();
+        }
+        let access = *known
+            .entry(to.ip())
+            .or_insert_with_key(|ip| access(*ip, self.allow_private));
+        match access {
+            _ if to.port() == 0 => false,
+            Access::Allowed => true,
+            Access::Own => lock(&PORTS).contains(&(to.is_ipv6(), to.port())),
+            Access::Refused => false,
+        }
     }
 
     /// The value of `Proxy-Public-Address`, a list of strings (RFC 9651).
@@ -303,15 +327,14 @@ impl Bound {
     }
 }
 
-/// The address that this machine uses towards `to`, if it has a route.
-fn route(to: IpAddr) -> Option<IpAddr> {
-    let any: IpAddr = match to {
-        IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
-        IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
-    };
-    let socket = std::net::UdpSocket::bind((any, 0)).ok()?;
-    socket.connect((to, 9)).ok()?;
-    Some(socket.local_addr().ok()?.ip())
+impl Drop for Bound {
+    /// Before the sockets close: then the ports can become somebody else's.
+    fn drop(&mut self) {
+        let mut ports = lock(&PORTS);
+        for address in &self.addresses {
+            ports.remove(&(address.is_ipv6(), address.port()));
+        }
+    }
 }
 
 /// A socket on any free port, for one address family only.

@@ -8,12 +8,14 @@ use bytes::{Buf, Bytes, BytesMut};
 use h3::server::RequestStream;
 use kanade_link::random;
 use kanade_proto::padding::{Padder, Unpadder, Writer};
-use kanade_proto::target::{Host, Target, is_public};
+use kanade_proto::target::{Host, Target};
 use socket2::SockRef;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{ReadHalf, WriteHalf};
 use tokio::time::timeout;
+
+use crate::reach::{Access, access};
 
 pub type SendStream = RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
 pub type RecvStream = RequestStream<h3_quinn::RecvStream, Bytes>;
@@ -22,8 +24,8 @@ pub type RecvStream = RequestStream<h3_quinn::RecvStream, Bytes>;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_SIZE: usize = 64 * 1024;
 
-/// The addresses of a target, at least one. Private ones are refused after
-/// name resolution, on the very addresses that are then used.
+/// The addresses of a target, at least one. Those that are not allowed are
+/// refused after name resolution, on the very addresses that are then used.
 pub async fn addresses(target: &Target, allow_private: bool) -> Result<Vec<SocketAddr>> {
     let addresses: Vec<SocketAddr> = match &target.host {
         Host::Ip(ip) => vec![(*ip, target.port).into()],
@@ -34,7 +36,7 @@ pub async fn addresses(target: &Target, allow_private: bool) -> Result<Vec<Socke
     };
     let allowed: Vec<_> = addresses
         .into_iter()
-        .filter(|a| allow_private || is_public(a.ip()))
+        .filter(|a| access(a.ip(), allow_private) == Access::Allowed)
         .collect();
     ensure!(!allowed.is_empty(), "no address this server may connect to");
     Ok(allowed)
