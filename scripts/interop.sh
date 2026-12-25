@@ -109,11 +109,7 @@ EOF
     # of those that are cut.
     share=0.88
     [ "$loss" = recovery ] && share=0.96
-    if grep -q bidirectional_stream_send_datagrams "$library"; then
-        python3 "$udp" 1080 9000 "$share" || fail "$loss: UDP"
-    else
-        echo "no datagrams in this libcronet: UDP not tested"
-    fi
+    python3 "$udp" 1080 9000 "$share" || fail "$loss: UDP"
     if [ "$loss" = recovery ]; then
         # The channel closes 30 s after the last tunnel and logs its counters.
         for _ in $(seq 45); do
