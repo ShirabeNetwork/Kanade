@@ -121,6 +121,8 @@ pub async fn connect(target: &Target, allow_private: bool) -> Result<UdpSocket> 
     };
     let socket = UdpSocket::bind(any).await?;
     socket.connect(address).await?;
+    // Until the runtime has seen this, `try_send` loses packets.
+    socket.writable().await?;
     Ok(socket)
 }
 
