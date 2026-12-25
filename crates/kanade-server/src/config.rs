@@ -23,6 +23,16 @@ pub struct Config {
     /// Let users reach loopback, private and otherwise reserved addresses.
     #[serde(default)]
     pub allow_private_targets: bool,
+    /// An Envoy on this machine that hands the users' requests to this
+    /// server. Linux only.
+    pub front: Option<Front>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Front {
+    /// The UDP port it listens on.
+    pub port: u16,
 }
 
 /// PEM files, read at start and again on SIGHUP.
@@ -81,6 +91,10 @@ impl Config {
             }
         }
         config.credentials()?;
+        ensure!(
+            config.front.is_none() || cfg!(target_os = "linux"),
+            "`front` works only on Linux"
+        );
         Ok(config)
     }
 

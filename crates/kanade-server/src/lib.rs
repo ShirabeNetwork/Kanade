@@ -10,6 +10,8 @@
 
 pub mod config;
 mod fallback;
+#[cfg(target_os = "linux")]
+mod front;
 pub mod link;
 mod reach;
 mod serve;

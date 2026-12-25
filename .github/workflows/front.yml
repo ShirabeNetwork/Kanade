@@ -1,0 +1,47 @@
+# kanade-server behind a released Envoy, across a link that loses packets.
+name: front
+
+on:
+  push:
+    branches: [ci/envoy-front]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: front-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  ENVOY: https://github.com/envoyproxy/envoy/releases/download/v1.40.2/envoy-1.40.2-linux-x86_64
+  ENVOY_SHA256: 1d64506e25c1844f146162ddb2ece7010fa4e784faddb40a079021491f1f03cc
+
+jobs:
+  linux-x64:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: front-${{ hashFiles('Cargo.lock') }}
+      - run: python3 scripts/libcronet.py linux-x64
+      - run: |
+          curl -sSfL "$ENVOY" -o envoy
+          echo "$ENVOY_SHA256  envoy" | sha256sum --check
+          chmod +x envoy
+      - run: cargo build --release --locked -p kanade-client -p kanade-server
+      - uses: actions/upload-artifact@v4
+        with:
+          name: programs
+          path: |
+            target/release/kanade-server
+            target/release/kanade-client
+      - run: sudo scripts/front.sh libcronet/libcronet.so target/release envoy

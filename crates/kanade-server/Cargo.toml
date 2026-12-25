@@ -29,6 +29,9 @@ toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 kanade-client = { path = "../kanade-client" }
 rcgen.workspace = true

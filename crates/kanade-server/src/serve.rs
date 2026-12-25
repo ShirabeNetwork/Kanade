@@ -12,7 +12,7 @@ use http::header::{HeaderMap, HeaderValue, PROXY_AUTHORIZATION};
 use http::{Method, Request, Response, StatusCode};
 use kanade_link::{Link, random};
 use kanade_proto::basic::Credentials;
-use kanade_proto::pairing::{self, Token, Tokens};
+use kanade_proto::pairing::{self, Flow, Token, Tokens};
 use kanade_proto::recovery::Role;
 use kanade_proto::{bound, datagram, padding, target::Target};
 use quinn::congestion::{BbrConfig, ControllerFactory, CubicConfig};
@@ -27,6 +27,8 @@ use tokio::task::JoinSet;
 
 use crate::config::{Config, Congestion, Tls};
 use crate::fallback;
+#[cfg(target_os = "linux")]
+use crate::front::{Front, PEER_HEADER};
 use crate::tap::{ConnectionIds, Tap};
 use crate::tunnel::{self, RecvStream, SendStream};
 use crate::udp::{self, Bound, Flows, Sockets};
@@ -46,12 +48,28 @@ const SOCKET_BUFFER: usize = 4 << 20;
 /// moved to another address.
 const ADDRESS_CHECK: Duration = Duration::from_secs(1);
 
+/// A front's client that says nothing for so long has gone. Envoy gives up
+/// earlier.
+#[cfg(target_os = "linux")]
+const GONE: Duration = Duration::from_secs(120);
+
+/// The proxy connection that a recovery channel belongs to.
+#[derive(Debug, Clone)]
+enum Proxy {
+    Ours(quinn::Connection),
+    /// One that ends in the front, by its client.
+    #[cfg(target_os = "linux")]
+    Front(SocketAddr),
+}
+
 struct Shared {
     users: Vec<Credentials>,
     fallback: Option<String>,
     allow_private: bool,
     tap: Arc<Tap>,
-    tokens: Mutex<Tokens<quinn::Connection>>,
+    tokens: Mutex<Tokens<Proxy>>,
+    #[cfg(target_os = "linux")]
+    front: Option<Arc<Front>>,
 }
 
 /// A bound server.
@@ -92,6 +110,11 @@ impl Server {
             allow_private: config.allow_private_targets,
             tap,
             tokens: Mutex::default(),
+            #[cfg(target_os = "linux")]
+            front: match &config.front {
+                Some(front) => Some(Front::open(front.port).context("cannot watch the front")?),
+                None => None,
+            },
         };
         Ok(Self {
             endpoint,
@@ -364,6 +387,21 @@ impl Shared {
         Ok(())
     }
 
+    /// The connection between the client and whatever it sees as the server,
+    /// and the ID in the client's packets.
+    fn proxy(&self, quic: &quinn::Connection, headers: &HeaderMap) -> (Proxy, Option<Flow>) {
+        #[cfg(target_os = "linux")]
+        if let Some(front) = &self.front
+            && quic.remote_address().ip().is_loopback()
+            && let Some(client) = header(headers, PEER_HEADER).and_then(|a| a.parse().ok())
+        {
+            return (Proxy::Front(client), front.flow(client));
+        }
+        let _ = headers;
+        let flow = self.tap.flow(quic.remote_address());
+        (Proxy::Ours(quic.clone()), flow)
+    }
+
     /// Offer recovery for the connection this request came on.
     async fn pair(
         &self,
@@ -372,7 +410,7 @@ impl Shared {
         headers: &HeaderMap,
         send: &mut SendStream,
     ) -> Result<()> {
-        let flow = self.tap.flow(quic.remote_address());
+        let (proxy, flow) = self.proxy(quic, headers);
         let (Some(pairing::VERSION), Some(flow)) = (header(headers, pairing::VERSION_HEADER), flow)
         else {
             return fallback::refuse(send, StatusCode::NOT_IMPLEMENTED).await;
@@ -381,7 +419,7 @@ impl Shared {
         self.tokens
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .issue(token, user, quic.clone(), Instant::now());
+            .issue(token, user, proxy, Instant::now());
         let mut secret = HeaderValue::try_from(token.to_hex())?;
         secret.set_sensitive(true);
         let response = Response::builder()
@@ -410,42 +448,63 @@ impl Shared {
         let Some((token, proxy)) = proxy else {
             return fallback::refuse(send, StatusCode::FORBIDDEN).await;
         };
-        let client = proxy.remote_address();
         let link = Arc::new(Link::new(Role::Server));
-        let attached = self.tap.attach(client, Arc::clone(&link));
-        link.start(token.epoch());
         send.send_response(Response::new(())).await?;
-        tracing::debug!("recovery for {client} is up");
-        let result = tokio::select! {
-            r = self.read_channel(&link, client, &mut recv) => r,
-            r = write_channel(&link, send) => r,
-            () = until(|| proxy.close_reason().is_some()) => Ok(()),
-            () = until(|| proxy.remote_address() != client) => Ok(()),
+        let result = match proxy {
+            Proxy::Ours(proxy) => {
+                let client = proxy.remote_address();
+                let attached = self.tap.attach(client, Arc::clone(&link));
+                link.start(token.epoch());
+                tracing::debug!("recovery for {client} is up");
+                let inject = |packets| self.tap.inject(client, packets);
+                let result = tokio::select! {
+                    r = read_channel(&link, inject, &mut recv) => r,
+                    r = write_channel(&link, send) => r,
+                    () = until(|| proxy.close_reason().is_some()) => Ok(()),
+                    () = until(|| proxy.remote_address() != client) => Ok(()),
+                };
+                tracing::debug!("recovery for {client} is down: {:?}", link.stats());
+                drop(attached);
+                result
+            }
+            #[cfg(target_os = "linux")]
+            Proxy::Front(client) => {
+                let front = self.front.as_ref().context("no front")?;
+                let attached = front.attach(client, Arc::clone(&link));
+                link.start(token.epoch());
+                tracing::debug!("recovery for {client} behind the front is up");
+                let inject = |packets| front.inject(client, packets);
+                let result = tokio::select! {
+                    r = read_channel(&link, inject, &mut recv) => r,
+                    r = write_channel(&link, send) => r,
+                    () = until(|| front.is_quiet(client, GONE)) => Ok(()),
+                };
+                tracing::debug!("recovery for {client} is down: {:?}", link.stats());
+                drop(attached);
+                result
+            }
         };
-        tracing::debug!("recovery for {client} is down: {:?}", link.stats());
-        drop(attached);
         recv.stop_sending(Code::H3_NO_ERROR);
         result?;
         send.finish().await?;
         Ok(())
     }
+}
 
-    async fn read_channel(
-        &self,
-        link: &Link,
-        client: SocketAddr,
-        recv: &mut RecvStream,
-    ) -> Result<()> {
-        while let Some(mut data) = recv.recv_data().await? {
-            while data.has_remaining() {
-                let chunk = data.chunk();
-                let len = chunk.len();
-                self.tap.inject(client, link.read(chunk)?);
-                data.advance(len);
-            }
+async fn read_channel(
+    link: &Link,
+    inject: impl Fn(Vec<Vec<u8>>),
+    recv: &mut RecvStream,
+) -> Result<()> {
+    while let Some(mut data) = recv.recv_data().await? {
+        while data.has_remaining() {
+            let chunk = data.chunk();
+            let len = chunk.len();
+            inject(link.read(chunk)?);
+            data.advance(len);
         }
-        Ok(())
     }
+    Ok(())
 }
 
 async fn write_channel(link: &Link, send: &mut SendStream) -> Result<()> {

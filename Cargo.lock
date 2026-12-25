@@ -618,6 +618,7 @@ dependencies = [
  "kanade-client",
  "kanade-link",
  "kanade-proto",
+ "libc",
  "quinn",
  "rcgen",
  "rustls",
