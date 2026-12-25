@@ -105,7 +105,7 @@ login=$(printf 'alice:%s' "$password" | base64 -w0)
 sed "s|Basic [A-Za-z0-9+/=]*|Basic $login|" "$config" >envoy.yaml
 ip netns exec "$ns" "$envoy" -c envoy.yaml --concurrency "${WORKERS:-2}" --disable-hot-restart >envoy.log 2>&1 &
 for _ in $(seq 100); do
-    grep -q 'starting main dispatch loop' envoy.log && break
+    grep -qs 'starting main dispatch loop' envoy.log && break
     sleep 0.1
 done
 

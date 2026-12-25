@@ -27,6 +27,8 @@ static_resources:
           quic_protocol_options: { max_concurrent_streams: 512 }
         # One packet at a time in both directions: kanade-server watches them
         # for `recovery` and cannot tell where one ends in a batch.
+        # That costs Envoy about a third more CPU time and a connection about a
+        # quarter of its top speed. Without `recovery`, leave both out.
         downstream_socket_config: { prefer_gro: false }
         udp_packet_packet_writer_config:
           name: envoy.udp_packet_writer.default
