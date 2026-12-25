@@ -12,8 +12,8 @@ struct Args {
     /// Configuration file.
     #[arg(short, long, default_value = "client.toml")]
     config: PathBuf,
-    /// Take the server and the loss strategy from a kanade:// link; the
-    /// sections [server] and [transport] of the file are not used. Without a
+    /// Take server credentials and loss strategy from a kanade:// link.
+    /// A configured CA or IP requires the same host and port. Without a
     /// value, or with "-", the link comes from the variable KANADE_URI or
     /// else from standard input, where other users cannot see the password.
     #[arg(long, value_name = "LINK", num_args = 0..=1, default_missing_value = "-")]

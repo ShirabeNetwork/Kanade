@@ -84,7 +84,7 @@ pub enum Loss {
     /// control that tolerates loss. One connection, no extra traffic.
     #[default]
     B2on,
-    /// Rebuild lost packets from a second connection.
+    /// B2ON on the main connection plus a separate repair connection.
     Recovery,
 }
 
@@ -133,9 +133,11 @@ fn default_port() -> u16 {
 
 impl Config {
     /// Read the file. With a link, the server and the loss strategy come from
-    /// it, and `[server]` and `[transport]` in the file do not matter.
+    /// it. Local trust and address overrides are scoped to one endpoint.
     pub fn load(path: &Path, link: Option<&KanadeUri>) -> Result<Self> {
-        let text = std::fs::read_to_string(path)
+        // Never pass a bare filename to the dynamic library search path.
+        let path = std::path::absolute(path)?;
+        let text = std::fs::read_to_string(&path)
             .with_context(|| format!("cannot read {}", path.display()))?;
         let mut config =
             Self::parse(&text, link).with_context(|| format!("in {}", path.display()))?;
@@ -155,7 +157,29 @@ impl Config {
             return Ok(toml::from_str(text)?);
         };
         let mut sections: toml::Table = toml::from_str(text)?;
-        let from_link: toml::Table = toml::from_str(&link.to_client_toml_fragment())?;
+        let mut from_link: toml::Table = toml::from_str(&link.to_client_toml_fragment())?;
+        if let Some(server) = sections.get("server").and_then(toml::Value::as_table)
+            && (server.contains_key("ca") || server.contains_key("ip"))
+        {
+            let same_name = server.get("name").and_then(toml::Value::as_str)
+                .is_some_and(|name| matches!(&link.host, Host::Name(host) if name.eq_ignore_ascii_case(host)));
+            let port = server
+                .get("port")
+                .map_or(Some(i64::from(default_port())), toml::Value::as_integer);
+            ensure!(
+                same_name && port == Some(i64::from(link.port)),
+                "--from-uri changes the endpoint while server.ca or server.ip is set. Use a separate config for this endpoint"
+            );
+            let target = from_link
+                .get_mut("server")
+                .and_then(toml::Value::as_table_mut)
+                .context("missing server in link")?;
+            for key in ["ca", "ip"] {
+                if let Some(value) = server.get(key) {
+                    target.insert(key.into(), value.clone());
+                }
+            }
+        }
         sections.extend(from_link);
         Ok(sections.try_into()?)
     }
@@ -279,6 +303,21 @@ mod tests {
                 }
                 Host::Ip(_) => assert!(config.check().is_err()),
             }
+        }
+    }
+
+    #[test]
+    fn link_keeps_local_overrides_only_for_the_same_endpoint() {
+        let local = MINIMAL.replace("[server]", "[server]\nca = 'private.pem'\nip = '127.0.0.1'");
+        let same = "kanade://bob:new@proxy.example.org:443".parse().unwrap();
+        let config = Config::parse(&local, Some(&same)).unwrap();
+        assert_eq!(config.server.username, "bob");
+        assert_eq!(config.server.ca.as_deref(), Some(Path::new("private.pem")));
+        assert_eq!(config.server.ip, Some(IpAddr::from([127, 0, 0, 1])));
+        for endpoint in ["other.example.org", "proxy.example.org:8443"] {
+            let link = format!("kanade://bob:new@{endpoint}").parse().unwrap();
+            let error = Config::parse(&local, Some(&link)).unwrap_err().to_string();
+            assert!(error.contains("server.ca") && !error.contains("hunter2"));
         }
     }
 

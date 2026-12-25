@@ -202,8 +202,11 @@ impl<'a> Handshake<'a> {
                     let Some((version, name, password)) = fields else {
                         return Ok(Progress::NeedMore);
                     };
-                    let expected = self.login.map(|(n, p)| (n.as_bytes(), p.as_bytes()));
-                    let ok = version == 1 && expected == Some((name, password));
+                    let ok = version == 1
+                        && self.login.is_some_and(|(n, p)| {
+                            crate::basic::same_bytes(name, n.as_bytes())
+                                & crate::basic::same_bytes(password, p.as_bytes())
+                        });
                     output.extend_from_slice(&[1, u8::from(!ok)]);
                     if !ok {
                         return Err(Rejected::WrongPassword);

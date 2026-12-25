@@ -12,6 +12,7 @@ import os
 import pathlib
 import re
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
@@ -100,6 +101,9 @@ def listens(port):
 
 def run(library, programs, work):
     certificates(work)
+    # Exercise the documented bare filenames on every OS.
+    shutil.copyfile(library, work / library.name)
+    library = library.name
     (work / "data").write_bytes(DATA)
     target = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Target)
     threading.Thread(target=target.serve_forever, daemon=True).start()
@@ -128,6 +132,53 @@ tls = {{ certificate = "cert.pem", key = "key.pem" }}
 users = [{{ name = "alice", password = "{password}" }}]
 fallback = {{ upstream = "{website}" }}
 """, "server")
+        if sys.platform == "linux":
+            # Use real TLS connections. A rejected certificate must never reach
+            # the HTTP target, even with working credentials and a reachable IP.
+            other = work / "other"
+            other.mkdir()
+            certificates(other)
+            (work / "expired.cnf").write_text(
+                "[ca]\ndefault_ca=issuer\n[issuer]\nprivate_key=ca.key\ncertificate=ca.pem\n"
+                "database=index\nserial=serial\nnew_certs_dir=.\ndefault_md=sha256\n"
+                "policy=policy\n[policy]\ncommonName=supplied\n"
+            )
+            (work / "index").touch()
+            (work / "serial").write_text("01\n")
+            subprocess.run(["openssl", "ca", "-batch", "-notext", "-config", "expired.cnf",
+                            "-in", "leaf.csr", "-out", "expired.pem", "-extfile", "leaf.cnf",
+                            "-extensions", "leaf", "-startdate", "200101000000Z",
+                            "-enddate", "200102000000Z"], cwd=work, check=True, capture_output=True)
+            expired = free_port(socket.SOCK_DGRAM)
+            stale = start("kanade-server", f"""
+listen = "127.0.0.1:{expired}"
+allow_private_targets = true
+tls = {{ certificate = "expired.pem", key = "key.pem" }}
+users = [{{ name = "alice", password = "{password}" }}]
+""", "stale")
+            wait_for("expired test server", 10, lambda: b"listening" in (work / "stale.log").read_bytes())
+            for label, name, ca, endpoint in [("wrong-root", NAME, "other/ca.pem", port),
+                                            ("wrong-name", "wrong.example.org", "ca.pem", port),
+                                            ("expired", NAME, "ca.pem", expired)]:
+                forward = free_port(socket.SOCK_STREAM)
+                client = start("kanade-client", f"""
+server = {{ name = "{name}", port = {endpoint}, ip = "127.0.0.1", username = "alice", password = "{password}", ca = "{ca}" }}
+cronet = {{ library = '{library}' }}
+forward = [{{ listen = "127.0.0.1:{forward}", target = "{website}" }}]
+""", label)
+                wait_for(label, 15, lambda: listens(forward))
+                with socket.create_connection(("127.0.0.1", forward), 5) as conn:
+                    conn.sendall(b"GET / HTTP/1.0\r\n\r\n")
+                    try:
+                        assert conn.recv(1) == b"", label
+                    except ConnectionResetError:
+                        pass
+                log = work / f"{label}.log"
+                wait_for(label, 5, lambda: re.search(rb"Cronet -(200|201|202|358|356)\)", log.read_bytes()))
+                assert client.poll() is None and stale.poll() is None
+                client.kill()
+                client.wait()
+                print(f"{label}: rejected", flush=True)
         for loss in ("b2on", "recovery"):
             socks, forward = free_port(socket.SOCK_STREAM), free_port(socket.SOCK_STREAM)
             client = start("kanade-client", f"""

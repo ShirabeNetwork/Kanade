@@ -138,6 +138,32 @@ pub fn fill_random(buf: &mut [u8]) {
     getrandom::fill(buf).expect("the operating system's random generator failed");
 }
 
+/// Draw a byte uniformly in 0..n, for the short ranges used by padding.
+pub fn below(n: u8) -> u8 {
+    sample(n, || random::<1>()[0])
+}
+
+fn sample(n: u8, mut next: impl FnMut() -> u8) -> u8 {
+    let n = u16::from(n);
+    let limit = 256 - 256 % n;
+    loop {
+        let value = u16::from(next());
+        if value < limit {
+            return (value % n) as u8;
+        }
+    }
+}
+
+/// A padding header with uniform length and independent symbols.
+pub fn padding_header() -> String {
+    let mut bytes = random::<9>();
+    // Only 255 lies outside a whole number of 17-element ranges.
+    if bytes[0] == u8::MAX {
+        bytes[0] = below(17);
+    }
+    kanade_proto::padding::header_value(bytes)
+}
+
 /// `N` random bytes.
 pub fn random<const N: usize>() -> [u8; N] {
     let mut out = [0; N];
@@ -147,6 +173,18 @@ pub fn random<const N: usize>() -> [u8; N] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn padding_draws_discard_incomplete_ranges() {
+        for n in 1..=101 {
+            let mut counts = vec![0; n as usize];
+            let mut bytes = (0..=u8::MAX).cycle();
+            for _ in 0..2 * (256 / usize::from(n)) * usize::from(n) {
+                counts[usize::from(super::sample(n, || bytes.next().unwrap()))] += 1;
+            }
+            assert!(counts.iter().all(|count| *count == counts[0]));
+        }
+    }
+
     use std::sync::Arc;
     use std::time::Duration;
 

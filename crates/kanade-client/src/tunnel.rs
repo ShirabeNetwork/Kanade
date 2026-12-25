@@ -203,7 +203,7 @@ impl<T: Transport> Client<T> {
     pub async fn open(&self, target: &Target) -> Result<Tunnel<T::Stream>> {
         let open = Open::new(&self.open);
         let headers = vec![
-            (padding::PADDING_HEADER, padding::header_value(random())),
+            (padding::PADDING_HEADER, kanade_link::padding_header()),
             (padding::REQUEST_HEADER, padding::OFFER.to_owned()),
         ];
         let (head, stream) = self.request(&target.to_string(), headers).await?;
@@ -265,7 +265,11 @@ async fn upload(
         }
         let mut rest = &data[..];
         while let Some(padder) = padder.as_mut().filter(|p| !p.is_done() && !rest.is_empty()) {
-            let [entropy] = random();
+            let entropy = if rest.len() < 100 {
+                kanade_link::below(rest.len() as u8 + 1)
+            } else {
+                random::<1>()[0]
+            };
             framed.clear();
             let taken = padder.frame(rest, entropy, &mut framed);
             rest = &rest[taken..];
@@ -286,8 +290,9 @@ async fn write_frame(
     mut frame: &[u8],
 ) -> io::Result<()> {
     while !frame.is_empty() {
-        let [entropy] = random();
-        let piece = padder.piece(payload, entropy).unwrap_or(frame.len());
+        let piece = padder
+            .piece(payload, kanade_link::below(101))
+            .unwrap_or(frame.len());
         let (now, later) = frame.split_at(piece.min(frame.len()));
         to.write_all(now).await?;
         // Every piece is a write of its own.

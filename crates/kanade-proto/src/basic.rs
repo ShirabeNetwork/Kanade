@@ -29,15 +29,23 @@ impl Credentials {
             return false;
         };
         let expected = &self.0.as_bytes()[6..];
-        if !scheme.eq_ignore_ascii_case(b"basic ") || token.len() != expected.len() {
+        if !scheme.eq_ignore_ascii_case(b"basic ") {
             return false;
         }
-        let difference = token
-            .iter()
-            .zip(expected)
-            .fold(0, |acc, (a, b)| std::hint::black_box(acc | (a ^ b)));
-        difference == 0
+        same_bytes(token, expected)
     }
+}
+
+/// Compare all bytes of equal-length inputs without an early mismatch exit.
+pub(crate) fn same_bytes(token: &[u8], expected: &[u8]) -> bool {
+    if token.len() != expected.len() {
+        return false;
+    }
+    let difference = token
+        .iter()
+        .zip(expected)
+        .fold(0, |acc, (a, b)| std::hint::black_box(acc | (a ^ b)));
+    difference == 0
 }
 
 impl fmt::Debug for Credentials {

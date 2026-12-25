@@ -85,6 +85,36 @@ struct DatagramState {
     reader: Option<Waker>,
 }
 
+impl DatagramState {
+    fn submitted(&mut self, data: Vec<u8>, accepted: c_int) {
+        // Kanade-Cronet forwards a C++ bool through the C int return value.
+        if accepted != 0 {
+            self.sending.push_back(data);
+        }
+    }
+
+    fn complete(&mut self, data: *const c_char) {
+        // Never release a different allocation, even on an unexpected callback.
+        if let Some(i) = self.sending.iter().position(|v| v.as_ptr().cast() == data) {
+            self.sending.remove(i);
+        } else {
+            tracing::debug!("unexpected Cronet datagram completion");
+        }
+    }
+}
+
+fn batch_sizes(total: usize, sizes: Vec<usize>) -> Option<Vec<c_int>> {
+    let mut remaining = total;
+    let lengths = sizes
+        .into_iter()
+        .map(|size| {
+            remaining = remaining.checked_sub(size)?;
+            c_int::try_from(size).ok()
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (remaining == 0).then_some(lengths)
+}
+
 // SAFETY: Cronet's functions may be called on any thread; the buffers follow
 // the rules that `Buffer` states, whatever the thread.
 unsafe impl Send for State {}
@@ -313,7 +343,12 @@ impl transport::Datagrams for Datagrams {
 
     fn send(&self, payloads: Payloads) {
         let Payloads { data, sizes } = payloads;
-        let sizes: Vec<_> = sizes.into_iter().map(|size| size as c_int).collect();
+        let Ok(count) = c_int::try_from(sizes.len()) else {
+            return;
+        };
+        let Some(sizes) = batch_sizes(data.len(), sizes) else {
+            return;
+        };
         let mut state = self.shared.lock();
         let room = state.datagrams.sending.len() < MAX_SENDING;
         let Some(api) = self.shared.datagrams.filter(|_| room && !sizes.is_empty()) else {
@@ -322,12 +357,12 @@ impl transport::Datagrams for Datagrams {
         if state.stream.is_null() {
             return;
         }
-        let (stream, count) = (state.stream, sizes.len() as c_int);
+        let stream = state.stream;
         // SAFETY: the stream is alive. Moving the vector into the queue does
         // not move its contents, which stay there untouched until Cronet is
         // done with them. It copies the sizes.
-        unsafe { (api.send)(stream, data.as_ptr().cast(), sizes.as_ptr(), count) };
-        state.datagrams.sending.push_back(data);
+        let accepted = unsafe { (api.send)(stream, data.as_ptr().cast(), sizes.as_ptr(), count) };
+        state.datagrams.submitted(data, accepted);
     }
 
     async fn receive(&self) -> Option<Payloads> {
@@ -539,6 +574,9 @@ unsafe extern "C" fn on_datagram_received(
     data: *const c_char,
     len: c_int,
 ) {
+    if len < 0 || (len > 0 && data.is_null()) {
+        return;
+    }
     // SAFETY: called by Cronet before the last callback, with memory that is
     // valid during the call.
     let (shared, payload) = unsafe {
@@ -557,12 +595,15 @@ unsafe extern "C" fn on_datagram_received(
     }
 }
 
-unsafe extern "C" fn on_datagrams_sent(stream: *mut ffi::Stream, _: *const c_char, dropped: c_int) {
+unsafe extern "C" fn on_datagrams_sent(
+    stream: *mut ffi::Stream,
+    data: *const c_char,
+    dropped: c_int,
+) {
     // SAFETY: called by Cronet before the last callback.
     let shared = unsafe { shared(stream) };
     let mut state = shared.lock();
-    // They come back in the order they went.
-    state.datagrams.sending.pop_front();
+    state.datagrams.complete(data);
     if dropped > 0 {
         tracing::debug!("{dropped} datagrams do not fit");
     }
@@ -593,6 +634,7 @@ unsafe fn finish(stream: *mut ffi::Stream, failure: Option<c_int>) {
     let shared = unsafe { Arc::from_raw((*stream).annotation.cast::<Shared>()) };
     let mut state = shared.lock();
     state.stream = ptr::null_mut();
+    state.datagrams.sending.clear();
     state.failure = failure;
     if failure.is_none() && state.write == Write::Ending {
         state.write = Write::Ended;
@@ -606,4 +648,36 @@ unsafe fn finish(stream: *mut ffi::Stream, failure: Option<c_int>) {
     wake(&mut state.reader);
     wake(&mut state.writer);
     wake(&mut state.datagrams.reader);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_accepted_batches_live_until_their_own_completion() {
+        let mut state = DatagramState::default();
+        for _ in 0..MAX_SENDING {
+            state.submitted(vec![0], 0);
+        }
+        assert!(state.sending.is_empty());
+        let (a, b) = (vec![1], vec![2]);
+        let (pa, pb) = (a.as_ptr().cast(), b.as_ptr().cast());
+        state.submitted(a, 1);
+        state.submitted(b, 1);
+        state.complete(pb);
+        state.complete(ptr::null());
+        assert_eq!(state.sending.len(), 1);
+        assert_eq!(state.sending[0], [1]);
+        state.complete(pa);
+        assert!(state.sending.is_empty());
+    }
+
+    #[test]
+    fn batches_cover_exactly_the_borrowed_buffer() {
+        assert_eq!(batch_sizes(4, vec![1, 0, 3]), Some(vec![1, 0, 3]));
+        assert!(batch_sizes(2, vec![1, 2]).is_none());
+        assert!(batch_sizes(4, vec![1, 2]).is_none());
+        assert!(batch_sizes(usize::MAX, vec![usize::MAX]).is_none());
+    }
 }

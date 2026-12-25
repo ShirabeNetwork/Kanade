@@ -19,7 +19,7 @@ use kanade_link::Link;
 use kanade_proto::pairing;
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinSet;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout_at};
 
 use crate::udp::{Batch, Buffers, Udp};
 
@@ -116,6 +116,16 @@ struct Lane {
     opened: watch::Sender<u64>,
 }
 
+// This is an admission check, not authentication. Existing connections
+// can also carry short packets. A new QUIC client must start with an Initial.
+fn can_open(peer: SocketAddr, batch: Batch<'_>) -> bool {
+    peer.ip() == Ipv4Addr::LOCALHOST
+        && batch
+            .datagrams()
+            .next()
+            .is_some_and(|d| d.len() >= 1200 && d[0] & 0x80 != 0 && (8..=20).contains(&d[5]))
+}
+
 impl Lane {
     fn address(&self) -> SocketAddr {
         self.local
@@ -141,6 +151,7 @@ impl Lane {
                 let known = lock(&self.flows).get(&peer).cloned();
                 let flow = match known {
                     Some(flow) => flow,
+                    None if !can_open(peer, batch) => continue,
                     None => match self.open(peer).await {
                         Ok(flow) => {
                             downloads.spawn(Arc::clone(&self).download(Arc::clone(&flow)));
@@ -186,11 +197,14 @@ impl Lane {
             return;
         };
         let mut buffers = Buffers::new();
+        // An unanswered first flight must not reserve a slot for five
+        // minutes. Packets from other addresses never extend this deadline.
+        let mut deadline = Instant::now() + Duration::from_secs(15);
         loop {
             // Datagrams that arrived and datagrams that were rebuilt go the
             // same way, so that the latter come after what completed them.
             let received = tokio::select! {
-                r = timeout(IDLE_TIMEOUT, flow.socket.recv(&mut buffers)) => match r {
+                r = timeout_at(deadline, flow.socket.recv(&mut buffers)) => match r {
                     Ok(received) => received,
                     Err(_) => break,
                 },
@@ -206,6 +220,7 @@ impl Lane {
                         if (from.ip(), from.port()) != (flow.server.ip(), flow.server.port()) {
                             continue;
                         }
+                        deadline = Instant::now() + IDLE_TIMEOUT;
                         self.to_chromium(peer, batch).await;
                         if let Some(link) = flow.link() {
                             self.deliver(peer, link.received(batch.datagrams())).await;
@@ -327,9 +342,23 @@ mod tests {
 
     async fn recv(socket: &UdpSocket) -> (Vec<u8>, SocketAddr) {
         let mut buf = [0; 2048];
-        let wait = timeout(Duration::from_secs(5), socket.recv_from(&mut buf));
+        let wait = tokio::time::timeout(Duration::from_secs(5), socket.recv_from(&mut buf));
         let (len, from) = wait.await.unwrap().unwrap();
         (buf[..len].to_vec(), from)
+    }
+
+    #[test]
+    fn only_a_local_first_flight_can_allocate_a_lane() {
+        let local = "127.0.0.1:8888".parse().unwrap();
+        let other = "127.0.0.2:8888".parse().unwrap();
+        let mut initial = [0; 1200];
+        initial[0] = 0xc1;
+        initial[5] = 8;
+        assert!(can_open(local, Batch::one(&initial)));
+        assert!(!can_open(other, Batch::one(&initial)));
+        assert!(!can_open(local, Batch::one(&initial[..1199])));
+        initial[0] = 0x40;
+        assert!(!can_open(local, Batch::one(&initial)));
     }
 
     #[tokio::test]
@@ -343,7 +372,11 @@ mod tests {
         for id in 1..=2 {
             let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             for first in [0xc0, 0x40] {
-                let packet = [vec![first], vec![id; 40]].concat();
+                let mut packet = [vec![first], vec![id; 40]].concat();
+                if first == 0xc0 {
+                    packet.resize(1200, 0);
+                    packet[5] = 8;
+                }
                 client.send_to(&packet, relay.proxy_addr()).await.unwrap();
                 let (arrived, from) = recv(&server).await;
                 assert_eq!(arrived, packet);

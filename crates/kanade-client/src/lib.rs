@@ -69,19 +69,23 @@ pub async fn run(config: Config) -> Result<()> {
         );
         tracing::warn!("this libcronet has no datagrams: no UDP over SOCKS5");
     }
-    let engine =
-        |connect_to| Engine::start(library, &config.server, config.transport.loss, connect_to);
+    // Recovery supplements the main connection's congestion control. Only
+    // the separate repair stream keeps Chromium's default controller.
+    let engine = |loss, connect_to| Engine::start(library, &config.server, loss, connect_to);
     let mut tasks = JoinSet::new();
     let client = match config.transport.loss {
         Loss::B2on => {
             // Without an address, Chromium resolves the name.
             let address = config.server.ip.map(|ip| (ip, config.server.port).into());
-            Arc::new(Client::new(engine(address)?, credentials))
+            Arc::new(Client::new(engine(Loss::B2on, address)?, credentials))
         }
         Loss::Recovery => {
             let relay = Relay::bind(config.server.upstream()).await?;
-            let client = Arc::new(Client::new(engine(Some(relay.proxy_addr()))?, credentials));
-            let channel = engine(Some(relay.channel_addr()))?;
+            let client = Arc::new(Client::new(
+                engine(Loss::B2on, Some(relay.proxy_addr()))?,
+                credentials,
+            ));
+            let channel = engine(Loss::Recovery, Some(relay.channel_addr()))?;
             tasks.spawn(recovery::supervise(
                 Arc::clone(&client),
                 channel,

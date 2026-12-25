@@ -28,10 +28,11 @@ pub struct Library {
 
 impl Library {
     pub fn open(path: &Path) -> Result<Self> {
+        let path = std::path::absolute(path)?;
         // SAFETY: loading runs the library's initializers. The user chose
         // the file, and Chromium's do nothing that a process must prepare
         // for.
-        let library = unsafe { libloading::Library::new(path) }
+        let library = unsafe { libloading::Library::new(&path) }
             .with_context(|| format!("cannot load {}", path.display()))?;
         let library = Box::leak(Box::new(library));
         // SAFETY: a library that has all of these names is a libcronet.

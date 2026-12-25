@@ -775,7 +775,7 @@ fn accept(headers: &HeaderMap) -> Result<(HeaderMap, bool)> {
     );
     let mut answer = HeaderMap::new();
     if padded {
-        let padding = padding::header_value(random()).try_into()?;
+        let padding = kanade_link::padding_header().try_into()?;
         answer.insert(HeaderName::from_static(padding::PADDING_HEADER), padding);
         let chosen = HeaderValue::from_static("1");
         answer.insert(HeaderName::from_static(padding::REPLY_HEADER), chosen);

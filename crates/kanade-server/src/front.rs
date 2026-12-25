@@ -9,7 +9,7 @@
 //! batches (GSO, GRO), because this kernel interface does not say where one
 //! ends; `examples/envoy-front.yaml` has the options for that.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashMap;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -44,11 +44,7 @@ struct Client {
 }
 
 /// The ends of the packets that were injected and not seen since.
-#[derive(Debug, Default)]
-struct Injected {
-    order: VecDeque<[u8; TAG]>,
-    tags: HashSet<[u8; TAG]>,
-}
+type Injected = AgedMap<(SocketAddrV4, Ipv4Addr, [u8; TAG]), ()>;
 
 #[derive(Debug, Default)]
 struct Counters {
@@ -126,7 +122,7 @@ impl Front {
             raw: socket(libc::AF_INET, libc::SOCK_RAW, libc::IPPROTO_RAW)?,
             links: RwLock::default(),
             clients: Mutex::new(AgedMap::new(MAX_CLIENTS)),
-            injected: Mutex::default(),
+            injected: Mutex::new(Injected::new(MAX_INJECTED)),
             counters: Counters::default(),
         });
         // Only this protocol number shows outgoing packets, too. Zero until
@@ -198,21 +194,23 @@ impl Front {
             return;
         };
         for packet in packets {
-            if let Some(tag) = packet.last_chunk::<TAG>() {
-                let mut injected = lock(&self.injected);
-                if injected.order.len() == MAX_INJECTED
-                    && let Some(oldest) = injected.order.pop_front()
-                {
-                    injected.tags.remove(&oldest);
-                }
-                injected.order.push_back(*tag);
-                injected.tags.insert(*tag);
+            let Some(tag) = packet.last_chunk::<TAG>() else {
+                continue;
+            };
+            let key = (client, known.server, *tag);
+            let mut injected = lock(&self.injected);
+            if injected.contains(&key) {
+                continue;
             }
+            injected.insert(Instant::now(), key, ());
             match self.send_as(client, known.server, &packet) {
                 Ok(()) => {
                     self.counters.injected.fetch_add(1, Ordering::Relaxed);
                 }
-                Err(e) => tracing::debug!("cannot inject for {client}: {e}"),
+                Err(e) => {
+                    injected.remove(&key);
+                    tracing::debug!("cannot inject for {client}: {e}");
+                }
             }
         }
     }
@@ -326,8 +324,10 @@ impl Front {
 
     fn received(&self, client: SocketAddrV4, server: Ipv4Addr, payload: &[u8]) {
         if let Some(tag) = payload.last_chunk::<TAG>() {
-            // It stays in `order`, which only bounds the memory.
-            if lock(&self.injected).tags.remove(tag) {
+            if lock(&self.injected)
+                .remove(&(client, server, *tag))
+                .is_some()
+            {
                 return;
             }
         }
@@ -420,6 +420,26 @@ impl Drop for Attached {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retired_receipts_cannot_evict_a_new_injection() {
+        let mut recent = Injected::new(2);
+        let now = Instant::now();
+        let key = |n| {
+            (
+                "192.0.2.1:1000".parse().unwrap(),
+                Ipv4Addr::LOCALHOST,
+                [n; TAG],
+            )
+        };
+        recent.insert(now, key(1), ());
+        recent.remove(&key(1));
+        for n in [2, 1, 3] {
+            recent.insert(now, key(n), ());
+        }
+        assert!(recent.contains(&key(1)));
+        assert!(!recent.contains(&key(2)));
+    }
 
     #[test]
     fn packets() {
