@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # As interop.sh, with independent TCP and HTTP/3 Envoy processes.
 #
-#   scripts/front.sh <libcronet.so> <directory of the programs> <envoy>
+#   scripts/front.sh <libcronet.so> <directory of the programs> <envoy> [python]
+#
+# Use a Python environment with aioquic and h2 for the website tests.
 #
 # LOSS (0.03) is the share of packets lost each way, UDP_SHARE (0.96) what has
 # to come back with recovery.
@@ -13,6 +15,8 @@ set -euo pipefail
 library=$(realpath "$1")
 programs=$(realpath "$2")
 envoy=$(realpath "$3")
+http_python=${4:-python3}
+http_tests=$(realpath "$(dirname "$0")/front_http.py")
 examples=$(realpath "$(dirname "$0")/../examples")
 loss_rate=${LOSS:-0.03}
 udp=$(realpath "$(dirname "$0")/udp.py")
@@ -86,10 +90,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
     def do_GET(self):
-        if self.path == "/hints":
+        if self.path in ("/hints", "/headers"):
             if ("proxy-authorization" in self.headers or "x-kanade-peer" in self.headers
                     or self.headers.get("authorization") != "Bearer test-origin"):
                 return self.send_error(400)
+            if self.path == "/headers":
+                return self.reply(b"ready")
             self.send_response_only(103, "Early Hints")
             self.send_header("Link", "</style.css>; rel=preload; as=style")
             self.end_headers()
@@ -207,6 +213,7 @@ with socket.create_connection((sys.argv[2], 443), 5) as conn:
         status = tls.makefile("rb").readline()
         assert status.startswith(b"HTTP/1.1 403 "), status
 PYTEST
+"$http_python" "$http_tests" h2 || fail "HTTP/2 website policy"
 python3 "$verify" --config server.toml --kanade-bin "$programs/kanade-server" \
     --domain "$name" --connect-ip "$address" --ca-file ca.pem --path /health --expect-status 200 || fail "front verification"
 for tls in 1.2 1.3; do
@@ -217,6 +224,7 @@ done
 # Stop the TCP website. The real client below must still work in both modes.
 kill "$tcp"
 wait "$tcp" || fail "TCP shutdown"
+"$http_python" "$http_tests" h3 || fail "HTTP/3 website and UDP policy"
 if curl --version | grep -qw HTTP3; then
     website 3 health --http3-only
     website_headers 3 --http3-only
