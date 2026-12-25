@@ -8,7 +8,7 @@
 //! - [`link`]: `kanade://` links instead of its server;
 //! - [`cronet`]: HTTP/3 as Chromium speaks it;
 //! - [`tunnel`]: CONNECT with padding, over any [`transport`];
-//! - [`relay`] and [`recovery`]: the `recovery` loss strategy;
+//! - [`relay`] and [`recovery`]: the `b2on+recovery` loss strategy;
 //! - [`inbound`] and [`inbound_udp`]: what listens on this machine.
 
 pub mod config;
@@ -38,6 +38,7 @@ use tunnel::Client;
 
 /// Run the client until something fails.
 pub async fn run(config: Config) -> Result<()> {
+    config.check()?;
     let credentials = Credentials::new(&config.server.username, &config.server.password)
         .context("the user name or password contains a colon or control character")?;
     // Listen first: it is cheap, and starting twice is the likely mistake.
@@ -69,23 +70,18 @@ pub async fn run(config: Config) -> Result<()> {
         );
         tracing::warn!("this libcronet has no datagrams: no UDP over SOCKS5");
     }
-    // Recovery supplements the main connection's congestion control. Only
-    // the separate repair stream keeps Chromium's default controller.
-    let engine = |loss, connect_to| Engine::start(library, &config.server, loss, connect_to);
+    let engine = |connect_to| Engine::start(library, &config.server, connect_to);
     let mut tasks = JoinSet::new();
     let client = match config.transport.loss {
         Loss::B2on => {
             // Without an address, Chromium resolves the name.
             let address = config.server.ip.map(|ip| (ip, config.server.port).into());
-            Arc::new(Client::new(engine(Loss::B2on, address)?, credentials))
+            Arc::new(Client::new(engine(address)?, credentials))
         }
-        Loss::Recovery => {
+        Loss::B2onRecovery => {
             let relay = Relay::bind(config.server.upstream()).await?;
-            let client = Arc::new(Client::new(
-                engine(Loss::B2on, Some(relay.proxy_addr()))?,
-                credentials,
-            ));
-            let channel = engine(Loss::Recovery, Some(relay.channel_addr()))?;
+            let client = Arc::new(Client::new(engine(Some(relay.proxy_addr()))?, credentials));
+            let channel = engine(Some(relay.channel_addr()))?;
             tasks.spawn(recovery::supervise(
                 Arc::clone(&client),
                 channel,

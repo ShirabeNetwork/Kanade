@@ -25,9 +25,6 @@ use crate::aged::AgedMap;
 pub const PAIR_AUTHORITY: &str = "pair.kanade.invalid:443";
 /// Authority of the second request.
 pub const JOIN_AUTHORITY: &str = "join.kanade.invalid:443";
-/// The version both ends speak, in both requests and the first response.
-pub const VERSION_HEADER: &str = "kanade-version";
-pub const VERSION: &str = "1";
 /// [`Token`] as lowercase hexadecimal.
 pub const TOKEN_HEADER: &str = "kanade-token";
 /// [`Flow`] as lowercase hexadecimal.

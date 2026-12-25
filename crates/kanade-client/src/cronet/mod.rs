@@ -14,7 +14,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 
-use crate::config::{Loss, Server};
+use crate::config::Server;
 use crate::transport::{Head, Headers, Transport};
 pub use stream::{Datagrams, Stream};
 
@@ -89,7 +89,6 @@ impl Engine {
     pub fn start(
         library: Library,
         server: &Server,
-        loss: Loss,
         connect_to: Option<SocketAddr>,
     ) -> Result<Self> {
         let Library {
@@ -99,7 +98,7 @@ impl Engine {
         } = library;
         let host = CString::new(server.name.as_str())?;
         let port = i32::from(server.port);
-        let options = CString::new(experimental_options(&server.name, loss, connect_to))?;
+        let options = CString::new(experimental_options(&server.name, connect_to))?;
         let trusted = match (&server.ca, roots) {
             (None, _) => None,
             (Some(_), None) => anyhow::bail!("this libcronet does not support server.ca"),
@@ -178,12 +177,9 @@ impl Transport for Engine {
 
 /// Chromium's experimental options, as JSON. `name` is a checked host name,
 /// so nothing needs escaping.
-fn experimental_options(name: &str, loss: Loss, connect_to: Option<SocketAddr>) -> String {
-    let mut quic = r#""allow_server_migration":false"#.to_owned();
-    if loss == Loss::B2on {
-        // Client-side only: the server is not asked to change anything.
-        quic.push_str(r#","client_connection_options":"B2ON""#);
-    }
+fn experimental_options(name: &str, connect_to: Option<SocketAddr>) -> String {
+    // The main connection and the optional repair connection always request B2ON.
+    let quic = r#""allow_server_migration":false,"client_connection_options":"B2ON""#;
     let resolver = connect_to.map_or_else(String::new, |address| {
         format!(r#","HostResolverRules":{{"host_resolver_rules":"MAP {name} {address}"}}"#)
     });
@@ -232,13 +228,13 @@ mod tests {
     #[test]
     fn options() {
         assert_eq!(
-            experimental_options("a.example", Loss::B2on, None),
+            experimental_options("a.example", None),
             r#"{"QUIC":{"allow_server_migration":false,"client_connection_options":"B2ON"}}"#
         );
         let relay = "127.0.0.1:9".parse().unwrap();
         assert_eq!(
-            experimental_options("a.example", Loss::Recovery, Some(relay)),
-            r#"{"QUIC":{"allow_server_migration":false},"HostResolverRules":{"host_resolver_rules":"MAP a.example 127.0.0.1:9"}}"#
+            experimental_options("a.example", Some(relay)),
+            r#"{"QUIC":{"allow_server_migration":false,"client_connection_options":"B2ON"},"HostResolverRules":{"host_resolver_rules":"MAP a.example 127.0.0.1:9"}}"#
         );
     }
 }

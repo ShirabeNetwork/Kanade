@@ -13,6 +13,7 @@ use std::net::Ipv6Addr;
 use std::str::FromStr;
 
 use crate::target::{Host, Target};
+use crate::version;
 
 /// The port of a link without one.
 pub const DEFAULT_PORT: u16 = 443;
@@ -31,15 +32,15 @@ const MAX_HEADER_BYTES: usize = 8 * 1024;
 pub enum Loss {
     #[default]
     B2on,
-    Recovery,
+    B2onRecovery,
 }
 
 impl Loss {
-    /// `b2on` or `recovery`, as in links and in the client's configuration.
+    /// `b2on` or `b2on+recovery`, as in links and in the client's configuration.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::B2on => "b2on",
-            Self::Recovery => "recovery",
+            Self::B2onRecovery => "b2on+recovery",
         }
     }
 }
@@ -48,10 +49,12 @@ impl FromStr for Loss {
     type Err = InvalidUri;
 
     fn from_str(s: &str) -> Result<Self, InvalidUri> {
-        [Self::B2on, Self::Recovery]
+        [Self::B2on, Self::B2onRecovery]
             .into_iter()
             .find(|loss| loss.as_str() == s)
-            .ok_or(InvalidUri("loss must be b2on or recovery"))
+            .ok_or(InvalidUri(
+                "loss must be b2on or b2on+recovery; regenerate old links",
+            ))
     }
 }
 
@@ -84,6 +87,7 @@ pub struct KanadeUri {
     pub host: Host,
     pub port: u16,
     pub loss: Loss,
+    pub min_version: String,
     /// Whether to offer padding.
     pub padding: bool,
     /// Headers for every CONNECT request.
@@ -133,7 +137,7 @@ impl KanadeUri {
                 Host::Name(name.to_ascii_lowercase())
             }
             // The client's relay needs a name to tell its connections apart.
-            Host::Ip(_) if loss == Loss::Recovery => {
+            Host::Ip(_) if loss == Loss::B2onRecovery => {
                 return Err(InvalidUri("recovery needs a host name, not an address"));
             }
             ip => ip,
@@ -144,6 +148,7 @@ impl KanadeUri {
             host,
             port,
             loss,
+            min_version: version::MINIMUM.to_owned(),
             padding: true,
             extra_headers: Vec::new(),
             name: None,
@@ -174,7 +179,10 @@ impl KanadeUri {
         if self.port != DEFAULT_PORT {
             _ = write!(out, ":{}", self.port);
         }
-        _ = write!(out, "?loss={}", self.loss.as_str());
+        out.push_str("?min_version=");
+        encode(&mut out, &self.min_version);
+        out.push_str("&loss=");
+        encode(&mut out, self.loss.as_str());
         if !self.padding {
             out.push_str("&padding=0");
         }
@@ -205,8 +213,9 @@ impl KanadeUri {
             Host::Ip(ip) => ip.to_string(),
         };
         format!(
-            "[server]\nname = {}\nport = {}\nusername = {}\npassword = {}\n\n\
+            "min_version = {}\n\n[server]\nname = {}\nport = {}\nusername = {}\npassword = {}\n\n\
              [transport]\nloss = {}\n",
+            toml_string(&self.min_version),
             toml_string(&host),
             self.port,
             toml_string(&self.username),
@@ -250,6 +259,9 @@ impl FromStr for KanadeUri {
             port.unwrap_or(DEFAULT_PORT),
             options.loss.unwrap_or_default(),
         )?;
+        uri.min_version = options
+            .min_version
+            .ok_or(InvalidUri("missing min_version; regenerate the link"))?;
         uri.padding = options.padding.unwrap_or(true);
         uri.extra_headers = options.extra_headers.unwrap_or_default();
         uri.unknown = options.unknown;
@@ -308,6 +320,7 @@ fn is_domain_name(name: &str) -> bool {
 
 #[derive(Default)]
 struct Options {
+    min_version: Option<String>,
     loss: Option<Loss>,
     padding: Option<bool>,
     extra_headers: Option<Vec<(String, String)>>,
@@ -321,8 +334,14 @@ impl Options {
         for (i, parameter) in parameters.enumerate() {
             ensure(i < MAX_PARAMETERS, "too many parameters")?;
             let (key, value) = parameter.split_once('=').unwrap_or((parameter, ""));
-            let (key, value) = (decode(key, true)?, decode(value, true)?);
+            let key = decode(key, true)?;
+            // A literal plus is part of the strategy name. Canonical output uses %2B.
+            let value = decode(value, key != "loss")?;
             let first = match key.as_str() {
+                "min_version" => {
+                    version::check(&value).map_err(InvalidUri)?;
+                    options.min_version.replace(value).is_none()
+                }
                 "loss" => options.loss.replace(value.parse()?).is_none(),
                 "padding" => {
                     let padding = match value.as_str() {
@@ -503,15 +522,44 @@ mod tests {
     }
 
     #[test]
+    fn links_require_the_new_version_and_loss_names() {
+        let parse = |q: &str| format!("kanade://a:b@proxy.example?{q}").parse::<KanadeUri>();
+        for bad in [
+            "loss=recovery",
+            "loss=b2on",
+            "min_version=0.2.0",
+            "min_version=999.0.0",
+            "min_version=0.3.0&loss=recovery",
+            "min_version=0.3.0&loss=b2on%20recovery",
+            "min_version=0.3.0&min_version=0.3.0",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        let uri = parse("min_version=0.3.0&loss=b2on+recovery").unwrap();
+        assert_eq!(uri.loss, Loss::B2onRecovery);
+        assert!(uri.to_uri().ends_with("&loss=b2on%2Brecovery"));
+    }
+
+    #[test]
     fn limits() {
         let ok = |s: String| s.parse::<KanadeUri>().is_ok();
-        let link = |rest: &str| format!("kanade://alice:secret@proxy.example.org{rest}");
+        let link = |rest: &str| {
+            format!(
+                "kanade://alice:secret@proxy.example.org?min_version=0.3.0{}",
+                rest.replacen('?', "&", 1)
+            )
+        };
         assert!(ok(link(&format!("#{}", "n".repeat(256)))));
         assert!(!ok(link(&format!("#{}", "n".repeat(257)))));
-        assert!(ok(link(&format!("?{}", "x&".repeat(32)))));
-        assert!(!ok(link(&format!("?{}", "x&".repeat(33)))));
+        assert!(ok(link(&format!("?{}", "x&".repeat(31)))));
+        assert!(!ok(link(&format!("?{}", "x&".repeat(32)))));
         assert!(!ok(link(&format!("?x={}", "x".repeat(MAX_LEN)))));
-        let login = |n: usize| format!("kanade://{0}:{0}@h.example", "u".repeat(n));
+        let login = |n: usize| {
+            format!(
+                "kanade://{0}:{0}@h.example?min_version=0.3.0",
+                "u".repeat(n)
+            )
+        };
         assert!(ok(login(1024)) && !ok(login(1025)));
         let headers = |n: usize| {
             let lines: String = (0..n).map(|i| format!("H{i}%3A1%0A")).collect();
@@ -523,7 +571,7 @@ mod tests {
             "v".repeat(8192)
         ))));
         assert!(!ok(link("\n")) && !ok(link(" ")));
-        let label = |n: usize| format!("kanade://a:b@{}.example", "h".repeat(n));
+        let label = |n: usize| format!("kanade://a:b@{}.example?min_version=0.3.0", "h".repeat(n));
         assert!(ok(label(63)) && !ok(label(64)));
     }
 
@@ -534,12 +582,12 @@ mod tests {
             KanadeUri::new(user, password, host, port, loss).map(|u| u.to_uri())
         };
         assert_eq!(
-            new("a", "b c", name(), 8443, Loss::Recovery).unwrap(),
-            "kanade://a:b%20c@proxy.example:8443?loss=recovery"
+            new("a", "b c", name(), 8443, Loss::B2onRecovery).unwrap(),
+            "kanade://a:b%20c@proxy.example:8443?min_version=0.3.0&loss=b2on%2Brecovery"
         );
         let ip = || Host::Ip([192, 0, 2, 1].into());
         assert!(new("a", "b", ip(), 443, Loss::B2on).is_ok());
-        assert!(new("a", "b", ip(), 443, Loss::Recovery).is_err());
+        assert!(new("a", "b", ip(), 443, Loss::B2onRecovery).is_err());
         assert!(new("a:", "b", name(), 443, Loss::B2on).is_err());
         assert!(new("a", "", name(), 443, Loss::B2on).is_err());
         assert!(new("a", "b", name(), 0, Loss::B2on).is_err());
@@ -548,20 +596,21 @@ mod tests {
 
     #[test]
     fn secrets_stay_out_of_debug() {
-        let uri: KanadeUri = "kanade://a:hunter2@h.example?extra-headers=X%3Ahunter2"
-            .parse()
-            .unwrap();
+        let uri: KanadeUri =
+            "kanade://a:hunter2@h.example?min_version=0.3.0&extra-headers=X%3Ahunter2"
+                .parse()
+                .unwrap();
         assert!(!format!("{uri:?}").contains("hunter2"));
     }
 
     #[test]
     fn toml_values_cannot_end_early() {
-        let uri: KanadeUri = "kanade://a:%22%5C%5Bx%5D%23%C2%85@h.example"
+        let uri: KanadeUri = "kanade://a:%22%5C%5Bx%5D%23%C2%85@h.example?min_version=0.3.0"
             .parse()
             .unwrap();
         assert_eq!(
             uri.to_client_toml_fragment(),
-            "[server]\nname = \"h.example\"\nport = 443\nusername = \"a\"\n\
+            "min_version = \"0.3.0\"\n\n[server]\nname = \"h.example\"\nport = 443\nusername = \"a\"\n\
              password = \"\\\"\\\\[x]#\\u0085\"\n\n[transport]\nloss = \"b2on\"\n"
         );
     }

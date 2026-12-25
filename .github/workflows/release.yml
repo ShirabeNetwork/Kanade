@@ -61,7 +61,8 @@ jobs:
           # The manual says which glibc the programs need.
           objdump -T dist/*/kanade-{client,server} | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1 | tee newest
           [ "$(cat newest)" = GLIBC_2.34 ]
-      # What is in the archives, not what is next to them.
+      # Only the test peer is outside the archives.
+      - run: cargo test --locked -p kanade-server --lib --no-run --message-format json >peer.json
       - run: |
           mkdir unpacked
           for archive in dist/*.zip dist/*.tar.gz; do
@@ -69,7 +70,8 @@ jobs:
           done
           find unpacked -type f -exec ls -l {} +
           "$PYTHON" scripts/libcronet.py ${{ matrix.target }}
-          "$PYTHON" scripts/loopback.py libcronet/libcronet.* unpacked/* target/${{ matrix.triple }}/release
+          if [[ "$RUNNER_OS" == Linux ]]; then "$PYTHON" scripts/policy.py unpacked/*; fi
+          "$PYTHON" scripts/loopback.py libcronet/libcronet.* unpacked/*
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}

@@ -425,7 +425,7 @@ A link contains the password in the clear. Treat it like one.
 `uri` is the link as given and `canonical` as written again; `node` is the name or its replacement. Lines with `invalid` are links that must be refused.
 
 ```text
-uri       kanade://alice:secret@proxy.example.org
+uri       kanade://alice:secret@proxy.example.org?min_version=0.3.0
 host      proxy.example.org
 port      443
 username  alice
@@ -433,9 +433,9 @@ password  secret
 loss      b2on
 padding   true
 node      proxy.example.org:443
-canonical kanade://alice:secret@proxy.example.org?loss=b2on
+canonical kanade://alice:secret@proxy.example.org?min_version=0.3.0&loss=b2on
 
-uri       kanade://alice:secret@proxy.example.org?loss=b2on#Tokyo
+uri       kanade://alice:secret@proxy.example.org?min_version=0.3.0&loss=b2on#Tokyo
 host      proxy.example.org
 port      443
 username  alice
@@ -443,19 +443,19 @@ password  secret
 loss      b2on
 padding   true
 node      Tokyo
-canonical kanade://alice:secret@proxy.example.org?loss=b2on#Tokyo
+canonical kanade://alice:secret@proxy.example.org?min_version=0.3.0&loss=b2on#Tokyo
 
-uri       kanade://alice:secret@proxy.example.org:8443/?loss=recovery#HK%2001
+uri       kanade://alice:secret@proxy.example.org:8443/?min_version=0.3.0&loss=b2on%2Brecovery#HK%2001
 host      proxy.example.org
 port      8443
 username  alice
 password  secret
-loss      recovery
+loss      b2on+recovery
 padding   true
 node      HK 01
-canonical kanade://alice:secret@proxy.example.org:8443?loss=recovery#HK%2001
+canonical kanade://alice:secret@proxy.example.org:8443?min_version=0.3.0&loss=b2on%2Brecovery#HK%2001
 
-uri       KANADE://alice:secret@Proxy.Example.ORG:443/?padding=true
+uri       KANADE://alice:secret@Proxy.Example.ORG:443/?min_version=0.3.0&padding=true
 host      proxy.example.org
 port      443
 username  alice
@@ -463,9 +463,9 @@ password  secret
 loss      b2on
 padding   true
 node      proxy.example.org:443
-canonical kanade://alice:secret@proxy.example.org?loss=b2on
+canonical kanade://alice:secret@proxy.example.org?min_version=0.3.0&loss=b2on
 
-uri       kanade://us%40er:p%3Aa%2Fs%2Bs+%25:%22@proxy.example.org:?padding=0
+uri       kanade://us%40er:p%3Aa%2Fs%2Bs+%25:%22@proxy.example.org:?min_version=0.3.0&padding=0
 host      proxy.example.org
 port      443
 username  us@er
@@ -473,19 +473,19 @@ password  p:a/s+s+%:"
 loss      b2on
 padding   false
 node      proxy.example.org:443
-canonical kanade://us%40er:p%3Aa%2Fs%2Bs%2B%25%3A%22@proxy.example.org?loss=b2on&padding=0
+canonical kanade://us%40er:p%3Aa%2Fs%2Bs%2B%25%3A%22@proxy.example.org?min_version=0.3.0&loss=b2on&padding=0
 
-uri       kanade://alice:secret@proxy.example.org?padding=false&loss=recovery#%E6%9D%B1%E4%BA%AC+1
+uri       kanade://alice:secret@proxy.example.org?min_version=0.3.0&padding=false&loss=b2on%2Brecovery#%E6%9D%B1%E4%BA%AC+1
 host      proxy.example.org
 port      443
 username  alice
 password  secret
-loss      recovery
+loss      b2on+recovery
 padding   false
 node      東京+1
-canonical kanade://alice:secret@proxy.example.org?loss=recovery&padding=0#%E6%9D%B1%E4%BA%AC%2B1
+canonical kanade://alice:secret@proxy.example.org?min_version=0.3.0&loss=b2on%2Brecovery&padding=0#%E6%9D%B1%E4%BA%AC%2B1
 
-uri       kanade://alice:secret@proxy.example.org?extra-headers=X-Foo%3A%20bar%0D%0AX-Baz%3A+q%2Bx&padding=1#n
+uri       kanade://alice:secret@proxy.example.org?min_version=0.3.0&extra-headers=X-Foo%3A%20bar%0D%0AX-Baz%3A+q%2Bx&padding=1#n
 host      proxy.example.org
 port      443
 username  alice
@@ -495,9 +495,9 @@ padding   true
 header    X-Foo: bar
 header    X-Baz: q+x
 node      n
-canonical kanade://alice:secret@proxy.example.org?loss=b2on&extra-headers=X-Foo%3A%20bar%0D%0AX-Baz%3A%20q%2Bx#n
+canonical kanade://alice:secret@proxy.example.org?min_version=0.3.0&loss=b2on&extra-headers=X-Foo%3A%20bar%0D%0AX-Baz%3A%20q%2Bx#n
 
-uri       kanade://alice:secret@192.0.2.1:8443?loss=b2on
+uri       kanade://alice:secret@192.0.2.1:8443?min_version=0.3.0&loss=b2on
 host      192.0.2.1
 port      8443
 username  alice
@@ -505,9 +505,9 @@ password  secret
 loss      b2on
 padding   true
 node      192.0.2.1:8443
-canonical kanade://alice:secret@192.0.2.1:8443?loss=b2on
+canonical kanade://alice:secret@192.0.2.1:8443?min_version=0.3.0&loss=b2on
 
-uri       kanade://alice:secret@[2001:DB8:0::1]#%20
+uri       kanade://alice:secret@[2001:DB8:0::1]?min_version=0.3.0#%20
 host      2001:db8::1
 port      443
 username  alice
@@ -515,54 +515,54 @@ password  secret
 loss      b2on
 padding   true
 node      [2001:db8::1]:443
-canonical kanade://alice:secret@[2001:db8::1]?loss=b2on
+canonical kanade://alice:secret@[2001:db8::1]?min_version=0.3.0&loss=b2on
 
-uri       kanade://alice:secret@proxy.example.org?future=1&loss=recovery&Loss=b2on&#n
+uri       kanade://alice:secret@proxy.example.org?min_version=0.3.0&future=1&loss=b2on%2Brecovery&Loss=b2on&#n
 host      proxy.example.org
 port      443
 username  alice
 password  secret
-loss      recovery
+loss      b2on+recovery
 padding   true
 ignored   future
 ignored   Loss
 node      n
-canonical kanade://alice:secret@proxy.example.org?loss=recovery#n
+canonical kanade://alice:secret@proxy.example.org?min_version=0.3.0&loss=b2on%2Brecovery#n
 
-invalid   https://alice:secret@proxy.example.org
-invalid   kanade:alice:secret@proxy.example.org
-invalid   kanade://proxy.example.org
-invalid   kanade://alice@proxy.example.org
-invalid   kanade://alice:@proxy.example.org
-invalid   kanade://:secret@proxy.example.org
-invalid   kanade://al%3Aice:secret@proxy.example.org
-invalid   kanade://alice:sec%0Aret@proxy.example.org
-invalid   kanade://alice:sec%zzret@proxy.example.org
-invalid   kanade://alice:%FF@proxy.example.org
-invalid   kanade://alice:secret@
-invalid   kanade://alice:secret@proxy..example.org
-invalid   kanade://alice:secret@proxy%2Eexample.org
-invalid   kanade://alice:secret@127.1
-invalid   kanade://alice:secret@2001:db8::1
-invalid   kanade://alice:secret@[2001:db8::1
-invalid   kanade://alice:secret@proxy.example.org:0
-invalid   kanade://alice:secret@proxy.example.org:65536
-invalid   kanade://alice:secret@proxy.example.org:+443
-invalid   kanade://alice:secret@proxy.example.org/path
-invalid   kanade://alice:secret@proxy.example.org?loss=off
-invalid   kanade://alice:secret@proxy.example.org?loss=
-invalid   kanade://alice:secret@proxy.example.org?loss=RECOVERY
-invalid   kanade://alice:secret@proxy.example.org?loss=b2on&loss=b2on
-invalid   kanade://alice:secret@proxy.example.org?padding=yes
-invalid   kanade://alice:secret@proxy.example.org?padding=1&padding=0
-invalid   kanade://alice:secret@192.0.2.1?loss=recovery
-invalid   kanade://alice:secret@[2001:db8::1]?loss=recovery
-invalid   kanade://alice:secret@proxy.example.org?extra-headers=X-Foo
-invalid   kanade://alice:secret@proxy.example.org?extra-headers=X%20Foo%3A1
-invalid   kanade://alice:secret@proxy.example.org?extra-headers=X-Foo%3A%00
-invalid   kanade://alice:secret@proxy.example.org?extra-headers=X-Foo%3A1%0D%0Ax-foo%3A2
-invalid   kanade://alice:secret@proxy.example.org?extra-headers=A%3A1&extra-headers=B%3A2
-invalid   kanade://alice:secret@proxy.example.org#%zz
+invalid   https://alice:secret@proxy.example.org?min_version=0.3.0
+invalid   kanade:alice:secret@proxy.example.org?min_version=0.3.0
+invalid   kanade://proxy.example.org?min_version=0.3.0
+invalid   kanade://alice@proxy.example.org?min_version=0.3.0
+invalid   kanade://alice:@proxy.example.org?min_version=0.3.0
+invalid   kanade://:secret@proxy.example.org?min_version=0.3.0
+invalid   kanade://al%3Aice:secret@proxy.example.org?min_version=0.3.0
+invalid   kanade://alice:sec%0Aret@proxy.example.org?min_version=0.3.0
+invalid   kanade://alice:sec%zzret@proxy.example.org?min_version=0.3.0
+invalid   kanade://alice:%FF@proxy.example.org?min_version=0.3.0
+invalid   kanade://alice:secret@?min_version=0.3.0
+invalid   kanade://alice:secret@proxy..example.org?min_version=0.3.0
+invalid   kanade://alice:secret@proxy%2Eexample.org?min_version=0.3.0
+invalid   kanade://alice:secret@127.1?min_version=0.3.0
+invalid   kanade://alice:secret@2001:db8::1?min_version=0.3.0
+invalid   kanade://alice:secret@[2001:db8::1?min_version=0.3.0
+invalid   kanade://alice:secret@proxy.example.org:0?min_version=0.3.0
+invalid   kanade://alice:secret@proxy.example.org:65536?min_version=0.3.0
+invalid   kanade://alice:secret@proxy.example.org:+443?min_version=0.3.0
+invalid   kanade://alice:secret@proxy.example.org/path?min_version=0.3.0
+invalid   kanade://alice:secret@proxy.example.org?min_version=0.3.0&loss=off
+invalid   kanade://alice:secret@proxy.example.org?min_version=0.3.0&loss=
+invalid   kanade://alice:secret@proxy.example.org?min_version=0.3.0&loss=RECOVERY
+invalid   kanade://alice:secret@proxy.example.org?min_version=0.3.0&loss=b2on&loss=b2on
+invalid   kanade://alice:secret@proxy.example.org?min_version=0.3.0&padding=yes
+invalid   kanade://alice:secret@proxy.example.org?min_version=0.3.0&padding=1&padding=0
+invalid   kanade://alice:secret@192.0.2.1?min_version=0.3.0&loss=b2on%2Brecovery
+invalid   kanade://alice:secret@[2001:db8::1]?min_version=0.3.0&loss=b2on%2Brecovery
+invalid   kanade://alice:secret@proxy.example.org?min_version=0.3.0&extra-headers=X-Foo
+invalid   kanade://alice:secret@proxy.example.org?min_version=0.3.0&extra-headers=X%20Foo%3A1
+invalid   kanade://alice:secret@proxy.example.org?min_version=0.3.0&extra-headers=X-Foo%3A%00
+invalid   kanade://alice:secret@proxy.example.org?min_version=0.3.0&extra-headers=X-Foo%3A1%0D%0Ax-foo%3A2
+invalid   kanade://alice:secret@proxy.example.org?min_version=0.3.0&extra-headers=A%3A1&extra-headers=B%3A2
+invalid   kanade://alice:secret@proxy.example.org?min_version=0.3.0#%zz
 ```
 
 The tests in `crates/kanade-proto` read this block.

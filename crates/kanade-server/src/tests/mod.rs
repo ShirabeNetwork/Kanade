@@ -76,7 +76,7 @@ async fn round_trip(tcp: TcpStream, len: usize) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn tunnels() {
-    let server = server(None, true);
+    let server = server(true);
     let client = client(&server, server.address);
     let target = echo().await;
     let socks = listen(Kind::Socks5(None), &client).await;
@@ -107,7 +107,7 @@ async fn tunnels() {
 /// A download that breaks off must not look complete.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reset_is_no_normal_end() {
-    let server = server(None, true);
+    let server = server(true);
     let client = H3::new(&server, server.address);
     for reset in [false, true] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -141,7 +141,7 @@ async fn a_reset_is_no_normal_end() {
 /// Without the server's settings, a client does not ask for UDP.
 #[tokio::test(flavor = "multi_thread")]
 async fn half_a_client_hello_does_not_cost_the_settings() {
-    let server = server(None, true);
+    let server = server(true);
     let address = slow_second(server.address, Duration::from_millis(300)).await;
     // Too many protocols for one packet.
     let client = quic(&server, (0..8).map(|n| vec![b'0' + n; 200]));
@@ -158,7 +158,7 @@ async fn half_a_client_hello_does_not_cost_the_settings() {
 #[tokio::test(flavor = "multi_thread")]
 async fn refusals() {
     // Private targets are off limits unless allowed.
-    let strict = server(None, false);
+    let strict = server(false);
     let target = echo().await;
     let socks = listen(Kind::Socks5(None), &client(&strict, strict.address)).await;
     assert_eq!(socks5(socks, target).await.1, 4);
@@ -173,57 +173,25 @@ async fn refusals() {
     assert_eq!((status, &body[..]), (StatusCode::NOT_FOUND, ""));
 }
 
-/// A site that says what it was asked.
-async fn site() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        while let Ok((mut tcp, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let mut request = Vec::new();
-                // Complete once the headers are there and, if there is a
-                // body, its last chunk.
-                while !(request.ends_with(b"\r\n\r\n")
-                    && (request.starts_with(b"GET") || request.ends_with(b"0\r\n\r\n")))
-                {
-                    if tcp.read_buf(&mut request).await.unwrap() == 0 {
-                        return;
-                    }
-                }
-                let head = format!(
-                    "HTTP/1.1 203 OK\r\ncontent-length: {}\r\nserver: site\r\n\
-                     connection: x-hop, close\r\nx-hop: 1\r\n\r\n",
-                    request.len()
-                );
-                tcp.write_all(head.as_bytes()).await.unwrap();
-                tcp.write_all(&request).await.unwrap();
-            });
-        }
-    });
-    address
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn everybody_else_gets_the_website() {
-    let server = server(Some(site().await), false);
-    let visitor = H3::new(&server, server.address);
-    let (status, headers, body) = visitor.fetch(Method::GET, "/a?b=c", None).await;
-    assert_eq!(status, 203);
-    assert_eq!(headers["server"], "site");
-    assert!(!headers.contains_key("x-hop") && !headers.contains_key("connection"));
-    assert!(body.starts_with("GET /a?b=c HTTP/1.1\r\n"), "{body}");
-    assert!(body.contains("host: proxy.example.org\r\n"), "{body}");
-    assert!(body.contains("x-forwarded-for: 127.0.0.1\r\n"), "{body}");
-    assert!(!body.contains("transfer-encoding"), "{body}");
-
-    let (status, _, body) = visitor.fetch(Method::POST, "/form", Some("field=1")).await;
-    assert_eq!(status, 203);
-    assert!(body.contains("7\r\nfield=1\r\n0\r\n"), "{body}");
+// Only the cross-platform client interop job launches this test executable.
+// Neither the CLI nor the distributed server accepts a direct-listener option.
+#[tokio::test]
+#[ignore = "spawned on loopback by scripts/loopback.py"]
+async fn interop_peer() {
+    let port = std::env::var("KANADE_TEST_PORT").unwrap().parse().unwrap();
+    let password = std::env::var("KANADE_TEST_PASSWORD").unwrap();
+    let tls = crate::config::Tls {
+        certificate: std::env::var_os("KANADE_TEST_CERT").unwrap().into(),
+        key: "key.pem".into(),
+    };
+    let server = common::peer(port, tls, password, true);
+    eprintln!("listening on {}", server.local_addr().unwrap());
+    server.run().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn recovery_rebuilds_lost_packets_both_ways() {
-    let server = server(None, true);
+    let server = server(true);
     let path = lossy(server.address, Duration::from_millis(20), 10).await;
     let relay = Relay::bind(Upstream::Address(path)).await.unwrap();
     let client = client(&server, relay.proxy_addr());
@@ -304,7 +272,7 @@ async fn receive(socket: &UdpSocket) -> Vec<u8> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn udp_packets_of_every_size() {
-    let server = server(None, true);
+    let server = server(true);
     let client = client(&server, server.address);
     let forward = forward_udp(udp_echo().await, &client);
     let mut senders = tokio::task::JoinSet::new();
@@ -330,12 +298,12 @@ async fn udp_packets_of_every_size() {
     }
 }
 
-/// Strangers never get larger packets than from Envoy.
+/// Previous sessions must not change the UDP packet budget.
 #[tokio::test(flavor = "multi_thread")]
-async fn users_get_larger_packets_the_second_time() {
-    let server = server(None, true);
+async fn no_address_history_between_sessions() {
+    let server = server(true);
     let echo = udp_echo().await;
-    for pieces in [2, 1] {
+    for _ in 0..2 {
         let h3 = H3::new(&server, server.address);
         let datagrams = Arc::clone(&h3.datagrams);
         let credentials = Credentials::new(USER.0, USER.1).unwrap();
@@ -348,7 +316,7 @@ async fn users_get_larger_packets_the_second_time() {
         let before = datagrams.load(Ordering::Relaxed);
         socket.send(&[7; 1300]).await.unwrap();
         assert_eq!(receive(&socket).await, [7; 1300]);
-        assert_eq!(datagrams.load(Ordering::Relaxed) - before, pieces);
+        assert_eq!(datagrams.load(Ordering::Relaxed) - before, 2);
     }
 }
 
@@ -367,7 +335,7 @@ async fn associate(inbound: SocketAddr, port: u16) -> (TcpStream, SocketAddr) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn udp_over_socks5() {
-    let server = server(None, true);
+    let server = server(true);
     let client = client(&server, server.address);
     let socks = listen(Kind::Socks5(None), &client).await;
     let (tcp, relay) = associate(socks, 0).await;
@@ -422,7 +390,7 @@ fn socks5_packet(address: SocketAddr, payload: &[u8]) -> Vec<u8> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn peers_find_each_other() {
-    let server = server(None, true);
+    let server = server(true);
     let client = client(&server, server.address);
     let (_tcp, relay) = associate(listen(Kind::Socks5(None), &client).await, 0).await;
     let app = udp_socket(relay).await;
@@ -458,7 +426,7 @@ async fn peers_find_each_other() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn servers_without_bound_flows() {
-    let server = server(None, true);
+    let server = server(true);
     let mut transport = H3::new(&server, server.address);
     transport.bind = false;
     let credentials = Credentials::new(USER.0, USER.1).unwrap();
@@ -486,7 +454,7 @@ async fn servers_without_bound_flows() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn udp_refusals() {
-    let strict = server(None, false);
+    let strict = server(false);
     let target = udp_echo().await.to_string().parse().unwrap();
     let known = client(&strict, strict.address);
     let error = known.open_udp(&target).await.unwrap_err();
@@ -499,7 +467,7 @@ async fn udp_refusals() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn recovery_rebuilds_lost_udp_packets() {
-    let server = server(None, true);
+    let server = server(true);
     let path = lossy(server.address, Duration::from_millis(20), 10).await;
     let relay = Relay::bind(Upstream::Address(path)).await.unwrap();
     let client = client(&server, relay.proxy_addr());

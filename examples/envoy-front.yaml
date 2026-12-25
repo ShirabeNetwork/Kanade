@@ -3,8 +3,7 @@
 #     envoy --disable-hot-restart -c envoy-front.yaml
 #     envoy --disable-hot-restart -c envoy-front-tcp.yaml
 #
-# Template only. Never deploy the sample login. The unrendered example shows
-# the legacy loopback TCP endpoint. For server.toml with a private front.socket,
+# Template only. Never deploy the sample login. For the private HTTP/2 endpoint,
 # redirect kanade-server --config server.toml --render-envoy DOMAIN to a
 # private file. Review the website, certificate and CA paths before use.
 layered_runtime:
@@ -71,6 +70,8 @@ static_resources:
                         - match:
                             connect_matcher: {}
                             headers:
+                              - name: kanade-version
+                                string_match: { exact: "0.3.0" }
                               - name: proxy-authorization
                                 string_match: { exact: "Basic YWxpY2U6c2VjcmV0" }
                               - { name: upgrade, present_match: true }
@@ -82,6 +83,8 @@ static_resources:
                         - match:
                             connect_matcher: {}
                             headers:
+                              - name: kanade-version
+                                string_match: { exact: "0.3.0" }
                               - name: proxy-authorization
                                 string_match: { exact: "Basic YWxpY2U6c2VjcmV0" }
                           route:
@@ -98,7 +101,7 @@ static_resources:
                           direct_response: { status: 403 }
                         - match: { prefix: / }
                           # Never send proxy credentials or peer metadata to the website.
-                          request_headers_to_remove: [proxy-authorization, x-kanade-peer]
+                          request_headers_to_remove: [proxy-authorization, x-kanade-peer, kanade-version]
                           route: { cluster: website, timeout: 0s }
   clusters:
     - name: website
@@ -116,7 +119,7 @@ static_resources:
         cluster_name: kanade
         endpoints:
           - lb_endpoints:
-              - endpoint: { address: { socket_address: { address: 127.0.0.1, port_value: 8443 } } }
+              - endpoint: { address: { pipe: { path: /run/kanade/backend.sock } } }
       typed_extension_protocol_options:
         envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
           "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions

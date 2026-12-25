@@ -14,6 +14,7 @@ use crate::relay::Upstream;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    pub min_version: String,
     pub server: Server,
     pub cronet: Cronet,
     #[serde(default)]
@@ -85,7 +86,8 @@ pub enum Loss {
     #[default]
     B2on,
     /// B2ON on the main connection plus a separate repair connection.
-    Recovery,
+    #[serde(rename = "b2on+recovery")]
+    B2onRecovery,
 }
 
 #[derive(Deserialize)]
@@ -157,7 +159,17 @@ impl Config {
             return Ok(toml::from_str(text)?);
         };
         let mut sections: toml::Table = toml::from_str(text)?;
+        // A link must not silently upgrade an obsolete local file or mask a forbidden mode.
+        let local = sections
+            .get("min_version")
+            .and_then(toml::Value::as_str)
+            .context("missing min_version in the local configuration")?;
+        kanade_proto::version::check(local).map_err(anyhow::Error::msg)?;
+        if let Some(transport) = sections.get("transport") {
+            let _: Transport = transport.clone().try_into()?;
+        }
         let mut from_link: toml::Table = toml::from_str(&link.to_client_toml_fragment())?;
+        from_link.remove("min_version");
         if let Some(server) = sections.get("server").and_then(toml::Value::as_table)
             && (server.contains_key("ca") || server.contains_key("ip"))
         {
@@ -184,7 +196,8 @@ impl Config {
         Ok(sections.try_into()?)
     }
 
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
+        kanade_proto::version::check(&self.min_version).map_err(anyhow::Error::msg)?;
         ensure!(
             matches!(Host::parse(&self.server.name), Ok(Host::Name(_))),
             "server.name must be the domain name in the server's certificate"
@@ -214,6 +227,7 @@ mod tests {
     use super::*;
 
     const MINIMAL: &str = r#"
+        min_version = "0.3.0"
         [server]
         name = "proxy.example.org"
         username = "a"
@@ -242,7 +256,11 @@ mod tests {
     fn there_are_two_loss_strategies() {
         let with = |loss: &str| parse(&format!("{MINIMAL}\n[transport]\nloss = \"{loss}\""));
         assert_eq!(with("b2on").unwrap().transport.loss, Loss::B2on);
-        assert_eq!(with("recovery").unwrap().transport.loss, Loss::Recovery);
+        assert_eq!(
+            with("b2on+recovery").unwrap().transport.loss,
+            Loss::B2onRecovery
+        );
+        assert!(with("recovery").is_err());
         assert!(with("off").is_err() && with("none").is_err());
     }
 
@@ -293,7 +311,10 @@ mod tests {
             assert_eq!(config.server.username, link.username);
             assert_eq!(config.server.password, link.password);
             assert_eq!(
-                format!("{:?}", config.transport.loss).to_lowercase(),
+                match config.transport.loss {
+                    Loss::B2on => "b2on",
+                    Loss::B2onRecovery => "b2on+recovery",
+                },
                 link.loss.as_str()
             );
             match &link.host {
@@ -309,13 +330,17 @@ mod tests {
     #[test]
     fn link_keeps_local_overrides_only_for_the_same_endpoint() {
         let local = MINIMAL.replace("[server]", "[server]\nca = 'private.pem'\nip = '127.0.0.1'");
-        let same = "kanade://bob:new@proxy.example.org:443".parse().unwrap();
+        let same = "kanade://bob:new@proxy.example.org:443?min_version=0.3.0"
+            .parse()
+            .unwrap();
         let config = Config::parse(&local, Some(&same)).unwrap();
         assert_eq!(config.server.username, "bob");
         assert_eq!(config.server.ca.as_deref(), Some(Path::new("private.pem")));
         assert_eq!(config.server.ip, Some(IpAddr::from([127, 0, 0, 1])));
         for endpoint in ["other.example.org", "proxy.example.org:8443"] {
-            let link = format!("kanade://bob:new@{endpoint}").parse().unwrap();
+            let link = format!("kanade://bob:new@{endpoint}?min_version=0.3.0")
+                .parse()
+                .unwrap();
             let error = Config::parse(&local, Some(&link)).unwrap_err().to_string();
             assert!(error.contains("server.ca") && !error.contains("hunter2"));
         }
@@ -323,17 +348,28 @@ mod tests {
 
     #[test]
     fn a_link_replaces_the_server_in_the_file() {
-        let link: KanadeUri = "kanade://bob:p%22w@new.example:8443?loss=recovery"
-            .parse()
-            .unwrap();
-        for file in [MINIMAL, NO_SERVER] {
+        let link: KanadeUri =
+            "kanade://bob:p%22w@new.example:8443?min_version=0.3.0&loss=b2on%2Brecovery"
+                .parse()
+                .unwrap();
+        let local = format!("min_version = '0.3.0'\n{NO_SERVER}");
+        assert!(Config::parse(NO_SERVER, Some(&link)).is_err());
+        assert!(Config::parse(&local.replace("0.3.0", "0.2.0"), Some(&link)).is_err());
+        assert!(
+            Config::parse(
+                &format!("{local}\n[transport]\nloss = 'recovery'"),
+                Some(&link)
+            )
+            .is_err()
+        );
+        for file in [MINIMAL, &local] {
             let config = Config::parse(file, Some(&link)).unwrap();
             config.check().unwrap();
             assert_eq!(config.server.name, "new.example");
             assert_eq!(config.server.port, 8443);
             assert_eq!(config.server.username, "bob");
             assert_eq!(config.server.password, "p\"w");
-            assert_eq!(config.transport.loss, Loss::Recovery);
+            assert_eq!(config.transport.loss, Loss::B2onRecovery);
             assert_eq!(config.socks5.len(), 1);
         }
         assert!(Config::parse(NO_SERVER, None).is_err());

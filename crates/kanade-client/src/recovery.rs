@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use kanade_link::Link;
 use kanade_proto::pairing::{self, Flow, Token};
 use kanade_proto::recovery::Role;
@@ -71,15 +71,10 @@ async fn session<T: Transport>(
     tunnels: &mut watch::Receiver<usize>,
 ) -> Result<()> {
     let mut connections = relay.proxy_connections();
-    let version = (pairing::VERSION_HEADER, pairing::VERSION.to_owned());
     let (head, _) = client
-        .request(pairing::PAIR_AUTHORITY, vec![version])
+        .request(pairing::PAIR_AUTHORITY, vec![])
         .await
         .context("the server does not offer it")?;
-    ensure!(
-        head.header(pairing::VERSION_HEADER) == Some(pairing::VERSION),
-        "the server speaks another version"
-    );
     let token = head.header(pairing::TOKEN_HEADER).and_then(Token::parse);
     let flow = head.header(pairing::FLOW_HEADER).and_then(Flow::parse);
     let (token, flow) = token.zip(flow).context("unreadable offer")?;

@@ -32,3 +32,4 @@ pub mod recovery;
 pub mod socks5;
 pub mod target;
 pub mod uri;
+pub mod version;

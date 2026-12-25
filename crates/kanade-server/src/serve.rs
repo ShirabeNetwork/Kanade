@@ -1,19 +1,19 @@
 //! Connections and requests.
 
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 #[cfg(target_os = "linux")]
 use bytes::Bytes;
-use http::header::{self, HeaderMap, HeaderName, HeaderValue, PROXY_AUTHORIZATION};
+use http::header::{HeaderMap, HeaderName, HeaderValue, PROXY_AUTHORIZATION};
 use http::{Method, StatusCode};
 use kanade_link::{Link, random};
 use kanade_proto::basic::Credentials;
 use kanade_proto::pairing::{self, Flow, Token, Tokens};
 use kanade_proto::recovery::Role;
-use kanade_proto::{bound, datagram, padding, target::Target};
+use kanade_proto::{bound, datagram, padding, target::Target, version};
 use quinn::congestion::{BbrConfig, ControllerFactory, CubicConfig};
 use quinn::{
     Endpoint, IdleTimeout, MtuDiscoveryConfig, Runtime, TokioRuntime, TransportConfig, VarInt,
@@ -28,11 +28,9 @@ use crate::admission::Admission;
 use crate::config::{Config, Congestion, Tls};
 use crate::envoy::request::Request;
 use crate::envoy::{self, code, endpoint, tls};
-use crate::fallback;
 #[cfg(target_os = "linux")]
 use crate::front::{Front, PEER_HEADER};
-use crate::http3::{self, RecvStream, SendStream, WrongLength, dated};
-use crate::known::Known;
+use crate::http3::{self, RecvStream, SendStream, WrongLength};
 #[cfg(target_os = "linux")]
 use crate::plain::{self, FromFront, ToFront};
 use crate::reach::Policy;
@@ -69,18 +67,21 @@ enum Proxy {
 
 struct Shared {
     users: Vec<Credentials>,
-    fallback: Option<SocketAddr>,
     policy: Arc<Policy>,
     admission: Admission,
     tap: Arc<Tap>,
     tokens: Mutex<Tokens<Proxy>>,
-    known: Known,
-    /// For connections from known addresses.
-    known_config: Mutex<Arc<quinn::ServerConfig>>,
     /// All clients come through an Envoy on this machine.
     has_front: bool,
     #[cfg(target_os = "linux")]
     front: Option<Arc<Front>>,
+}
+
+/// Only the test harness can construct a direct peer for transport tests.
+enum Mode {
+    Envoy,
+    #[cfg(test)]
+    TestPeer,
 }
 
 /// A bound server.
@@ -105,13 +106,31 @@ impl Server {
     /// Whether the certificate and key of a [loaded](Config::load)
     /// configuration are usable too. Opens no socket.
     pub fn check(config: &Config) -> Result<()> {
-        server_configs(&config.tls, config.congestion).map(drop)
+        config.front()?;
+        server_config(&config.tls, config.congestion).map(drop)
     }
 
     /// Load the certificate and bind the sockets. Needs a tokio runtime.
     pub fn bind(config: Config) -> Result<Self> {
-        let front = config.front()?;
-        let [server_config, known_config] = server_configs(&config.tls, config.congestion)?;
+        Self::start(config, Mode::Envoy)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_peer(config: Config) -> Result<Self> {
+        anyhow::ensure!(
+            config.listen.ip().is_loopback(),
+            "test peer must use loopback"
+        );
+        Self::start(config, Mode::TestPeer)
+    }
+
+    fn start(config: Config, mode: Mode) -> Result<Self> {
+        let front = match mode {
+            Mode::Envoy => Some(config.front()?),
+            #[cfg(test)]
+            Mode::TestPeer => None,
+        };
+        let server_config = server_config(&config.tls, config.congestion)?;
         let runtime = Arc::new(TokioRuntime);
         let socket = udp_socket(config.listen)
             .with_context(|| format!("cannot listen on {}", config.listen))?;
@@ -124,12 +143,11 @@ impl Server {
         )?;
         #[cfg(target_os = "linux")]
         let plain = front
-            .map(|f| plain::Listener::bind(config.listen, f.socket.as_deref()))
+            .map(|f| plain::Listener::bind(&f.socket))
             .transpose()
             .context("cannot bind the HTTP/2 backend")?;
         let shared = Shared {
             users: config.credentials()?,
-            fallback: config.fallback.address()?,
             policy: Arc::new(Policy::new(
                 config.allow_private_targets,
                 &config.deny_targets,
@@ -141,8 +159,6 @@ impl Server {
             ),
             tap,
             tokens: Mutex::default(),
-            known: Known::default(),
-            known_config: Mutex::new(Arc::new(known_config)),
             has_front: front.is_some(),
             #[cfg(target_os = "linux")]
             front: match front {
@@ -166,9 +182,8 @@ impl Server {
 
     /// Read the certificate again, for connections from now on.
     pub fn reload_certificate(&self) -> Result<()> {
-        let [config, known_config] = server_configs(&self.tls, self.congestion)?;
+        let config = server_config(&self.tls, self.congestion)?;
         self.endpoint.set_server_config(Some(config));
-        *self.shared.known_config() = Arc::new(known_config);
         Ok(())
     }
 
@@ -196,10 +211,7 @@ impl Server {
             };
             let shared = Arc::clone(&self.shared);
             tokio::spawn(async move {
-                let result = match stream {
-                    plain::Accepted::Tcp(tcp) => front_connection(shared, tcp).await,
-                    plain::Accepted::Unix(unix) => front_connection(shared, unix).await,
-                };
+                let result = front_connection(shared, stream).await;
                 if let Err(e) = result {
                     tracing::debug!("connection from the front: {e:#}");
                 }
@@ -244,8 +256,7 @@ fn udp_socket(listen: SocketAddr) -> Result<std::net::UdpSocket> {
     Ok(socket.into())
 }
 
-/// How to treat strangers, and how known addresses.
-fn server_configs(tls: &Tls, congestion: Congestion) -> Result<[quinn::ServerConfig; 2]> {
+fn server_config(tls: &Tls, congestion: Congestion) -> Result<quinn::ServerConfig> {
     let certificates = CertificateDer::pem_file_iter(&tls.certificate)
         .and_then(Iterator::collect::<Result<Vec<_>, _>>)
         .with_context(|| format!("certificate {}", tls.certificate.display()))?;
@@ -263,11 +274,11 @@ fn server_configs(tls: &Tls, congestion: Congestion) -> Result<[quinn::ServerCon
     let crypto = Arc::new(tls::Config::new(tls)?);
     let mut config = quinn::ServerConfig::new(crypto, endpoint::token_key());
     endpoint::issue_tokens(&mut config);
-    let mut known = config.clone();
-    config.transport_config(Arc::new(transport(congestion, None)));
-    let discovery = MtuDiscoveryConfig::default();
-    known.transport_config(Arc::new(transport(congestion, Some(discovery))));
-    Ok([config, known])
+    config.transport_config(Arc::new(transport(
+        congestion,
+        Some(MtuDiscoveryConfig::default()),
+    )));
+    Ok(config)
 }
 
 fn transport(congestion: Congestion, discovery: Option<MtuDiscoveryConfig>) -> TransportConfig {
@@ -294,10 +305,7 @@ fn transport(congestion: Congestion, discovery: Option<MtuDiscoveryConfig>) -> T
 }
 
 async fn connection(shared: Arc<Shared>, incoming: quinn::Incoming) -> Result<()> {
-    let client = incoming.remote_address().ip();
-    let is_known = shared.has_front || shared.known.contains(Instant::now(), client);
-    let config = is_known.then(|| Arc::clone(&shared.known_config()));
-    let mut connecting = endpoint::accept(incoming, config)?;
+    let mut connecting = endpoint::accept(incoming, None)?;
     // Only then is it known that the client allows streams.
     let id = {
         let data = timeout(HANDSHAKE_TIMEOUT, connecting.handshake_data()).await??;
@@ -380,15 +388,22 @@ fn value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 }
 
 impl Shared {
-    fn known_config(&self) -> MutexGuard<'_, Arc<quinn::ServerConfig>> {
-        let config = self.known_config.lock();
-        config.unwrap_or_else(PoisonError::into_inner)
-    }
-
     /// The user a request comes from. Looks at all of them, so that the time
     /// it takes does not tell which names exist.
     fn authenticate(&self, headers: &HeaderMap) -> Option<usize> {
-        let given = headers.get(PROXY_AUTHORIZATION)?.as_bytes();
+        if !version::agrees(
+            headers
+                .get_all(version::HEADER)
+                .iter()
+                .map(HeaderValue::as_bytes),
+        ) {
+            return None;
+        }
+        let mut auth = headers.get_all(PROXY_AUTHORIZATION).iter();
+        let given = auth.next()?.as_bytes();
+        if auth.next().is_some() {
+            return None;
+        }
         let users = self.users.iter().enumerate();
         users.fold(
             None,
@@ -462,41 +477,21 @@ impl Shared {
         send: &mut SendStream,
         recv: &mut RecvStream,
     ) -> Result<()> {
-        if request.method != Method::CONNECT {
-            let client = quic.remote_address().ip();
-            return match self.fallback {
-                Some(upstream) => fallback::forward(upstream, client, request, send, recv).await,
-                None => send.answer(StatusCode::NOT_FOUND).await,
-            };
-        }
-        // In front mode, plain CONNECT and recovery control may only use
-        // the HTTP/2 listener. The loopback QUIC endpoint is for UDP alone.
-        if self.has_front && request.protocol.as_deref() != Some(datagram::PROTOCOL) {
+        if request.method != Method::CONNECT
+            || (self.has_front && request.protocol.as_deref() != Some(datagram::PROTOCOL))
+        {
             return send.answer(StatusCode::NOT_FOUND).await;
         }
         if request.is_misplaced_udp() {
-            // Envoy announces a body and then forgets to send it.
-            let mut headers = HeaderMap::new();
-            headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("37"));
-            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
-            send.send_head(StatusCode::NOT_FOUND, &dated(headers))
-                .await?;
-            return Err(quic.closed().await.into());
+            return send.answer(StatusCode::NOT_FOUND).await;
         }
         let headers = &request.headers;
         let Some(user) = self.authenticate(headers) else {
-            // Envoy refuses to proxy only where it has something to serve.
-            let status = match (&request.protocol, &self.fallback) {
-                (Some(_), Some(_)) => StatusCode::FORBIDDEN,
-                _ => StatusCode::NOT_FOUND,
-            };
-            return send.answer(status).await;
+            return send.answer(StatusCode::NOT_FOUND).await;
         };
         let Some(_permits) = self.admission.try_open(user) else {
             return send.answer(StatusCode::TOO_MANY_REQUESTS).await;
         };
-        self.known
-            .insert(Instant::now(), quic.remote_address().ip());
         if let Some(protocol) = &request.protocol {
             let bind = value(headers, bound::BIND_HEADER) == Some(bound::BIND_VALUE);
             let target = match datagram::parse_path(&request.path) {
@@ -513,7 +508,7 @@ impl Shared {
                 .await;
         }
         match request.authority.as_str() {
-            pairing::PAIR_AUTHORITY => self.pair(quic, user, headers, send).await,
+            pairing::PAIR_AUTHORITY => self.pair(quic, user, send).await,
             pairing::JOIN_AUTHORITY => self.join(user, headers, send, recv).await,
             authority => match authority.parse() {
                 Ok(target) => self.tunnel(&target, headers, send, recv).await,
@@ -572,7 +567,7 @@ impl Shared {
             }
         };
         let parts = value(headers, datagram::PARTS_HEADER) == Some(datagram::PARTS_VERSION);
-        let mut answer = HeaderMap::new();
+        let mut answer = accepted_headers();
         let mut add = |name, value| {
             answer.insert(HeaderName::from_static(name), value);
         };
@@ -595,12 +590,8 @@ impl Shared {
         }
         let flow = flows.open(send.index(), sockets);
         send.send_head(StatusCode::OK, &answer).await?;
-        let largest = if self.has_front {
-            LARGEST_BEHIND_FRONT
-        } else {
-            usize::MAX
-        };
-        flow.run(quic, send, recv, parts, largest).await?;
+        flow.run(quic, send, recv, parts, LARGEST_BEHIND_FRONT)
+            .await?;
         send.finish()
     }
 
@@ -609,14 +600,13 @@ impl Shared {
         &self,
         quic: &quinn::Connection,
         user: usize,
-        headers: &HeaderMap,
         send: &mut SendStream,
     ) -> Result<()> {
         // Not for the front's own connection: that loses nothing.
         let flow = self.tap.flow(quic.remote_address());
         let flow = flow.filter(|_| !self.has_front);
         let proxy = Proxy::Ours(quic.clone());
-        let Some(answer) = self.offer(proxy, flow, user, headers)? else {
+        let Some(answer) = self.offer(proxy, flow, user)? else {
             return send.answer(StatusCode::NOT_IMPLEMENTED).await;
         };
         send.send_head(StatusCode::OK, &answer).await?;
@@ -625,15 +615,8 @@ impl Shared {
 
     /// The answer to a client that wants recovery for `proxy`, whose packets
     /// have the connection ID `flow`.
-    fn offer(
-        &self,
-        proxy: Proxy,
-        flow: Option<Flow>,
-        user: usize,
-        headers: &HeaderMap,
-    ) -> Result<Option<HeaderMap>> {
-        let (Some(pairing::VERSION), Some(flow)) = (value(headers, pairing::VERSION_HEADER), flow)
-        else {
+    fn offer(&self, proxy: Proxy, flow: Option<Flow>, user: usize) -> Result<Option<HeaderMap>> {
+        let Some(flow) = flow else {
             return Ok(None);
         };
         let token = Token::new(random());
@@ -643,12 +626,8 @@ impl Shared {
             .issue(token, user, proxy, Instant::now());
         let mut secret = HeaderValue::try_from(token.to_hex())?;
         secret.set_sensitive(true);
-        let mut answer = HeaderMap::new();
+        let mut answer = accepted_headers();
         for (name, value) in [
-            (
-                pairing::VERSION_HEADER,
-                HeaderValue::from_static(pairing::VERSION),
-            ),
             (pairing::TOKEN_HEADER, secret),
             (pairing::FLOW_HEADER, flow.to_hex().try_into()?),
         ] {
@@ -675,7 +654,7 @@ impl Shared {
         let Some((token, proxy)) = self.redeem(user, headers) else {
             return send.answer(StatusCode::FORBIDDEN).await;
         };
-        send.send_head(StatusCode::OK, &HeaderMap::new()).await?;
+        send.send_head(StatusCode::OK, &accepted_headers()).await?;
         self.channel(&token, proxy, send, recv).await?;
         send.finish()
     }
@@ -760,7 +739,7 @@ impl Shared {
                     return refuse(StatusCode::NOT_IMPLEMENTED);
                 }
                 let proxy = Proxy::Front(client);
-                let Some(answer) = self.offer(proxy, front.flow(client), user, headers)? else {
+                let Some(answer) = self.offer(proxy, front.flow(client), user)? else {
                     return refuse(StatusCode::NOT_IMPLEMENTED);
                 };
                 respond.send_response(plain::response(StatusCode::OK, answer), true)?;
@@ -770,7 +749,7 @@ impl Shared {
                 let Some((token, proxy)) = self.redeem(user, headers) else {
                     return refuse(StatusCode::FORBIDDEN);
                 };
-                let answer = plain::response(StatusCode::OK, HeaderMap::new());
+                let answer = plain::response(StatusCode::OK, accepted_headers());
                 send = ToFront(respond.send_response(answer, false)?);
                 let result = self.channel(&token, proxy, &mut send, &mut recv).await;
                 result.and_then(|()| send.end())
@@ -799,13 +778,19 @@ impl Shared {
     }
 }
 
+fn accepted_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(version::HEADER, HeaderValue::from_static(version::WIRE));
+    headers
+}
+
 /// The answer to a client that gets its tunnel, and whether that is padded.
 fn accept(headers: &HeaderMap) -> Result<(HeaderMap, bool)> {
     let padded = padding::choose(
         value(headers, padding::REQUEST_HEADER),
         headers.contains_key(padding::PADDING_HEADER),
     );
-    let mut answer = HeaderMap::new();
+    let mut answer = accepted_headers();
     if padded {
         let padding = kanade_link::padding_header().try_into()?;
         answer.insert(HeaderName::from_static(padding::PADDING_HEADER), padding);

@@ -18,8 +18,6 @@ pub struct Request {
     pub authority: String,
     /// Empty for an ordinary CONNECT request.
     pub path: String,
-    /// What to tell the website as `host`, which is not in `headers`.
-    pub host: String,
     pub headers: HeaderMap,
     pub content_length: Option<u64>,
 }
@@ -113,8 +111,6 @@ impl Request {
         Ok(Self {
             method,
             protocol: pseudo.protocol,
-            // The website gets both. Hardly anybody sends both.
-            host: host.map_or_else(|| authority.clone(), |host| format!("{authority},{host}")),
             authority,
             path,
             headers,

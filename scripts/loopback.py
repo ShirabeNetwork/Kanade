@@ -1,12 +1,13 @@
-"""The two programs against each other with a real libcronet, on one machine.
+"""Real libcronet client against the test-only loopback peer on each platform.
 
     python3 scripts/loopback.py <libcronet> [directories of the programs]
 
 For every system that kanade runs on; needs curl and openssl. Nothing gets
-lost on this path: scripts/interop.sh, for Linux, covers loss.
+lost on this path. scripts/front.sh exercises the Linux backend with Envoy.
 """
 
 import hashlib
+import json
 import http.server
 import os
 import pathlib
@@ -112,6 +113,23 @@ def run(library, programs, work):
     port, password = free_port(socket.SOCK_DGRAM), secrets.token_hex(16)
     running = []
 
+    # Cargo produces this manifest in CI. The test binary never ships.
+    with open("peer.json", encoding="utf-8") as manifest:
+        peer, = [event["executable"] for event in map(json.loads, manifest)
+                 if event.get("executable") and event["target"]["name"] == "kanade_server"
+                 and event["profile"]["test"]]
+
+    def start_peer(endpoint, cert, log):
+        with open(work / f"{log}.log", "wb") as out:
+            process = subprocess.Popen(
+                [peer, "--exact", "tests::interop_peer", "--ignored", "--nocapture"],
+                cwd=work, stdout=out, stderr=out, env={**os.environ,
+                    "KANADE_TEST_PASSWORD": password, "KANADE_TEST_CERT": cert,
+                    "KANADE_TEST_PORT": str(endpoint)})
+        running.append(process)
+        wait_for(log, 15, lambda: b"listening" in (work / f"{log}.log").read_bytes())
+        return process
+
     def start(program, config, log):
         (work / f"{log}.toml").write_text(config, "utf-8")
         out = open(work / f"{log}.log", "wb")
@@ -125,13 +143,7 @@ def run(library, programs, work):
         return running[-1]
 
     try:
-        start("kanade-server", f"""
-listen = "127.0.0.1:{port}"
-allow_private_targets = true
-tls = {{ certificate = "cert.pem", key = "key.pem" }}
-users = [{{ name = "alice", password = "{password}" }}]
-fallback = {{ upstream = "{website}" }}
-""", "server")
+        start_peer(port, "cert.pem", "server")
         if sys.platform == "linux":
             # Use real TLS connections. A rejected certificate must never reach
             # the HTTP target, even with working credentials and a reachable IP.
@@ -150,18 +162,13 @@ fallback = {{ upstream = "{website}" }}
                             "-extensions", "leaf", "-startdate", "200101000000Z",
                             "-enddate", "200102000000Z"], cwd=work, check=True, capture_output=True)
             expired = free_port(socket.SOCK_DGRAM)
-            stale = start("kanade-server", f"""
-listen = "127.0.0.1:{expired}"
-allow_private_targets = true
-tls = {{ certificate = "expired.pem", key = "key.pem" }}
-users = [{{ name = "alice", password = "{password}" }}]
-""", "stale")
-            wait_for("expired test server", 10, lambda: b"listening" in (work / "stale.log").read_bytes())
+            stale = start_peer(expired, "expired.pem", "stale")
             for label, name, ca, endpoint in [("wrong-root", NAME, "other/ca.pem", port),
                                             ("wrong-name", "wrong.example.org", "ca.pem", port),
                                             ("expired", NAME, "ca.pem", expired)]:
                 forward = free_port(socket.SOCK_STREAM)
                 client = start("kanade-client", f"""
+min_version = "0.3.0"
 server = {{ name = "{name}", port = {endpoint}, ip = "127.0.0.1", username = "alice", password = "{password}", ca = "{ca}" }}
 cronet = {{ library = '{library}' }}
 forward = [{{ listen = "127.0.0.1:{forward}", target = "{website}" }}]
@@ -179,9 +186,10 @@ forward = [{{ listen = "127.0.0.1:{forward}", target = "{website}" }}]
                 client.kill()
                 client.wait()
                 print(f"{label}: rejected", flush=True)
-        for loss in ("b2on", "recovery"):
+        for loss in ("b2on", "b2on+recovery"):
             socks, forward = free_port(socket.SOCK_STREAM), free_port(socket.SOCK_STREAM)
             client = start("kanade-client", f"""
+min_version = "0.3.0"
 server = {{ name = "{NAME}", port = {port}, ip = "127.0.0.1", username = "alice", password = "{password}", ca = "ca.pem" }}
 transport = {{ loss = "{loss}" }}
 cronet = {{ library = '{library}' }}
@@ -197,7 +205,7 @@ forward = [{{ listen = "127.0.0.1:{forward}", target = "{website}" }}]
                 digest = curl(*proxy, "--data-binary", f"@{work / 'data'}").decode()
                 assert digest == hashlib.sha256(DATA).hexdigest(), f"{loss}: upload"
             udp.check(socks, echo, 0.95)
-            if loss == "recovery":
+            if loss == "b2on+recovery":
                 # The channel closes 30 s after the last tunnel and logs its counters.
                 wait_for("recovery channel", 60, lambda: b"recovery: Stats" in log.read_bytes())
                 stats = re.search(r"recovery: (Stats.*)", log.read_text("utf-8", "replace"))[1]

@@ -52,7 +52,7 @@ pub fn unsupported(link: &KanadeUri) -> Vec<String> {
 mod tests {
     use super::*;
 
-    const LINK: &str = "kanade://a:b@h.example?loss=b2on";
+    const LINK: &str = "kanade://a:b@h.example?min_version=0.3.0&loss=b2on";
 
     #[test]
     fn three_places_for_a_link() {
@@ -73,8 +73,10 @@ mod tests {
             let link: KanadeUri = format!("kanade://a:b@{rest}").parse().unwrap();
             unsupported(&link)
         };
-        assert!(notes("h.example?loss=recovery&padding=1#n").is_empty());
-        let all = notes("192.0.2.1?padding=0&extra-headers=X-Token%3Ahunter2&new=hunter2");
+        assert!(notes("h.example?min_version=0.3.0&loss=b2on%2Brecovery&padding=1#n").is_empty());
+        let all = notes(
+            "192.0.2.1?min_version=0.3.0&padding=0&extra-headers=X-Token%3Ahunter2&new=hunter2",
+        );
         assert_eq!(all.len(), 4);
         assert!(!all.concat().contains("hunter2"));
     }

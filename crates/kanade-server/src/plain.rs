@@ -1,13 +1,10 @@
 //! Tunnels from a front on this machine: HTTP/2 without TLS.
 //!
-//! What stays on the machine needs no second encryption, and TCP takes it in
-//! larger pieces than QUIC would. That is most of the work a front has to do
-//! for a tunnel.
+//! Envoy and the backend share a restricted Unix domain socket.
 
 use std::fs;
 use std::future::poll_fn;
 use std::io;
-use std::net::SocketAddr;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -16,7 +13,7 @@ use bytes::Bytes;
 use h2::server::{Builder, Connection};
 use http::{HeaderMap, Response, StatusCode};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+use tokio::net::{UnixListener, UnixStream};
 
 use crate::tunnel::{Sink, Source};
 
@@ -28,23 +25,13 @@ const MAX_STREAMS: u32 = 2048;
 /// Data that waits for the front, per tunnel.
 const SEND_BUFFER: usize = 1 << 20;
 
-pub enum Listener {
-    Tcp(TcpListener),
-    Unix(UnixListener, SocketFile),
-}
-
-pub enum Accepted {
-    Tcp(TcpStream),
-    Unix(UnixStream),
+pub struct Listener {
+    socket: UnixListener,
+    _file: SocketFile,
 }
 
 impl Listener {
-    pub fn bind(address: SocketAddr, socket: Option<&Path>) -> Result<Self> {
-        let Some(path) = socket else {
-            let listener = std::net::TcpListener::bind(address)?;
-            listener.set_nonblocking(true)?;
-            return Ok(Self::Tcp(TcpListener::from_std(listener)?));
-        };
+    pub fn bind(path: &Path) -> Result<Self> {
         let parent = path.parent().context("missing front.socket directory")?;
         let directory =
             fs::symlink_metadata(parent).with_context(|| format!("check {}", parent.display()))?;
@@ -64,22 +51,18 @@ impl Listener {
             ino: metadata.ino(),
         };
         fs::set_permissions(path, fs::Permissions::from_mode(0o660))?;
-        Ok(Self::Unix(listener, file))
+        Ok(Self {
+            socket: listener,
+            _file: file,
+        })
     }
 
-    pub async fn accept(&self) -> io::Result<Accepted> {
-        match self {
-            Self::Tcp(listener) => {
-                let (tcp, _) = listener.accept().await?;
-                tcp.set_nodelay(true)?;
-                Ok(Accepted::Tcp(tcp))
-            }
-            Self::Unix(listener, _file) => Ok(Accepted::Unix(listener.accept().await?.0)),
-        }
+    pub async fn accept(&self) -> io::Result<UnixStream> {
+        Ok(self.socket.accept().await?.0)
     }
 }
 
-pub struct SocketFile {
+struct SocketFile {
     path: PathBuf,
     dev: u64,
     ino: u64,
@@ -181,6 +164,7 @@ impl Sink for ToFront {
 mod tests {
     use http::Method;
     use tokio::io::AsyncWriteExt;
+    use tokio::net::{TcpListener, TcpStream};
 
     use super::*;
 
@@ -197,7 +181,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kanade-h2-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let path = dir.join("backend.sock");
-        let bind = || Listener::bind("127.0.0.1:0".parse().unwrap(), Some(&path));
+        let bind = || Listener::bind(&path);
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
         assert!(bind().is_err());
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o750)).unwrap();
@@ -205,10 +189,7 @@ mod tests {
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o660);
         assert!(bind().is_err());
         let _client = UnixStream::connect(&path).await.unwrap();
-        assert!(matches!(
-            listener.accept().await.unwrap(),
-            Accepted::Unix(_)
-        ));
+        listener.accept().await.unwrap();
         drop(listener);
         assert!(!path.exists());
         let listener = bind().unwrap();

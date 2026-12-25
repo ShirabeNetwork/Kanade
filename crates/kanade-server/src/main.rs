@@ -23,11 +23,10 @@ struct Args {
     #[arg(long, value_name = "DOMAIN", conflicts_with_all = ["check", "link"])]
     render_envoy: Option<String>,
     /// Print a kanade:// link for every user, password included, and exit.
-    /// ADDRESS is the public HOST[:PORT]. The port defaults to `front.port`
-    /// when configured, otherwise to the port in `listen`.
+    /// ADDRESS is the public HOST[:PORT]. The default is `front.port`.
     #[arg(long, value_name = "ADDRESS", conflicts_with = "check")]
     link: Option<String>,
-    /// The loss strategy in the links: b2on (the default) or recovery.
+    /// Loss strategy for new links, b2on (default) or b2on+recovery.
     #[arg(long, requires = "link")]
     loss: Option<Loss>,
 }

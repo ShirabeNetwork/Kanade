@@ -9,6 +9,7 @@ use crate::config::Config;
 
 const TEMPLATE: &str = include_str!("../../../examples/envoy-front.yaml");
 const LOGIN: &str = "Basic YWxpY2U6c2VjcmV0";
+const PIPE: &str = "pipe: { path: /run/kanade/backend.sock }";
 const ENDPOINT: &str = "socket_address: { address: 127.0.0.1, port_value: 8443 }";
 
 fn filename(path: &Path) -> Result<String> {
@@ -26,7 +27,7 @@ fn filename(path: &Path) -> Result<String> {
 impl Config {
     /// Contains the proxy credentials. Only the HTTP/3 service may read this.
     pub fn render_envoy(&self, domain: &str) -> Result<String> {
-        let front = self.front()?.context("--render-envoy requires [front]")?;
+        let front = self.front()?;
         ensure!(
             matches!(Host::parse(domain), Ok(Host::Name(_))),
             "expected a certificate DNS name"
@@ -42,7 +43,9 @@ impl Config {
             .split_once("                        # END user routes\n")
             .context("missing route end")?;
         ensure!(
-            routes.matches(LOGIN).count() == 2 && tail.matches(ENDPOINT).count() == 2,
+            routes.matches(LOGIN).count() == 2
+                && tail.matches(ENDPOINT).count() == 1
+                && tail.matches(PIPE).count() == 1,
             "incomplete HTTP/3 template"
         );
         let mut yaml = String::from(
@@ -69,13 +72,8 @@ impl Config {
             "socket_address: {{ address: '{ip}', port_value: {} }}",
             self.listen.port()
         );
-        let h2 = match &front.socket {
-            Some(path) => format!("pipe: {{ path: {} }}", filename(path)?),
-            None => udp.clone(),
-        };
-        let (before, after) = tail
-            .split_once(ENDPOINT)
-            .context("missing tunnel endpoint")?;
+        let h2 = format!("pipe: {{ path: {} }}", filename(&front.socket)?);
+        let (before, after) = tail.split_once(PIPE).context("missing tunnel endpoint")?;
         yaml.push_str(before);
         yaml.push_str(&h2);
         yaml.push_str(
@@ -97,8 +95,9 @@ mod tests {
 
     #[test]
     fn both_routes_for_each_user_and_only_one_pipe() {
-        let mut config: Config = toml::from_str(
+        let config: Config = toml::from_str(
             r#"
+            min_version = "0.3.0"
             listen = "127.0.0.1:7777"
             front = { port = 25443, socket = "/run/kanade/a'b.sock" }
             users = [{name = "a", password = "passwordA"}, {name = "b", password = "passwordB"}]
@@ -120,9 +119,5 @@ mod tests {
             assert_eq!(yaml.matches(user.as_header()).count(), 2);
         }
         assert!(config.render_envoy("site.example\nbad: input").is_err());
-        config.front.as_mut().unwrap().socket = None;
-        let yaml = config.render_envoy("site.example").unwrap();
-        assert_eq!(yaml.matches("port_value: 7777").count(), 2);
-        assert!(!yaml.contains("pipe:"));
     }
 }

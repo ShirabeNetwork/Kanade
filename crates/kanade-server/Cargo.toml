@@ -1,6 +1,6 @@
 [package]
 name = "kanade-server"
-description = "Minimal kanade server: HTTP/3 CONNECT inbound with a fallback site"
+description = "Linux Kanade backend for the Envoy HTTP/3 front"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -17,10 +17,6 @@ clap.workspace = true
 # Only its QPACK decoder, which this feature makes public.
 h3 = { workspace = true, features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
 http.workspace = true
-http-body.workspace = true
-http-body-util.workspace = true
-hyper.workspace = true
-hyper-util.workspace = true
 quinn.workspace = true
 quinn-proto.workspace = true
 rustls.workspace = true

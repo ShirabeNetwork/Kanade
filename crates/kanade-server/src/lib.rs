@@ -1,11 +1,7 @@
-//! A minimal kanade server.
+//! A Linux backend for the HTTP/3 Envoy front.
 //!
-//! It accepts HTTP/3, forwards authenticated CONNECT requests to TCP and UDP
-//! targets and answers everything else like the website it is put in front of. It
-//! does not obtain certificates or serve files.
-//!
-//! An Envoy can stand in front of it, on Linux. Then it gets only the users'
-//! requests: tunnels over HTTP/2 on TCP, UDP over HTTP/3.
+//! Authenticated TCP tunnels and recovery requests arrive over a private
+//! HTTP/2 socket. Loopback HTTP/3 carries CONNECT-UDP. Envoy serves the site.
 //!
 //! - [`config`]: the TOML file;
 //! - [`link`]: `kanade://` links for its users;
@@ -14,11 +10,9 @@
 mod admission;
 pub mod config;
 mod envoy;
-mod fallback;
 #[cfg(target_os = "linux")]
 mod front;
 mod http3;
-mod known;
 pub mod link;
 #[cfg(target_os = "linux")]
 mod plain;
@@ -30,3 +24,6 @@ mod tunnel;
 mod udp;
 
 pub use serve::Server;
+
+#[cfg(test)]
+mod tests;

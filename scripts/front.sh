@@ -116,8 +116,9 @@ ip netns exec "$ns" python3 "$udp" serve 9000 >udp.log 2>&1 &
 password=$(openssl rand -hex 16)
 umask 077
 cat >server.toml <<EOF
+min_version = "0.3.0"
 listen = "127.0.0.1:8443"
-front = { port = 443, socket = "$work/backend.sock" }
+front = { port = 443, recovery = true, socket = "$work/backend.sock" }
 allow_private_targets = true
 deny_targets = ["192.0.2.99"]
 max_tunnels = 4096
@@ -232,6 +233,7 @@ if curl --version | grep -qw HTTP3; then
 fi
 # Check a refused HTTP/3 tunnel using the same real client as the success path.
 cat >invalid.toml <<EOF
+min_version = "0.3.0"
 server = { name = "$name", ip = "$address", username = "no-such-user", password = "invalid", ca = "ca.pem" }
 cronet = { library = "$library" }
 forward = [{ listen = "127.0.0.1:1082", target = "127.0.0.1:8081" }]
@@ -259,8 +261,9 @@ grep -q 'status 403' invalid.log || fail "expected HTTP/3 CONNECT denial"
 echo "unauthorized HTTP/3 CONNECT: denied"
 kill "$invalid"
 wait "$invalid" || true
-for loss in b2on recovery; do
+for loss in b2on b2on+recovery; do
     cat >client.toml <<EOF
+min_version = "0.3.0"
 server = { name = "$name", ip = "$address", username = "alice", password = "$password", ca = "ca.pem" }
 transport = { loss = "$loss" }
 cronet = { library = "$library" }
@@ -284,16 +287,16 @@ EOF
     # Without recovery, 6 % of the packets get lost there and back, and 11.5 %
     # of those that are cut.
     share=${UDP_SHARE_WITHOUT:-0.88}
-    [ "$loss" = recovery ] && share=${UDP_SHARE:-0.96}
+    [ "$loss" = b2on+recovery ] && share=${UDP_SHARE:-0.96}
     python3 "$udp" 1080 9000 "$share" || fail "$loss: UDP"
-    if [ "$loss" = recovery ]; then
+    if [ "$loss" = b2on+recovery ]; then
         # The channel closes 30 s after the last tunnel and logs its counters.
         for _ in $(seq 45); do
-            grep -q 'recovery: Stats' client-recovery.log && break
+            grep -q 'recovery: Stats' client-b2on+recovery.log && break
             sleep 1
         done
-        grep 'recovery: Stats' client-recovery.log || fail "the recovery channel never ended"
-        grep -Eq 'rebuilt: [1-9]' client-recovery.log || fail "nothing was rebuilt for the client"
+        grep 'recovery: Stats' client-b2on+recovery.log || fail "the recovery channel never ended"
+        grep -Eq 'rebuilt: [1-9]' client-b2on+recovery.log || fail "nothing was rebuilt for the client"
         sleep 1
         grep -aE 'Stats|Counters' server.log || fail "the server's channel never ended"
         grep -a 'Stats' server.log | grep -Eq 'rebuilt: [1-9]' || fail "nothing was rebuilt for Envoy"
@@ -308,7 +311,7 @@ done
 kill "$backend"
 wait "$backend" || fail "backend shutdown"
 test ! -e backend.sock || fail "stale backend socket"
-sed 's/front = { port/front = { recovery = false, port/' server.toml >unprivileged.toml
+sed 's/recovery = true/recovery = false/' server.toml >unprivileged.toml
 ip netns exec "$ns" setpriv --bounding-set=-net_raw "$programs/kanade-server" \
     --config unprivileged.toml >unprivileged.log 2>&1 &
 for _ in $(seq 100); do

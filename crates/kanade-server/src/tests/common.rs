@@ -4,11 +4,12 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::io;
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use crate::Server;
+use crate::config::{Config, Congestion, Front, Tls, User};
 use bytes::{Buf, Bytes};
 use h3::client::SendRequest;
 use h3::error::StreamError;
@@ -18,11 +19,8 @@ use kanade_client::transport::{self, Head, Headers, Transport};
 use kanade_proto::basic::Credentials;
 use kanade_proto::bound::BIND_HEADER;
 use kanade_proto::datagram::{Payloads, put_varint, take_varint};
-use kanade_server::Server;
-use kanade_server::config::{Config, Congestion, Fallback, Tls, User};
 use quinn::crypto::rustls::QuicClientConfig;
 use rustls::pki_types::CertificateDer;
-use rustls::pki_types::pem::PemObject;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{Mutex, mpsc};
@@ -32,44 +30,58 @@ pub const USER: (&str, &str) = ("alice", "correct horse");
 
 pub struct Running {
     pub address: SocketAddr,
-    certificate: PathBuf,
+    certificate: CertificateDer<'static>,
 }
 
-/// Start a server on a loopback port.
-pub fn server(fallback: Option<SocketAddr>, allow_private_targets: bool) -> Running {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let file = |kind: &str| {
-        let name = format!("{}-{n}-{kind}.pem", std::process::id());
-        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name)
-    };
-    let (certificate, key) = (file("cert"), file("key"));
-    let made = rcgen::generate_simple_self_signed([NAME.to_owned()]).unwrap();
-    std::fs::write(&certificate, made.cert.pem()).unwrap();
-    std::fs::write(&key, made.signing_key.serialize_pem()).unwrap();
-    let server = Server::bind(Config {
-        listen: "127.0.0.1:0".parse().unwrap(),
-        tls: Tls {
-            certificate: certificate.clone(),
-            key,
-        },
+/// Only built into the Rust test harness. No runtime config can select this path.
+pub fn peer(port: u16, tls: Tls, password: String, allow_private_targets: bool) -> Server {
+    Server::test_peer(Config {
+        min_version: kanade_proto::version::MINIMUM.to_owned(),
+        listen: ([127, 0, 0, 1], port).into(),
+        tls,
         users: vec![User {
             name: USER.0.to_owned(),
-            password: USER.1.to_owned(),
+            password,
         }],
-        fallback: Fallback {
-            upstream: fallback.map(|a| a.to_string()),
-            allow_private: false,
-        },
         congestion: Congestion::Bbr,
         allow_private_targets,
         deny_targets: Vec::new(),
         max_tunnels: None,
         max_tunnels_per_user: None,
-        front: None,
+        front: Front {
+            port: 443,
+            socket: "/unused".into(),
+            recovery: false,
+        },
     })
-    .unwrap();
+    .unwrap()
+}
+
+/// Start a server on a loopback port.
+pub fn server(allow_private_targets: bool) -> Running {
+    let dir = std::env::temp_dir().join(format!(
+        "kanade-test-{}",
+        u128::from_ne_bytes(kanade_link::random())
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let (certificate, key) = (dir.join("cert.pem"), dir.join("key.pem"));
+    let made = rcgen::generate_simple_self_signed([NAME.to_owned()]).unwrap();
+    std::fs::write(&certificate, made.cert.pem()).unwrap();
+    std::fs::write(&key, made.signing_key.serialize_pem()).unwrap();
+    let server = peer(
+        0,
+        Tls {
+            certificate: certificate.clone(),
+            key: key.clone(),
+        },
+        USER.1.to_owned(),
+        allow_private_targets,
+    );
     server.reload_certificate().unwrap();
+    std::fs::remove_file(certificate).unwrap();
+    std::fs::remove_file(key).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+    let certificate = made.cert.der().clone();
     let address = server.local_addr().unwrap();
     tokio::spawn(async move { server.run().await });
     Running {
@@ -146,9 +158,7 @@ pub struct H3 {
 /// A QUIC client that trusts `server`. It offers HTTP/3 and `protocols`.
 pub fn quic(server: &Running, protocols: impl IntoIterator<Item = Vec<u8>>) -> quinn::Endpoint {
     let mut roots = rustls::RootCertStore::empty();
-    roots
-        .add(CertificateDer::from_pem_file(&server.certificate).unwrap())
-        .unwrap();
+    roots.add(server.certificate.clone()).unwrap();
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -237,6 +247,7 @@ impl H3 {
         let credentials = Credentials::new(USER.0, USER.1).unwrap();
         let request = Request::connect(target.to_string())
             .header("proxy-authorization", credentials.as_header())
+            .header(kanade_proto::version::HEADER, kanade_proto::version::WIRE)
             .body(())
             .unwrap();
         let mut stream = self.requests().await.send_request(request).await?;

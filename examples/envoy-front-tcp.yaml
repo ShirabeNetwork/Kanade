@@ -48,7 +48,7 @@ static_resources:
                         - match: { connect_matcher: {} }
                           direct_response: { status: 403 }
                         - match: { prefix: / }
-                          request_headers_to_remove: [proxy-authorization, x-kanade-peer]
+                          request_headers_to_remove: [proxy-authorization, x-kanade-peer, kanade-version]
                           route: { cluster: website, timeout: 0s }
   clusters:
     - name: website

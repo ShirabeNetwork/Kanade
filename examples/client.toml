@@ -1,3 +1,5 @@
+min_version = "0.3.0"
+
 # kanade-client --config client.toml
 
 [server]
@@ -13,7 +15,7 @@ password = "replace me with something long and random"
 
 [transport]
 # "b2on" uses BBRv2 on the main connection (default).
-# "recovery" keeps B2ON and adds a repair channel on compatible servers.
+# "b2on+recovery" keeps B2ON and adds a repair channel on compatible servers.
 loss = "b2on"
 
 [cronet]

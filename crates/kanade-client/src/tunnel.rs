@@ -7,9 +7,9 @@ use anyhow::{Context, Result, bail, ensure};
 use kanade_link::random;
 use kanade_proto::basic::Credentials;
 use kanade_proto::bound::{self, Capsule};
-use kanade_proto::datagram;
 use kanade_proto::padding::{self, Padder, Unpadder, Writer};
 use kanade_proto::target::Target;
+use kanade_proto::{datagram, version};
 use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -100,6 +100,22 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+fn accepted(head: &Head) -> Result<()> {
+    if head.status != 200 {
+        bail!(Refused(head.status));
+    }
+    let versions = head
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case(version::HEADER))
+        .map(|(_, v)| v.as_bytes());
+    ensure!(
+        version::agrees(versions),
+        "incompatible Kanade response version; upgrade both endpoints"
+    );
+    Ok(())
+}
+
 impl<T: Transport> Client<T> {
     pub fn new(transport: T, credentials: Credentials) -> Self {
         Self {
@@ -131,11 +147,10 @@ impl<T: Transport> Client<T> {
         mut headers: Headers,
     ) -> Result<(Head, T::Stream)> {
         headers.insert(0, self.authorization());
+        headers.push((version::HEADER, version::WIRE.to_owned()));
         let answer = timeout(OPEN_TIMEOUT, transport.connect(authority, headers));
         let (head, stream) = answer.await.context(NO_ANSWER)??;
-        if head.status != 200 {
-            bail!(Refused(head.status));
-        }
+        accepted(&head)?;
         Ok((head, stream))
     }
 
@@ -172,6 +187,7 @@ impl<T: Transport> Client<T> {
         let open = Open::new(&self.open);
         let mut headers = vec![
             self.authorization(),
+            (version::HEADER, version::WIRE.to_owned()),
             (datagram::CAPSULE_HEADER, datagram::CAPSULE_VALUE.to_owned()),
             (datagram::PARTS_HEADER, datagram::PARTS_VERSION.to_owned()),
         ];
@@ -183,9 +199,7 @@ impl<T: Transport> Client<T> {
             .connect_datagrams(datagram::PROTOCOL, path, headers);
         let answer = timeout(OPEN_TIMEOUT, answer).await;
         let (head, stream, datagrams) = answer.context(NO_ANSWER)??;
-        if head.status != 200 {
-            bail!(Refused(head.status));
-        }
+        accepted(&head)?;
         ensure!(datagrams.max_size() > 0, "the server takes no datagrams");
         ensure!(
             !bind || head.header(bound::BIND_HEADER) == Some(bound::BIND_VALUE),
