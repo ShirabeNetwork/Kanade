@@ -48,6 +48,11 @@ impl Library {
         })
     }
 
+    /// Whether it can carry UDP.
+    pub fn has_datagrams(&self) -> bool {
+        self.datagrams.is_some()
+    }
+
     pub fn version(&self) -> String {
         // SAFETY: an engine that has not started may be asked for its
         // version and destroyed. The string belongs to the engine and is

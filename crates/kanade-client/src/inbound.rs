@@ -40,12 +40,12 @@ impl fmt::Debug for Kind {
     }
 }
 
-/// Accept connections for ever. `flows` are for UDP over SOCKS5.
+/// Accept connections for ever. SOCKS5 has UDP only with `flows`.
 pub async fn serve<T: Transport>(
     listener: TcpListener,
     kind: Kind,
     client: Arc<Client<T>>,
-    flows: Arc<Flows<T>>,
+    flows: Option<Arc<Flows<T>>>,
 ) {
     let kind = Arc::new(kind);
     loop {
@@ -58,9 +58,9 @@ pub async fn serve<T: Transport>(
                 continue;
             }
         };
-        let (kind, client, flows) = (Arc::clone(&kind), Arc::clone(&client), Arc::clone(&flows));
+        let (kind, client, flows) = (Arc::clone(&kind), Arc::clone(&client), flows.clone());
         tokio::spawn(async move {
-            if let Err(e) = connection(tcp, &kind, &client, &flows).await {
+            if let Err(e) = connection(tcp, &kind, &client, flows.as_deref()).await {
                 tracing::debug!("{peer}: {e:#}");
             }
         });
@@ -71,7 +71,7 @@ async fn connection<T: Transport>(
     mut tcp: TcpStream,
     kind: &Kind,
     client: &Client<T>,
-    flows: &Flows<T>,
+    flows: Option<&Flows<T>>,
 ) -> Result<()> {
     tcp.set_nodelay(true)?;
     let (target, early) = match kind {
@@ -83,9 +83,13 @@ async fn connection<T: Transport>(
                 .context("the SOCKS5 handshake took too long")??;
             match request {
                 Request::Connect(target, early) => (target, early),
-                Request::Associate(port) => {
-                    return inbound_udp::associate(&mut tcp, port, flows).await;
-                }
+                Request::Associate(port) => match flows {
+                    Some(flows) => return inbound_udp::associate(&mut tcp, port, flows).await,
+                    None => {
+                        let reply = Reply::CommandNotSupported.message();
+                        return Ok(tcp.write_all(&reply).await?);
+                    }
+                },
             }
         }
     };

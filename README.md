@@ -79,16 +79,18 @@
 
 A proxy protocol that looks like Chromium talking HTTP/3 to a website, because it is Chromium's network stack talking HTTP/3 to a web server. This repository has:
 
-- `kanade-client`, a minimal command line client: SOCKS5 and static port forwards in, HTTP/3 out through libcronet. No routing, no TUN.
-- `kanade-server`, a minimal server: authenticated CONNECT tunnels, and a fallback website for everybody else. It loads a certificate; it does not obtain one.
+- `kanade-client`, a minimal command line client: SOCKS5 and static port forwards in, for TCP and UDP; HTTP/3 out through libcronet. No routing, no TUN.
+- `kanade-server`, a minimal server: authenticated CONNECT tunnels for TCP and UDP, and a fallback website for everybody else. It loads a certificate; it does not obtain one.
 - `kanade-proto`, the protocol without any I/O, for other implementations.
+
+UDP travels in QUIC datagrams, so a lost packet does not hold up the ones after it. This is for calls, games and DNS. For websites a browser is better off with TCP, [here is why](docs/manual.md#udp).
 
 On lossy networks, uploads are the weak side of HTTP/3 clients. kanade always uses one of two answers:
 
 | `loss =` | How it works | Cost |
 |---|---|---|
 | `"b2on"` (default) | Chromium's own BBRv2 with an option that tolerates loss | no extra traffic |
-| `"recovery"` | the server and client rebuild lost packets from a second HTTP/3 connection | more traffic; **experimental**, and slow for uploads, see [the measurements](docs/manual.md#7-measurements) |
+| `"recovery"` | the server and client rebuild lost packets from a second HTTP/3 connection | more traffic; **experimental**, and slow for uploads, see [the measurements](docs/manual.md#7-measurements). Good for calls and games on a lossy network |
 
 ## Quick start
 

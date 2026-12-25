@@ -28,7 +28,12 @@ async fn listen(kind: Kind, client: &Arc<Client<H3>>) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let flows = Arc::new(Flows::new(Arc::clone(client)));
-    tokio::spawn(inbound::serve(listener, kind, Arc::clone(client), flows));
+    tokio::spawn(inbound::serve(
+        listener,
+        kind,
+        Arc::clone(client),
+        Some(flows),
+    ));
     address
 }
 

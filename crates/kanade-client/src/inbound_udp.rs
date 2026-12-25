@@ -159,7 +159,12 @@ impl<T: Transport> Port<'_, T> {
         };
         let client = Arc::clone(&self.flows.client);
         let task = tokio::spawn(async move {
-            let done = async { near.run(client.open_udp(&target).await?).await };
+            let done = async {
+                let flow = client.open_udp(&target).await?;
+                let max = flow.datagrams.max_size();
+                tracing::debug!("{target} over UDP: {max} bytes fit into a datagram");
+                near.run(flow).await
+            };
             if let Err(e) = done.await {
                 tracing::warn!("{target} over UDP: {e:#}");
             }

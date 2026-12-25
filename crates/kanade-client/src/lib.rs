@@ -25,7 +25,7 @@ mod udp;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use kanade_proto::basic::Credentials;
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
@@ -62,6 +62,13 @@ pub async fn run(config: Config) -> Result<()> {
     }
 
     let library = Library::open(&config.cronet.library)?;
+    if !library.has_datagrams() {
+        ensure!(
+            config.forward_udp.is_empty(),
+            "this libcronet has no datagrams, which forward_udp needs"
+        );
+        tracing::warn!("this libcronet has no datagrams: no UDP over SOCKS5");
+    }
     let engine =
         |connect_to| Engine::start(library, &config.server, config.transport.loss, connect_to);
     let mut tasks = JoinSet::new();
@@ -90,9 +97,10 @@ pub async fn run(config: Config) -> Result<()> {
         config.transport.loss
     );
     let flows = Arc::new(Flows::new(Arc::clone(&client)));
+    let over_socks5 = library.has_datagrams().then_some(&flows);
     for (listener, kind) in listeners {
         tracing::info!("{} on {}", kind, listener.local_addr()?);
-        let (client, flows) = (Arc::clone(&client), Arc::clone(&flows));
+        let (client, flows) = (Arc::clone(&client), over_socks5.cloned());
         tasks.spawn(inbound::serve(listener, kind, client, flows));
     }
     for (socket, target) in sockets {
