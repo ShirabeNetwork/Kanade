@@ -335,6 +335,8 @@ pub async fn connect(target: &Target, allow_private: bool) -> Result<UdpSocket> 
     let address = addresses(target, allow_private).await?[0];
     let socket = bind(address.is_ipv6())?;
     socket.connect(address).await?;
+    // Until the runtime has seen this, `try_send` loses packets.
+    socket.writable().await?;
     Ok(socket)
 }
 
