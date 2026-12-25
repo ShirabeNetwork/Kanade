@@ -904,7 +904,7 @@ async def main(port):
         out[name] = await work
     out["version negotiation"] = versions(port, 1200)
     out["version negotiation, small packet"] = versions(port, 300)
-    out["order of versions is random"] = len({str(versions(port, 1200, False)) for _ in range(8)}) > 1
+    out["order of versions is random"] = len({str(versions(port, 1200, False)) for _ in range(24)}) > 1
     unknown = {}
     for size in (20, 21, 22, 30, 41, 42, 43, 44, 61, 200, 1200):
         packet, answers = b"\x40" + os.urandom(size - 1), []

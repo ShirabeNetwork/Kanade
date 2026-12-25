@@ -43,13 +43,14 @@ static_resources:
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
                       suppress_envoy_headers: true
-                route_config: &website
-                  virtual_hosts:
+                route_config:
+                  # Tells browsers that there is HTTP/3. Not needed below: who
+                  # gets there has found it.
+                  response_headers_to_add:
+                    - header: { key: alt-svc, value: 'h3=":443"; ma=86400' }
+                  virtual_hosts: &website
                     - name: website
                       domains: ["*"]
-                      # Tells browsers that there is HTTP/3.
-                      response_headers_to_add:
-                        - header: { key: alt-svc, value: 'h3=":443"; ma=86400' }
                       routes:
                         - match: { prefix: / }
                           route: { cluster: website, timeout: 0s }
@@ -65,8 +66,13 @@ static_resources:
                 stat_prefix: fallback
                 codec_type: HTTP1
                 server_header_transformation: PASS_THROUGH
+                # kanade-server has checked the request and added some headers.
+                # HTTP/1.1 would be stricter than HTTP/3.
+                http_protocol_options: { allow_custom_methods: true }
+                common_http_protocol_options: { max_headers_count: 200 }
+                max_request_headers_kb: 128
                 http_filters: *filters
-                route_config: *website
+                route_config: { virtual_hosts: *website }
   clusters:
     - name: website
       load_assignment:

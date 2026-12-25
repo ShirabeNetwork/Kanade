@@ -157,7 +157,9 @@ def same_page(public, inner):
         request = urllib.request.Request(url, headers={"Host": "kanade.test"})
         with urllib.request.urlopen(request, context=anybody) as response:
             answers.append((response.status, response.getheaders(), response.read()))
-    assert answers[0] == answers[1] and "alt-svc" in dict(answers[0][1]), answers
+    assert ("alt-svc", 'h3=":443"; ma=86400') in answers[0][1], answers
+    answers[0][1].remove(("alt-svc", 'h3=":443"; ma=86400'))
+    assert answers[0] == answers[1], answers
 
 
 def configuration(sites, ports):
@@ -171,11 +173,6 @@ def configuration(sites, ports):
             clusters.append({"name": name, "load_assignment": {
                 "cluster_name": name, "endpoints": [{"lb_endpoints": [endpoint]}]}})
             routes = [{"match": {"prefix": "/"}, "route": {"cluster": name, "timeout": "0s"}}]
-        host = {"name": name, "domains": ["*"], "routes": routes}
-        if name.endswith(BETWEEN):
-            # As in the example.
-            host["response_headers_to_add"] = [
-                {"header": {"key": "alt-svc", "value": 'h3=":443"; ma=86400'}}]
         router = {"@type": extensions + "filters.http.router.v3.Router",
                   "suppress_envoy_headers": True}
         manager = {
@@ -185,7 +182,8 @@ def configuration(sites, ports):
             "server_header_transformation": "PASS_THROUGH",
             "http3_protocol_options": {"allow_extended_connect": True, "disable_qpack": True},
             "http_filters": [{"name": "envoy.filters.http.router", "typed_config": router}],
-            "route_config": {"virtual_hosts": [host]},
+            "route_config": {"virtual_hosts": [{"name": name, "domains": ["*"],
+                                                "routes": routes}]},
         }
         certificate = {"certificate_chain": {"filename": "cert.pem"},
                        "private_key": {"filename": "key.pem"}}
@@ -222,10 +220,10 @@ def run(program, work, results):
     site = Listener(("127.0.0.1", 0), Site)
     threading.Thread(target=site.serve_forever, daemon=True).start()
     sites = {"site": site.server_address[1], "no answer": free_port(socket.SOCK_STREAM)}
-    fallbacks = dict(sites)
-    sites |= {name + BETWEEN: port for name, port in sites.items()}
+    fallbacks, public = dict(sites), {}
     ports = {(who, name): free_port(socket.SOCK_DGRAM)
-             for who in ("envoy", "kanade") for name in (*sites, "no site")}
+             for who, more in (("envoy", ()), ("kanade", [name + BETWEEN for name in sites]))
+             for name in (*sites, "no site", *more)}
     running = []
 
     def start(name, *command):
@@ -239,15 +237,15 @@ def run(program, work, results):
     for name, file in (("fullchain.pem", "cert.pem"), ("privkey.pem", "key.pem")):
         (work / name).symlink_to(file)
     options = "--concurrency", "1", "--disable-hot-restart"
-    public = {}
-    for name in sites.keys() - fallbacks.keys():
-        text, public[name], fallbacks[name] = example(sites[name])
+    for name, port in sites.items():
+        name += BETWEEN
+        text, public[name], fallbacks[name] = example(port)
         (work / f"{name}.yaml").write_text(text)
         start(name, theirs, "-c", f"{name}.yaml", *options)
     start("envoy", theirs, "-c", "envoy.json", *options)
     for (who, name), port in ports.items():
         if who == "kanade":
-            fallback = f'upstream = "127.0.0.1:{fallbacks[name]}"' if name in sites else ""
+            fallback = f'upstream = "127.0.0.1:{fallbacks[name]}"' if name in fallbacks else ""
             (work / f"{name}.toml").write_text(f"""
 listen = "127.0.0.1:{port}"
 tls = {{ certificate = "cert.pem", key = "key.pem" }}
@@ -275,18 +273,21 @@ fallback = {{ {fallback} }}
             process.kill()
             process.wait()
     unknown = 0
-    for name in (*sites, "no site"):
-        texts = {who: (work / f"{who}, {name}.json").read_text() for who in ("envoy", "kanade")}
+    answers = {}
+    for who, name in ports:
+        answers[who, name] = text = (work / f"{who}, {name}.json").read_text()
         if results:
-            for who, text in texts.items():
-                (results / f"{who}, {name}.json").write_text(text)
-        answers = [json.loads(text) for text in texts.values()]
-        for path, theirs, ours in differences((), *answers):
+            (results / f"{who}, {name}.json").write_text(text)
+    for who, name in ports:
+        if who == "envoy":
+            continue
+        reference = json.loads(answers["envoy", name.removesuffix(BETWEEN)])
+        for path, theirs, ours in differences((), reference, json.loads(answers[who, name])):
             unknown += path not in KNOWN
             mark = "known" if path in KNOWN else "DIFFERENT"
             print(f"{mark}: {name}: {' / '.join(path)}")
             print(f"    Envoy:  {json.dumps(theirs)[:600]}\n    kanade: {json.dumps(ours)[:600]}")
-        questions = sum(len(v) if isinstance(v, dict) else 1 for v in answers[0].values())
+        questions = sum(len(v) if isinstance(v, dict) else 1 for v in reference.values())
         print(f"{name}: {questions} questions")
     sys.exit(f"{unknown} unknown differences" if unknown else 0)
 

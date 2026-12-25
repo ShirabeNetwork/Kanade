@@ -102,7 +102,7 @@ TCP 443 ────────────────────────
 UDP 443 ──► kanade-server ──► 127.0.0.1:8080 ─┘
 ```
 
-[`examples/envoy.yaml`](../examples/envoy.yaml) is a complete configuration for this. Envoy has the certificate that the server has, sends `Alt-Svc: h3=":443"; ma=86400`, and offers the same website to the server at `127.0.0.1:8080`, which is `fallback.upstream`. It must not listen on UDP 443 itself.
+[`examples/envoy.yaml`](../examples/envoy.yaml) is a complete configuration for this. Envoy has the certificate that the server has, sends `Alt-Svc: h3=":443"; ma=86400` over TCP, and offers the same website to the server at `127.0.0.1:8080`, which is `fallback.upstream`. There it has to let everything through that the server lets through, or some answers would not be Envoy's for HTTP/3; the example has the options for that. It must not listen on UDP 443 itself.
 
 **Where the fallback may be.** Requests go to it in plain text, and a website that does not belong to the server would contradict what the server looks like. So the server only accepts a loopback address: `127.0.0.0/8` or `::1`. If Envoy runs on another machine, a private network has to connect the two, such as a VPC, WireGuard or Tailscale. Then set `fallback.allow_private = true`, which adds `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` and `fc00::/7`. The same goes for containers that have addresses of their own. If only the internet connects the two, build a tunnel first. Public addresses and names, `localhost` included, are always errors, and the server does not start:
 
