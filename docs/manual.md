@@ -105,6 +105,7 @@ To everybody who is not a user, this server looks like [Envoy](https://www.envoy
 - the handshake: transport parameters, session tickets, address tokens and the errors of a failed one;
 - connection IDs, stateless resets and version negotiation;
 - the size of packets, and what is repeated for a client that falls silent during the handshake;
+- which packets of ended and unknown connections get an answer, and what;
 - the control stream, and how headers and packets are written;
 - what happens to malformed frames, headers and requests, down to the error codes and texts.
 
@@ -117,7 +118,13 @@ To everybody who is not a user, this server looks like [Envoy](https://www.envoy
 
 `scripts/envoy.py` puts more than 300 questions to this server and to a real Envoy, with a website, with one that is down, and with none. CI runs it for every change and fails if an answer differs that is not on this list:
 
-KNOWN
+- the first packets of the handshake have other sizes, because Envoy sends an acknowledgement on its own first;
+- the connection ID that a client gets in reserve is random, not a hash of the first one;
+- a client that offers no application protocol gets the same error with another line number in the text;
+- trailers with a pseudo-header end the connection with the same number and text, but as an error of HTTP/3 and not of QUIC;
+- packets for a connection that has ended because nobody used it get a stateless reset, not a packet that closes the connection.
+
+It does not compare how fast answers come, or how the servers react to loss and congestion.
 
 The Envoy it is compared with has this configuration, apart from certificate and route: `allow_extended_connect`, `disable_qpack`, `max_concurrent_streams: 512`, `server_header_transformation: PASS_THROUGH`, `suppress_envoy_headers`, `enable_early_data: false`, and a route `timeout` of `0s`. None of Envoy's code is in this server.
 

@@ -20,7 +20,8 @@ use quinn_proto::{Side, TransportError, TransportErrorCode};
 use rustls::quic::{KeyChange, PacketKey, Secrets, ServerConnection, Space, Version};
 use rustls::server::ProducesTickets;
 
-use super::{IDLE_GRACE_MS, IDLE_TIMEOUT_MS, endpoint};
+use super::endpoint::{self, End};
+use super::{IDLE_GRACE_MS, IDLE_TIMEOUT_MS};
 
 /// QUIC version 1.
 const V1: u32 = 1;
@@ -343,10 +344,10 @@ struct Watched(Box<dyn PacketKey>, Option<Flow>);
 
 impl crypto::PacketKey for Watched {
     fn encrypt(&self, packet: u64, buf: &mut [u8], header_len: usize) {
-        let closed = self.1.filter(|_| closes(&buf[header_len..]));
+        let end = self.1.zip(end(&buf[header_len..]));
         crypto::PacketKey::encrypt(&self.0, packet, buf, header_len);
-        if let Some(id) = closed {
-            endpoint::closing(id, buf);
+        if let Some((id, end)) = end {
+            endpoint::closing(id, end, buf);
         }
     }
 
@@ -369,12 +370,17 @@ impl crypto::PacketKey for Watched {
 
 /// Whether there is a CONNECTION_CLOSE frame in a packet. `quinn` sends only
 /// an acknowledgement with it, and that comes first.
-fn closes(frames: &[u8]) -> bool {
+fn end(frames: &[u8]) -> Option<End> {
     let frames = match frames {
-        [0x02 | 0x03, ..] => after_ack(frames),
-        _ => Some(frames),
+        [0x02 | 0x03, ..] => after_ack(frames)?,
+        _ => frames,
     };
-    matches!(frames, Some([0x1c | 0x1d, ..]))
+    match frames {
+        // There is no error, and only the QUIC stack itself says that.
+        [0x1c, 0, ..] => Some(End::Confirmed),
+        [0x1c | 0x1d, ..] => Some(End::Closed),
+        _ => None,
+    }
 }
 
 /// What follows an ACK frame (RFC 9000, section 19.3).
@@ -419,16 +425,20 @@ mod tests {
 
     #[test]
     fn close_frames() {
+        let closes = |frames| end(frames) == Some(End::Closed);
         assert!(closes(b"\x1d\x41\0\0"));
+        assert!(closes(b"\x1d\0\0"));
         assert!(closes(b"\x1c\x01\0\0"));
+        assert_eq!(end(b"\x1c\0\0\0"), Some(End::Confirmed));
+        assert_eq!(end(b"\x02\x05\0\0\x05\x1c\0\0\0"), Some(End::Confirmed));
         // Behind acknowledgements with one range, two ranges and ECN counts.
-        assert!(closes(b"\x02\x40\x05\0\0\x05\x1c"));
+        assert!(closes(b"\x02\x40\x05\0\0\x05\x1c\x01"));
         assert!(closes(b"\x02\x09\0\x01\0\x02\x03\x1d"));
         assert!(closes(b"\x03\x05\0\0\x05\x01\x02\x03\x1d"));
-        assert!(!closes(b"\x02\x05\0\0\x05\x08\x1d"));
-        assert!(!closes(b"\x02\x05\0\x3f\x1d"));
-        assert!(!closes(b"\x08\x1d"));
-        assert!(!closes(b""));
+        assert_eq!(end(b"\x02\x05\0\0\x05\x08\x1d"), None);
+        assert_eq!(end(b"\x02\x05\0\x3f\x1d"), None);
+        assert_eq!(end(b"\x08\x1d"), None);
+        assert_eq!(end(b""), None);
     }
 
     #[test]

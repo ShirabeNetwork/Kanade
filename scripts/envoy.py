@@ -38,7 +38,7 @@ KNOWN = {
     # The text has another line number of the TLS library than with a wrong protocol.
     ("TLS", "no protocols"),
     # Envoy sends what it would have said if it had closed the connection, not a reset.
-    ("idle connection", "after 6 s"),
+    ("packets after an end by the clock", "after 5 s"),
     # Closed by HTTP/3 and not by QUIC, with the same number and text.
     ("on a request stream", "GET, trailers with a pseudo-header"),
 }

@@ -16,7 +16,7 @@ use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
 
 use crate::envoy::ended::{Answer, Ended};
-use crate::envoy::endpoint::{self, CID_LEN, Handshakes, Outgoing, is_handshake};
+use crate::envoy::endpoint::{self, CID_LEN, End, Handshakes, Outgoing, is_handshake};
 
 /// Clients whose current connection ID is remembered.
 const MAX_CLIENTS: usize = 16 * 1024;
@@ -232,7 +232,10 @@ impl AsyncUdpSocket for Tap {
             let client = transmit.destination;
             match endpoint::outgoing(transmit.contents) {
                 Outgoing::Packet => {}
-                Outgoing::Close(id) => self.ended(id, client, Some(transmit.contents)),
+                Outgoing::Last(id, End::Closed) => {
+                    self.ended(id, client, Some(transmit.contents));
+                }
+                Outgoing::Last(_, End::Confirmed) => return Ok(()),
                 Outgoing::Versions(new) => return self.send_instead(&new, transmit),
                 Outgoing::Reset(new) => {
                     return if lock(&self.ended).may_reset(Instant::now(), client) {

@@ -722,6 +722,8 @@ def udp(port, data, seconds=0.6):
 def after_the_end(port, end):
     """Which packets for a connection that is over get an answer, and what."""
     quic = quic_client.QuicConnection(configuration=configuration())
+    if end == "by the clock":
+        quic.configuration.idle_timeout = 1.0
     quic.connect(("127.0.0.1", port), time.monotonic())
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         s.connect(("127.0.0.1", port))
@@ -745,7 +747,17 @@ def after_the_end(port, end):
                     quic.receive_datagram(data, ("127.0.0.1", port), time.monotonic())
             return last
 
-        talk(1)
+        talk(0.8)
+        if end == "by the clock":
+            start, out = time.monotonic(), {}
+            for seconds in (2, 5):
+                time.sleep(start + seconds - time.monotonic())
+                while receive(0.01):
+                    pass
+                s.send(b"\x41" + quic._peer_cid.cid + os.urandom(51))
+                answer = receive(0.3)
+                out[f"after {seconds} s"] = answer and len(answer)
+            return out
         if end == "by the client":
             quic.close(error_code=0x100)
         else:
@@ -757,33 +769,6 @@ def after_the_end(port, end):
             if answer := receive(0.08):
                 out[n] = "the last packet again" if answer == last else len(answer)
         return out
-
-
-def idle(port):
-    """Whether a connection lasts longer than the client has said, and what comes then."""
-    quic = quic_client.QuicConnection(configuration=configuration())
-    quic.configuration.idle_timeout = 1.0
-    quic.connect(("127.0.0.1", port), 0.0)
-    out = {}
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.connect(("127.0.0.1", port))
-        s.settimeout(0.3)
-        for _ in range(8):
-            for data, _ in quic.datagrams_to_send(0.0):
-                s.send(data)
-            try:
-                quic.receive_datagram(s.recv(2048), ("127.0.0.1", port), 0.0)
-            except OSError:
-                break
-        start = time.monotonic()
-        for seconds in (2, 6):
-            time.sleep(start + seconds - time.monotonic())
-            s.send(b"\x41" + quic._peer_cid.cid + os.urandom(51))
-            try:
-                out[f"after {seconds} s"] = len(s.recv(2048))
-            except OSError:
-                out[f"after {seconds} s"] = None
-    return out
 
 
 def many_resets(port):
@@ -864,7 +849,7 @@ async def main(port):
         "silence after the first packet": (unfinished, port),
         "packets after an end by the client": (after_the_end, port, "by the client"),
         "packets after an end by the server": (after_the_end, port, "by the server"),
-        "idle connection": (idle, port),
+        "packets after an end by the clock": (after_the_end, port, "by the clock"),
         "many stateless resets": (many_resets, port),
         "stray packets": (stray, port),
     }

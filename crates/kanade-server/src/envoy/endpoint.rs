@@ -43,7 +43,7 @@ thread_local! {
     /// The connection ID in the last short datagram that came, and its length.
     static LAST_SHORT: Cell<Option<([u8; CID_LEN], usize)>> = const { Cell::new(None) };
     /// The end of the last packet that closes a connection.
-    static LAST_CLOSE: Cell<Option<(Flow, [u8; TOKEN_LEN])>> = const { Cell::new(None) };
+    static LAST_CLOSE: Cell<Option<(Flow, End, [u8; TOKEN_LEN])>> = const { Cell::new(None) };
 }
 
 pub fn config() -> anyhow::Result<EndpointConfig> {
@@ -198,13 +198,22 @@ impl Handshakes {
     }
 }
 
+/// What the last packet of a connection says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    /// This end closes the connection.
+    Closed,
+    /// The client has closed it. Envoy does not confirm that.
+    Confirmed,
+}
+
 /// A datagram that `quinn` sends, as it goes out.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outgoing {
     /// It belongs to a connection and stays as it is.
     Packet,
-    /// So, but it is the last one: it closes the connection with this ID.
-    Close(Flow),
+    /// So, but it is the last one of the connection with this ID.
+    Last(Flow, End),
     Reset(Vec<u8>),
     Versions(Vec<u8>),
 }
@@ -213,20 +222,20 @@ pub enum Outgoing {
 pub fn outgoing(datagram: &[u8]) -> Outgoing {
     let new = if is_handshake(datagram) {
         version_negotiation(datagram).map(Outgoing::Versions)
-    } else if let Some((id, tag)) = LAST_CLOSE.get()
+    } else if let Some((id, end, tag)) = LAST_CLOSE.get()
         && datagram.ends_with(&tag)
     {
         LAST_CLOSE.set(None);
-        Some(Outgoing::Close(id))
+        Some(Outgoing::Last(id, end))
     } else {
         reset(datagram).map(Outgoing::Reset)
     };
     new.unwrap_or(Outgoing::Packet)
 }
 
-/// `packet` is about to be sent and closes the connection `id`.
-pub fn closing(id: Flow, packet: &[u8]) {
-    LAST_CLOSE.set(packet.last_chunk().map(|tag| (id, *tag)));
+/// `packet` is about to be sent and is the last one of the connection `id`.
+pub fn closing(id: Flow, end: End, packet: &[u8]) {
+    LAST_CLOSE.set(packet.last_chunk().map(|tag| (id, end, *tag)));
 }
 
 /// Whether to act as if `datagram` had not come: a client has to choose a
@@ -434,9 +443,9 @@ mod tests {
         let packet = [7; 60];
         let id = Flow::new(b"12345678").unwrap();
         assert_eq!(outgoing(&packet), Outgoing::Packet);
-        closing(id, &packet);
+        closing(id, End::Closed, &packet);
         assert_eq!(outgoing(&[8; 60]), Outgoing::Packet);
-        assert_eq!(outgoing(&packet), Outgoing::Close(id));
+        assert_eq!(outgoing(&packet), Outgoing::Last(id, End::Closed));
         assert_eq!(outgoing(&packet), Outgoing::Packet);
     }
 
