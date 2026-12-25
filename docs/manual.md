@@ -90,7 +90,7 @@ Unknown keys are errors. `RUST_LOG=debug` shows why individual requests fail; it
 
 **The server's own addresses.** Connections from a machine to itself usually pass its firewall, so users could reach services that are closed to the internet. Without `allow_private_targets` the server refuses its machine's public addresses too, and with them a website on the same machine. Only [bound flows](#bound-flows) reach each other there. It cannot know addresses that only something in front of it has: a router that translates addresses, or the host of its container. Close such services there.
 
-**Privileges.** Port 443 needs root or `CAP_NET_BIND_SERVICE`, and `recovery` behind [an Envoy in front](#envoy-in-front-of-the-server) `CAP_NET_RAW`. Nothing else needs any; prefer the capabilities. In a systemd unit that is `AmbientCapabilities=CAP_NET_BIND_SERVICE`, without systemd `setcap cap_net_bind_service=+ep kanade-server` after every update (`setcap` is in Debian's `libcap2-bin`).
+**Privileges.** Port 443 needs root or `CAP_NET_BIND_SERVICE`; prefer the capability. Nothing else does, except `recovery` behind an [Envoy in front](#envoy-in-front-of-the-server), which needs `CAP_NET_RAW`. In a systemd unit the first is `AmbientCapabilities=CAP_NET_BIND_SERVICE`, without systemd `setcap cap_net_bind_service=+ep kanade-server` after every update (`setcap` is in Debian's `libcap2-bin`).
 
 **Socket buffers.** The server asks for 4 MiB each way. On Linux, `net.core.rmem_max` and `net.core.wmem_max` limit what it gets.
 
@@ -127,18 +127,20 @@ UDP 443 ──► Envoy ─┬► website                        everybody else
                    └► kanade-server, 127.0.0.1:8443  CONNECT with a login
 ```
 
-[`examples/envoy-front.yaml`](../examples/envoy-front.yaml) is a complete configuration for this. `server.toml` needs two lines, and no `fallback`:
+[`examples/envoy-front.yaml`](../examples/envoy-front.yaml) is a complete configuration for this. `server.toml` needs two lines more, and no `fallback`:
 
 ```toml
 listen = "127.0.0.1:8443"
 front = { port = 443 }
 ```
 
+The server keeps its certificate, since Envoy passes UDP on over HTTP/3. After a renewal, send it `SIGHUP` and restart Envoy.
+
 Clients notice nothing: their configuration and their links stay the same.
 
 **Which one?** Strangers talk to Envoy itself here, so how it retransmits, paces and closes is Envoy's too, and the server has [nothing to imitate](#what-strangers-see). In return,
 
-- every user is in both files, in Envoy's with `Basic ` and the Base64 of `name:password`. a login that Envoy does not know gets the answer that strangers get;
+- every user is in both files, in Envoy's with `Basic ` and the Base64 of `name:password`. A login that is missing there gets the answer that strangers get;
 - Envoy's congestion control decides about downloads, not `congestion`;
 - it takes [more work](#envoy-in-front) for the same traffic.
 
@@ -154,7 +156,6 @@ Clients notice nothing: their configuration and their links stay the same.
 ### What strangers see
 
 This section is about a server that has UDP 443 itself. With [Envoy in front](#envoy-in-front-of-the-server), strangers never reach it.
-
 
 Somebody who suspects a proxy can ask it questions that no browser asks, such as malformed requests and packets of connections that never existed. Every HTTP/3 implementation reacts in its own way, and one that no web server uses stands out.
 
