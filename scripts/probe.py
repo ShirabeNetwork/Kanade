@@ -674,7 +674,9 @@ async def framing(client):
 async def tickets(client):
     await client.ask(request())
     await asyncio.sleep(0.3)
-    return [{"lifetime": round((t.not_valid_after - t.not_valid_before).total_seconds()),
+    # Envoy counts from the start of the handshake: a second less if its clock
+    # moves on in between.
+    return [{"lifetime": round((t.not_valid_after - t.not_valid_before).total_seconds(), -1),
              "early data": t.max_early_data_size, "length": len(t.ticket)}
             for t in client.tickets]
 

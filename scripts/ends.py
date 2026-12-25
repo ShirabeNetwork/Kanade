@@ -73,16 +73,20 @@ def target_heard():
 
 
 def target_ends_first():
+    """The client can go on, but does not end its half: libcronet resets a
+    stream when both ends are done, also if data is still on its way."""
     def handler(s):
         s.sendall(b"x")
         s.shutdown(socket.SHUT_WR)
-        heard.put(read(s))
+        n = 0
+        while n < SIZE and (data := s.recv(1 << 16)):
+            n += len(data)
+        heard.put(n)
 
     s = tunnel(target(handler))
     first = read(s)
     s.sendall(bytes(SIZE))
-    s.shutdown(socket.SHUT_WR)
-    return first, target_heard(), (1, "end"), (SIZE, "end")
+    return first, target_heard(), (1, "end"), SIZE
 
 
 def client_ends_first():

@@ -201,6 +201,8 @@ For another system, build it from a `cronet-go` branch of [SagerNet/naiveproxy](
 
 Tested: release `v154.0.8037.49-2`, in both modes, with TCP and UDP. On all five targets the two programs have exchanged data on one machine (`scripts/loopback.py`); on Linux also across a link that loses 3 % of the packets (`scripts/interop.sh`). Clients on Windows (x64) and macOS (arm64) have also carried UDP over a real network, with `b2on`.
 
+**A limitation.** When a target ends its half of a TCP connection first and the application then sends its last data and closes, that data can be cut off, and the target sees a reset. Chromium's code resets a stream when both ends are done, even if data is still on its way. The other order, in which the application ends first, is not affected.
+
 libcronet has its own licences, those of Chromium and its dependencies. Load only a file you trust: it runs inside the client.
 
 ## 4. Running the client
