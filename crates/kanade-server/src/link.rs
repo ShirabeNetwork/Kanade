@@ -10,7 +10,10 @@ use crate::config::Config;
 /// `listen`.
 pub fn links(config: &Config, address: &str, loss: Loss) -> Result<Vec<String>> {
     let (host, port) = parse_host(address).with_context(|| format!("address {address:?}"))?;
-    let listen = config.front.map_or(config.listen.port(), |f| f.port);
+    let listen = config
+        .front
+        .as_ref()
+        .map_or(config.listen.port(), |f| f.port);
     let port = port.unwrap_or(listen);
     config
         .users
@@ -66,7 +69,11 @@ mod tests {
     #[test]
     fn clients_connect_to_the_front() {
         let mut config = config("127.0.0.1:8443");
-        config.front = Some(Front { port: 443 });
+        config.front = Some(Front {
+            port: 443,
+            socket: None,
+            recovery: true,
+        });
         let links = links(&config, "h.example", Loss::B2on).unwrap();
         assert_eq!(links[0], "kanade://a:b@h.example?loss=b2on");
     }

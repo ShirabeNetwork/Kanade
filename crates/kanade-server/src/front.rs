@@ -323,13 +323,12 @@ impl Front {
     }
 
     fn received(&self, client: SocketAddrV4, server: Ipv4Addr, payload: &[u8]) {
-        if let Some(tag) = payload.last_chunk::<TAG>() {
-            if lock(&self.injected)
+        if let Some(tag) = payload.last_chunk::<TAG>()
+            && lock(&self.injected)
                 .remove(&(client, server, *tag))
                 .is_some()
-            {
-                return;
-            }
+        {
+            return;
         }
         self.counters.received.fetch_add(1, Ordering::Relaxed);
         let client = SocketAddr::V4(client);

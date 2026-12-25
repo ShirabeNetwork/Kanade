@@ -22,6 +22,7 @@ pub mod link;
 #[cfg(target_os = "linux")]
 mod plain;
 mod reach;
+mod render;
 mod serve;
 mod tap;
 mod tunnel;

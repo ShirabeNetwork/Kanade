@@ -301,7 +301,22 @@ def main() -> int:
             record("FAIL", "front.config", "Remove [fallback] and use a separate loopback backend port")
             return emit_and_exit(results, args.json)
         advertised = port
-        record("PASS", "front.config", f"Envoy UDP {port}, Kanade loopback TCP/UDP {listen_raw}")
+        backend = front.get("socket")
+        if backend is not None:
+            try:
+                path = Path(backend)
+                if not path.is_absolute():
+                    raise ValueError("front.socket must be absolute")
+                meta = path.lstat()
+                directory = path.parent.lstat()
+                if not stat.S_ISSOCK(meta.st_mode) or stat.S_IMODE(meta.st_mode) != 0o660:
+                    raise ValueError("expected an active Unix socket with mode 0660")
+                if not stat.S_ISDIR(directory.st_mode) or directory.st_mode & 0o027 or directory.st_uid != meta.st_uid:
+                    raise ValueError("expected a private directory owned by the backend service")
+            except (OSError, ValueError, TypeError) as e:
+                record("FAIL", "front.socket", str(e))
+                return emit_and_exit(results, args.json)
+        record("PASS", "front.config", f"Envoy UDP {port}, Kanade UDP {listen_raw}, H2 {backend or listen_raw}")
     udp_port = args.udp_port or advertised
 
     if bool(cfg.get("allow_private_targets", False)):

@@ -111,17 +111,26 @@ password=$(openssl rand -hex 16)
 umask 077
 cat >server.toml <<EOF
 listen = "127.0.0.1:8443"
-front = { port = 443 }
+front = { port = 443, socket = "$work/backend.sock" }
 allow_private_targets = true
-users = [{ name = "alice", password = "$password" }]
+users = [{ name = "other", password = "unused" }, { name = "alice", password = "$password" }]
 [tls]
 certificate = "fullchain.pem"
 key = "privkey.pem"
 EOF
 RUST_LOG=debug ip netns exec "$ns" "$programs/kanade-server" --config server.toml >server.log 2>&1 &
 
-login=$(printf 'alice:%s' "$password" | base64 -w0)
-sed "s|Basic [A-Za-z0-9+/=]*|Basic $login|; s|/etc/.*crt|ca.pem|" "$examples/envoy-front.yaml" >h3.yaml
+"$programs/kanade-server" --config server.toml --render-envoy "$name" |
+    sed 's|/etc/ssl/certs/ca-certificates.crt|ca.pem|' >h3.yaml
+for _ in $(seq 100); do
+    test -S backend.sock && break
+    sleep 0.1
+done
+test "$(stat -c %a backend.sock)" = 660 || fail "private H2 socket"
+if ip netns exec "$ns" ss -H -ltn 'sport = :8443' | grep -q .; then
+    fail "unexpected cleartext TCP backend"
+fi
+"$envoy" --disable-hot-restart --mode validate -c h3.yaml
 cp "$examples/envoy-front-tcp.yaml" tcp.yaml
 if grep -Eiq 'allow_multiplexed_upstream_half_close|name: *proxy-authorization|Basic [A-Za-z0-9+/=]+' tcp.yaml; then
     fail "the TCP website must have neither the tunnel runtime setting nor logins"
@@ -201,7 +210,8 @@ EOF
     for round in 1 2 3; do
         fetch --proxy socks5h://127.0.0.1:1080 http://127.0.0.1:8081/ | cmp - data ||
             fail "$loss: download $round"
-        got=$(fetch --proxy socks5h://127.0.0.1:1080 --data-binary @data http://127.0.0.1:8081/)
+        got=$(fetch --proxy socks5h://127.0.0.1:1080 --data-binary @data \
+            -w "%{stderr}$loss upload $round: %{speed_upload} bytes/s\\n" http://127.0.0.1:8081/)
         [ "$got" = "$want" ] || fail "$loss: upload $round"
     done
     python3 "$ends" 1080 "$ns" || fail "$loss: ends of tunnels"

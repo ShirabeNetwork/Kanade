@@ -85,7 +85,7 @@ pub struct Server {
     endpoint: Endpoint,
     shared: Arc<Shared>,
     #[cfg(target_os = "linux")]
-    plain: Option<tokio::net::TcpListener>,
+    plain: Option<plain::Listener>,
     tls: Tls,
     congestion: Congestion,
 }
@@ -121,9 +121,9 @@ impl Server {
         )?;
         #[cfg(target_os = "linux")]
         let plain = front
-            .map(|_| plain::listen(config.listen))
+            .map(|f| plain::Listener::bind(config.listen, f.socket.as_deref()))
             .transpose()
-            .with_context(|| format!("cannot listen on {}, TCP", config.listen))?;
+            .context("cannot bind the HTTP/2 backend")?;
         let shared = Shared {
             users: config.credentials()?,
             fallback: config.fallback.address()?,
@@ -135,8 +135,8 @@ impl Server {
             has_front: front.is_some(),
             #[cfg(target_os = "linux")]
             front: match front {
-                Some(front) => watch(front.port)?,
-                None => None,
+                Some(front) if front.recovery => watch(front.port)?,
+                _ => None,
             },
         };
         Ok(Self {
@@ -176,16 +176,20 @@ impl Server {
 
     /// Tunnels from the front.
     #[cfg(target_os = "linux")]
-    async fn http2(&self, listener: &tokio::net::TcpListener) {
+    async fn http2(&self, listener: &plain::Listener) {
         loop {
-            let Ok((tcp, _)) = listener.accept().await else {
+            let Ok(stream) = listener.accept().await else {
                 // Too many open files, for example. That can pass.
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             };
             let shared = Arc::clone(&self.shared);
             tokio::spawn(async move {
-                if let Err(e) = front_connection(shared, tcp).await {
+                let result = match stream {
+                    plain::Accepted::Tcp(tcp) => front_connection(shared, tcp).await,
+                    plain::Accepted::Unix(unix) => front_connection(shared, unix).await,
+                };
+                if let Err(e) = result {
                     tracing::debug!("connection from the front: {e:#}");
                 }
             });
@@ -343,8 +347,11 @@ fn watch(port: u16) -> Result<Option<Arc<Front>>> {
 }
 
 #[cfg(target_os = "linux")]
-async fn front_connection(shared: Arc<Shared>, tcp: tokio::net::TcpStream) -> Result<()> {
-    let mut http = plain::handshake(tcp).await?;
+async fn front_connection(
+    shared: Arc<Shared>,
+    io: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+) -> Result<()> {
+    let mut http = timeout(HANDSHAKE_TIMEOUT, plain::handshake(io)).await??;
     while let Some(request) = http.accept().await {
         let (request, respond) = request?;
         let shared = Arc::clone(&shared);
@@ -450,6 +457,11 @@ impl Shared {
                 Some(upstream) => fallback::forward(upstream, client, request, send, recv).await,
                 None => send.answer(StatusCode::NOT_FOUND).await,
             };
+        }
+        // In front mode, plain CONNECT and recovery control may only use
+        // the HTTP/2 listener. The loopback QUIC endpoint is for UDP alone.
+        if self.has_front && request.protocol.as_deref() != Some(datagram::PROTOCOL) {
+            return send.answer(StatusCode::NOT_FOUND).await;
         }
         if request.is_misplaced_udp() {
             // Envoy announces a body and then forgets to send it.
@@ -723,10 +735,13 @@ impl Shared {
         let mut send;
         let result = match authority {
             pairing::PAIR_AUTHORITY => {
-                let client = value(headers, PEER_HEADER).and_then(|a| a.parse().ok());
+                let client = value(headers, PEER_HEADER).and_then(|a| a.parse::<SocketAddr>().ok());
                 let (Some(front), Some(client)) = (&self.front, client) else {
                     return refuse(StatusCode::NOT_IMPLEMENTED);
                 };
+                if !client.is_ipv4() {
+                    return refuse(StatusCode::NOT_IMPLEMENTED);
+                }
                 let proxy = Proxy::Front(client);
                 let Some(answer) = self.offer(proxy, front.flow(client), user, headers)? else {
                     return refuse(StatusCode::NOT_IMPLEMENTED);

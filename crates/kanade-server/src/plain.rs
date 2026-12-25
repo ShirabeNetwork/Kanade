@@ -4,15 +4,19 @@
 //! larger pieces than QUIC would. That is most of the work a front has to do
 //! for a tunnel.
 
+use std::fs;
 use std::future::poll_fn;
 use std::io;
-use std::net::{SocketAddr, TcpListener as Listener};
+use std::net::SocketAddr;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use h2::server::{Builder, Connection};
 use http::{HeaderMap, Response, StatusCode};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 
 use crate::tunnel::{Sink, Source};
 
@@ -24,17 +28,78 @@ const MAX_STREAMS: u32 = 2048;
 /// Data that waits for the front, per tunnel.
 const SEND_BUFFER: usize = 1 << 20;
 
-pub fn listen(address: SocketAddr) -> Result<TcpListener> {
-    let listener = Listener::bind(address)?;
-    listener.set_nonblocking(true)?;
-    Ok(TcpListener::from_std(listener)?)
+pub enum Listener {
+    Tcp(TcpListener),
+    Unix(UnixListener, SocketFile),
+}
+
+pub enum Accepted {
+    Tcp(TcpStream),
+    Unix(UnixStream),
+}
+
+impl Listener {
+    pub fn bind(address: SocketAddr, socket: Option<&Path>) -> Result<Self> {
+        let Some(path) = socket else {
+            let listener = std::net::TcpListener::bind(address)?;
+            listener.set_nonblocking(true)?;
+            return Ok(Self::Tcp(TcpListener::from_std(listener)?));
+        };
+        let parent = path.parent().context("missing front.socket directory")?;
+        let directory =
+            fs::symlink_metadata(parent).with_context(|| format!("check {}", parent.display()))?;
+        // SAFETY: geteuid has no arguments or preconditions.
+        let uid = unsafe { libc::geteuid() };
+        ensure!(
+            directory.is_dir() && directory.uid() == uid && directory.mode() & 0o027 == 0,
+            "front.socket requires a private directory owned by the service account (mode 0750 or 0700)"
+        );
+        // Never unlink an existing socket, symlink or file on startup.
+        let listener = UnixListener::bind(path)
+            .with_context(|| format!("bind front.socket {}", path.display()))?;
+        let metadata = fs::symlink_metadata(path)?;
+        let file = SocketFile {
+            path: path.into(),
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        };
+        fs::set_permissions(path, fs::Permissions::from_mode(0o660))?;
+        Ok(Self::Unix(listener, file))
+    }
+
+    pub async fn accept(&self) -> io::Result<Accepted> {
+        match self {
+            Self::Tcp(listener) => {
+                let (tcp, _) = listener.accept().await?;
+                tcp.set_nodelay(true)?;
+                Ok(Accepted::Tcp(tcp))
+            }
+            Self::Unix(listener, _file) => Ok(Accepted::Unix(listener.accept().await?.0)),
+        }
+    }
+}
+
+pub struct SocketFile {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+impl Drop for SocketFile {
+    fn drop(&mut self) {
+        if let Ok(meta) = fs::symlink_metadata(&self.path)
+            && meta.file_type().is_socket()
+            && (meta.dev(), meta.ino()) == (self.dev, self.ino)
+        {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 }
 
 /// One connection has the tunnels of many clients, so none of them may end it.
 /// `h2` would do that if some requests were taken back at once, or many over
 /// time: it takes the front for an attacker.
-pub async fn handshake(tcp: TcpStream) -> Result<Connection<TcpStream, Bytes>> {
-    tcp.set_nodelay(true)?;
+pub async fn handshake<T: AsyncRead + AsyncWrite + Unpin>(tcp: T) -> Result<Connection<T, Bytes>> {
     let http = Builder::new()
         .max_concurrent_streams(MAX_STREAMS)
         .initial_window_size(STREAM_WINDOW)
@@ -128,12 +193,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unix_front_is_private_and_never_replaces_files() {
+        let dir = std::env::temp_dir().join(format!("kanade-h2-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("backend.sock");
+        let bind = || Listener::bind("127.0.0.1:0".parse().unwrap(), Some(&path));
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(bind().is_err());
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o750)).unwrap();
+        let listener = bind().unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o660);
+        assert!(bind().is_err());
+        let _client = UnixStream::connect(&path).await.unwrap();
+        assert!(matches!(
+            listener.accept().await.unwrap(),
+            Accepted::Unix(_)
+        ));
+        drop(listener);
+        assert!(!path.exists());
+        let listener = bind().unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, "keep").unwrap();
+        drop(listener);
+        assert!(bind().is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "keep");
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn requests_taken_back_do_not_end_the_connection() {
         const HEADERS: u8 = 1;
         const RESET: u8 = 3;
         const SETTINGS: u8 = 4;
         const END_HEADERS: u8 = 4;
-        let listener = listen("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut front = TcpStream::connect(listener.local_addr().unwrap())
             .await
             .unwrap();

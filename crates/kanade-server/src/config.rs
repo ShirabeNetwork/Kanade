@@ -28,11 +28,20 @@ pub struct Config {
     pub front: Option<Front>,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Front {
     /// The UDP port it listens on.
     pub port: u16,
+    /// If present, replaces the cleartext loopback TCP listener for HTTP/2.
+    pub socket: Option<PathBuf>,
+    /// Try packet recovery when the account has CAP_NET_RAW.
+    #[serde(default = "try_recovery")]
+    pub recovery: bool,
+}
+
+fn try_recovery() -> bool {
+    true
 }
 
 /// PEM files, read at start and again on SIGHUP.
@@ -146,8 +155,19 @@ impl Config {
 
     /// [`front`](Self::front), if there can be one. It reaches this server
     /// without encryption, so only on this machine.
-    pub(crate) fn front(&self) -> Result<Option<Front>> {
-        if let Some(front) = self.front {
+    pub(crate) fn front(&self) -> Result<Option<&Front>> {
+        if let Some(front) = &self.front {
+            if let Some(path) = &front.socket {
+                ensure!(
+                    path.is_absolute()
+                        && path.file_name().is_some()
+                        && path.as_os_str().len() < 108
+                        && path
+                            .to_str()
+                            .is_some_and(|s| !s.chars().any(char::is_control)),
+                    "front.socket must be an absolute Unix socket filename shorter than 108 bytes"
+                );
+            }
             ensure!(cfg!(target_os = "linux"), "`front` works only on Linux");
             ensure!(
                 self.listen.ip().is_loopback(),
@@ -162,7 +182,7 @@ impl Config {
                 "remove `[fallback]` when using `front`: Envoy serves the website directly"
             );
         }
-        Ok(self.front)
+        Ok(self.front.as_ref())
     }
 
     /// What each user sends, in the order of [`users`](Self::users).
@@ -300,7 +320,7 @@ mod tests {
     fn the_front_is_on_this_machine() {
         let front = |listen: &str| {
             let text = format!("listen = \"{listen}\"\nfront = {{ port = 443 }}\n{MINIMAL}");
-            toml::from_str::<Config>(&text).unwrap().front()
+            toml::from_str::<Config>(&text).unwrap().front().map(drop)
         };
         let here = front("127.0.0.1:8443");
         assert_eq!(here.is_ok(), cfg!(target_os = "linux"));
@@ -314,9 +334,21 @@ mod tests {
     fn the_front_owns_the_website_and_a_fixed_public_port() {
         let mut config: Config = toml::from_str(MINIMAL).unwrap();
         config.listen = "127.0.0.1:8443".parse().unwrap();
-        config.front = Some(Front { port: 0 });
+        config.front = Some(Front {
+            port: 0,
+            socket: None,
+            recovery: true,
+        });
         assert!(config.front().is_err());
-        config.front = Some(Front { port: 25443 });
+        config.front = Some(Front {
+            port: 25443,
+            socket: None,
+            recovery: false,
+        });
+        assert!(config.front().is_ok());
+        config.front.as_mut().unwrap().socket = Some("relative.sock".into());
+        assert!(config.front().is_err());
+        config.front.as_mut().unwrap().socket = Some("/run/kanade/h2.sock".into());
         assert!(config.front().is_ok());
         config.fallback.upstream = Some("127.0.0.1:8080".into());
         assert!(config.front().is_err());

@@ -1,3 +1,4 @@
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -17,6 +18,10 @@ struct Args {
     /// server does not mind.
     #[arg(long)]
     check: bool,
+    /// Write the HTTP/3 Envoy configuration, including credentials, to
+    /// redirected stdout. DOMAIN is the certificate DNS name.
+    #[arg(long, value_name = "DOMAIN", conflicts_with_all = ["check", "link"])]
+    render_envoy: Option<String>,
     /// Print a kanade:// link for every user, password included, and exit.
     /// ADDRESS is what clients connect to, HOST[:PORT]; the port is the one
     /// in `listen` unless given.
@@ -36,6 +41,16 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
     let config = Config::load(&args.config)?;
+    if let Some(domain) = &args.render_envoy {
+        anyhow::ensure!(
+            !std::io::stdout().is_terminal(),
+            "redirect the secret YAML to a private file"
+        );
+        std::io::stdout()
+            .lock()
+            .write_all(config.render_envoy(domain)?.as_bytes())?;
+        return Ok(());
+    }
     if let Some(address) = &args.link {
         for link in link::links(&config, address, args.loss.unwrap_or_default())? {
             println!("{link}");
