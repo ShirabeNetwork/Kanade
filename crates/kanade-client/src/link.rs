@@ -1,6 +1,6 @@
 //! `kanade://` links on the command line.
 
-use std::io::{BufRead, Read};
+use std::io::BufRead;
 
 use anyhow::{Context, Result};
 use kanade_proto::target::Host;
