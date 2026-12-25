@@ -92,10 +92,11 @@ impl Flow {
     /// The destination connection ID of a short-header packet, given the
     /// length its owner uses. `None` for a long header.
     pub fn of_packet(datagram: &[u8], len: usize) -> Option<Self> {
-        if datagram.first()? & 0x80 != 0 {
+        let (&first, rest) = datagram.split_first()?;
+        if first & 0x80 != 0 {
             return None;
         }
-        Self::new(datagram.get(1..1 + len)?)
+        Self::new(rest.get(..len)?)
     }
 
     /// Whether a packet starts like one sent to this connection ID.
@@ -214,6 +215,7 @@ mod tests {
         packet[0] = 0xc1;
         assert_eq!(Flow::of_packet(&packet, 8), None, "long header");
         assert_eq!(Flow::of_packet(&[0x40, 1], 8), None, "too short");
+        assert_eq!(Flow::of_packet(&[0x40, 1], usize::MAX), None);
         assert_eq!(Flow::parse(""), None);
         assert_eq!(Flow::parse(&"ab".repeat(21)), None);
     }

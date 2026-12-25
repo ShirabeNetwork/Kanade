@@ -1,5 +1,8 @@
 # kanade technical manual
 
+> [!WARNING]
+> **Upgrade every 0.1.0 server.** Its fallback architecture must be treated as unsafe against active probing. A normal page at one URL says little about how the rest of the server behaves. Version 0.2.0 rebuilds the fallback path and adds the recommended [Envoy front deployment](#envoy-in-front-of-the-server). Existing clients can keep their settings when the public endpoint stays the same.
+
 1. [Overview](#1-overview)
 2. [Running the server](#2-running-the-server)
 3. [libcronet](#3-libcronet)
@@ -12,17 +15,21 @@
 
 ## 1. Overview
 
+The recommended Linux setup puts two stock Envoy processes in front of Kanade. Both serve ordinary requests from the same website. Only the HTTP/3 service routes authenticated tunnels to the loopback backend.
+
 ```text
- application          kanade-client                         kanade-server          target
- ───────────          ─────────────                         ─────────────          ──────
-   SOCKS5   ───────►  libcronet  ═══ HTTP/3 CONNECT ═════►  tunnel   ─ TCP, UDP ──►
-   or a forward       (Chromium's                           fallback ───── HTTP ──► website
-                       network stack)
+web browser ── HTTP/1.1 or HTTP/2 ──► TCP Envoy ──────────► website
+web browser ── HTTP/3 ──────────────► UDP Envoy ──────────► same website
+kanade-client ── HTTP/3 CONNECT ────► UDP Envoy ─┬─ H2 ──► kanade-server ──► TCP target
+                                                └─ H3 ──► kanade-server ──► UDP target
+                                                  loopback
 ```
+
+The HTTP/2 tunnel hop exists only between the HTTP/3 Envoy and the local backend. The client always uses HTTP/3, including for a TCP target. UDP payloads use HTTP/3 datagrams on both hops.
 
 The client does not imitate a browser's HTTP/3. It loads libcronet, which is Chromium's network stack as a library, and asks it for one CONNECT tunnel per TCP connection. TLS, QUIC, congestion control and connection reuse are Chromium's.
 
-The server is an ordinary HTTP/3 server. To a request with a valid user name and password it is a proxy; to anything else it is the website behind it.
+In the [side-by-side layout](#envoy-next-to-the-server), Kanade terminates public HTTP/3 itself and forwards ordinary web requests to the configured fallback. An unauthorized CONNECT can receive an HTTP error in either layout.
 
 The first bytes of a tunnel are padded, because the sizes of a TLS handshake inside another TLS connection are easy to recognize.
 
@@ -63,6 +70,13 @@ The client needs [libcronet](#3-libcronet) in addition. On macOS the files have 
 
 ## 2. Running the server
 
+**Migrating from 0.1.0.** Upgrade the server first. Back up the configuration and select the public listener owner before starting the new binary. The two layouts use different configuration files.
+
+- **Recommended on Linux:** [Envoy in front](#envoy-in-front-of-the-server). Move Kanade to loopback, set `front.port`, and remove `[fallback]`. Configure and validate both Envoy services. Installing a new binary alone leaves the old topology in place.
+- **Kanade on UDP 443:** [Envoy next to the server](#envoy-next-to-the-server). Replace a fallback hostname with a loopback IP and port. A separate private host requires a private link and explicit opt-in. This mode has [observable differences](#what-strangers-see) from an Envoy front.
+
+After the switch, check a known website response on HTTP/1.1, HTTP/2 and HTTP/3 and test a real authenticated tunnel. Keep the same public name and port to reuse existing client links.
+
 ```sh
 kanade-server --config server.toml   # run
 kanade-server --config server.toml --check   # only check the file and certificate, also while a server runs
@@ -96,7 +110,7 @@ Unknown keys are errors. `RUST_LOG=debug` shows why individual requests fail; it
 
 ### Envoy next to the server
 
-For real use, run [Envoy](https://www.envoyproxy.io) on the same machine, next to the server as described here or [in front of it](#envoy-in-front-of-the-server). The server only speaks HTTP/3, over UDP, and to strangers it [looks like Envoy](#what-strangers-see). A site that answers on UDP 443 and not on TCP 443 is unusual, and so is one where another web server answers there.
+In this layout, Kanade owns public UDP 443. It serves HTTP/3 and [approximates Envoy's responses](#what-strangers-see). A site that answers on UDP 443 and not on TCP 443 is unusual, and so is one where another web server answers there.
 
 ```text
 TCP 443 ─────────────────────────────► Envoy ──► website, 127.0.0.1:8081
@@ -617,7 +631,9 @@ The address is that of the target on the way to the server and that of the sende
 
 ## 6. What it protects against, and what not
 
-**Protected.** The content of tunnels, their targets and the credentials are inside TLS 1.3 between Chromium and the server. An observer sees a QUIC connection of Chromium's to the server's name and address. Somebody who probes the server without credentials sees the fallback website behind what looks like [Envoy](#what-strangers-see).
+**Trust boundary.** TLS 1.3 protects tunnel contents, targets and credentials up to the public HTTP/3 endpoint. In the recommended layout that endpoint is Envoy. It can read the credentials and tunnel data. The HTTP/2 hop to the backend is plaintext and must stay on trusted loopback. Keep the HTTP/3 YAML private.
+
+**Active probing.** The 0.1.0 server could be identified even when its fallback returned the expected page. The redesigned website path in 0.2.0 reduces observable differences. With [Envoy in front](#envoy-in-front-of-the-server) the public HTTP stacks are Envoy's own. Site configuration, errors and traffic patterns can still reveal information. Neither layout guarantees indistinguishability.
 
 **Not protected.**
 

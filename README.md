@@ -2,6 +2,11 @@
 
 # kanade
 
+> [!WARNING]
+> **Server upgrade required.** Do not consider the 0.1.0 server safe against active probing. [Upgrade to 0.2.0 or later](https://github.com/ShirabeNetwork/Kanade/releases) and review the deployment. Updating the client alone leaves the old server in place.
+>
+> Version 0.2.0 completely reworks website fallback. On Linux we recommend [putting Envoy in front](skills/kanade/references/dual-envoy.md) for both TCP and UDP 443. This requires a configuration change. Existing clients and links work at the same endpoint. No deployment guarantees that a proxy cannot be identified.
+
 > [!IMPORTANT]
 > **kanade follows two projects, [NaiveProxy](https://github.com/klzgrad/naiveproxy) and [tsubasa](https://github.com/AFK-in-RL/tsubasa), and keeps their copyright notices and licences.**
 >
@@ -110,13 +115,17 @@ The [releases](https://github.com/ShirabeNetwork/Kanade/releases) have the clien
 cargo build --release
 ```
 
-**Server.** Take `server.toml` from the archive or [`examples/`](examples/server.toml), set a certificate and a user, then:
+**Server on Linux.** Follow the [dual Envoy deployment guide](skills/kanade/references/dual-envoy.md). The two public listeners use the same certificate and website.
 
-```sh
-kanade-server --config server.toml
+```text
+TCP 443   Envoy for HTTP/1.1 and HTTP/2 ──► website
+UDP 443   Envoy for HTTP/3 ──┬────────────► same website
+                             └────────────► Kanade on loopback, authenticated tunnels only
 ```
 
-By default the server listens on UDP 443. Run Envoy [next to it](docs/manual.md#envoy-next-to-the-server) for the same website on TCP 443 with [`envoy.yaml`](examples/envoy.yaml). On Linux you can also put Envoy [in front](docs/manual.md#envoy-in-front-of-the-server) and keep Kanade on loopback. The [deployment guide](skills/kanade/references/dual-envoy.md) covers two independent services, binding TCP and UDP 443 with libcap, and testing all three HTTP versions. Start with [`envoy-front.yaml`](examples/envoy-front.yaml) for UDP and [`envoy-front-tcp.yaml`](examples/envoy-front-tcp.yaml) for TCP.
+The server archive includes [the TCP template](examples/envoy-front-tcp.yaml), [the HTTP/3 template](examples/envoy-front.yaml), `dual-envoy.md` and `verify-deployment.py`. Edit the credentials and certificate paths, then check the backend with `kanade-server --config server.toml --check` before starting the services. The client continues to use HTTP/3.
+
+The default [server.toml](examples/server.toml) keeps UDP 443 with Kanade. If you choose this [side-by-side layout](docs/manual.md#envoy-next-to-the-server), use [envoy.yaml](examples/envoy.yaml) on TCP and a loopback fallback address. The two configurations are mutually exclusive.
 
 **Client.** Get a libcronet for your system ([where from](docs/manual.md#3-libcronet)) and put it next to `client.toml`, from the archive or [`examples/`](examples/client.toml). Set your server there, then:
 

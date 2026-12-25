@@ -147,11 +147,19 @@ impl Config {
     /// [`front`](Self::front), if there can be one. It reaches this server
     /// without encryption, so only on this machine.
     pub(crate) fn front(&self) -> Result<Option<Front>> {
-        if self.front.is_some() {
+        if let Some(front) = self.front {
             ensure!(cfg!(target_os = "linux"), "`front` works only on Linux");
             ensure!(
                 self.listen.ip().is_loopback(),
                 "with `front`, `listen` has to be a loopback address, such as \"127.0.0.1:8443\""
+            );
+            ensure!(
+                front.port != 0 && self.listen.port() != 0 && front.port != self.listen.port(),
+                "`front.port` and the loopback `listen` port must be distinct and nonzero"
+            );
+            ensure!(
+                self.fallback.upstream.is_none() && !self.fallback.allow_private,
+                "remove `[fallback]` when using `front`: Envoy serves the website directly"
             );
         }
         Ok(self.front)
@@ -297,6 +305,24 @@ mod tests {
         let here = front("127.0.0.1:8443");
         assert_eq!(here.is_ok(), cfg!(target_os = "linux"));
         assert!(front("[::]:443").is_err());
+        assert!(front("127.0.0.1:443").is_err());
+        assert!(front("127.0.0.1:0").is_err());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_front_owns_the_website_and_a_fixed_public_port() {
+        let mut config: Config = toml::from_str(MINIMAL).unwrap();
+        config.listen = "127.0.0.1:8443".parse().unwrap();
+        config.front = Some(Front { port: 0 });
+        assert!(config.front().is_err());
+        config.front = Some(Front { port: 25443 });
+        assert!(config.front().is_ok());
+        config.fallback.upstream = Some("127.0.0.1:8080".into());
+        assert!(config.front().is_err());
+        config.fallback.upstream = None;
+        config.fallback.allow_private = true;
+        assert!(config.front().is_err());
     }
 
     #[test]
