@@ -27,9 +27,9 @@ pub const CAPSULE_HEADER: &str = "capsule-protocol";
 pub const CAPSULE_VALUE: &str = "?1";
 
 /// Context 0 is a whole UDP payload (RFC 9298, section 5).
-const WHOLE: u8 = 0;
+const WHOLE: u64 = 0;
 /// A part of one. Even numbers are the client's to assign.
-const PART: u8 = 2;
+pub const PART: u8 = 2;
 /// Context, packet number, position.
 const PART_HEADER: usize = 4;
 const LAST: u8 = 0x80;
@@ -119,12 +119,28 @@ impl Payloads {
 }
 
 /// Turns UDP packets into HTTP datagram payloads.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Splitter {
+    /// The context ID of whole packets, encoded.
+    whole: Vec<u8>,
     next: u16,
 }
 
+impl Default for Splitter {
+    fn default() -> Self {
+        Self::new(WHOLE)
+    }
+}
+
 impl Splitter {
+    /// `context`: the ID for whole packets, if they are not plain UDP
+    /// payloads.
+    pub fn new(context: u64) -> Self {
+        let mut whole = Vec::new();
+        put_varint(context, &mut whole);
+        Self { whole, next: 0 }
+    }
+
     /// Prepare packets that were received together. `max` is the largest
     /// payload the connection takes, `parts` whether the other end can put
     /// packets together. Returns how many packets are too large.
@@ -141,8 +157,8 @@ impl Splitter {
         let mut dropped = 0;
         let mut remainders = Vec::new();
         for packet in packets {
-            if packet.len() < max {
-                out.push(&[&[WHOLE], packet]);
+            if self.whole.len() + packet.len() <= max {
+                out.push(&[&self.whole, packet]);
                 continue;
             }
             let room = max.saturating_sub(PART_HEADER);
@@ -178,17 +194,33 @@ struct Incomplete {
 }
 
 /// Turns HTTP datagram payloads back into UDP packets.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Joiner {
+    /// The context ID of whole packets.
+    whole: u64,
     /// Oldest first.
     incomplete: VecDeque<Incomplete>,
 }
 
+impl Default for Joiner {
+    fn default() -> Self {
+        Self::new(WHOLE)
+    }
+}
+
 impl Joiner {
+    /// `context`: as for [`Splitter::new`].
+    pub fn new(context: u64) -> Self {
+        Self {
+            whole: context,
+            incomplete: VecDeque::new(),
+        }
+    }
+
     /// The packet that `payload` is or completes.
     pub fn join<'a>(&mut self, now: Instant, payload: &'a [u8]) -> Option<Cow<'a, [u8]>> {
         let (context, rest) = take_varint(payload)?;
-        if context == u64::from(WHOLE) {
+        if context == self.whole {
             return Some(Cow::Borrowed(rest));
         }
         // Contexts that nobody has agreed on are ignored.

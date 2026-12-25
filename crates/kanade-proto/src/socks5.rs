@@ -78,6 +78,24 @@ pub fn split_packet(packet: &[u8]) -> Option<(&[u8], &[u8])> {
     packet.split_at_checked(packet.len() - r.0.len())
 }
 
+/// Header and payload as a packet of a [bound flow](crate::bound), which has
+/// the same address in the same place. `None`: the target is a name.
+pub fn to_bound(header: &[u8], payload: &[u8]) -> Option<Vec<u8>> {
+    let (version, address) = match header {
+        [_, _, _, 1, address @ ..] => (4, address),
+        [_, _, _, 4, address @ ..] => (6, address),
+        _ => return None,
+    };
+    Some([&[version], address, payload].concat())
+}
+
+/// The other way: a header, except for the address, and what follows it.
+pub fn from_bound(packet: &[u8]) -> Option<([u8; 4], &[u8])> {
+    crate::bound::decode(packet)?;
+    let (version, rest) = packet.split_first()?;
+    Some(([0, 0, 0, if *version == 4 { 1 } else { 4 }], rest))
+}
+
 /// The target in a header from [`split_packet`].
 pub fn packet_target(header: &[u8]) -> Result<Target, Rejected> {
     let mut r = Cursor(header);
@@ -433,6 +451,17 @@ mod tests {
                 assert_eq!(split_packet(&packet), Some((header, payload)));
             }
             assert_eq!(packet_target(header), Ok(target.parse().unwrap()));
+            let bound = to_bound(header, b"hello");
+            assert_eq!(bound.is_none(), header[3] == 3);
+            if let Some(bound) = bound {
+                let (address, payload) = crate::bound::decode(&bound).unwrap();
+                assert_eq!(
+                    (address.to_string().as_str(), payload),
+                    (target, &b"hello"[..])
+                );
+                let (start, rest) = from_bound(&bound).unwrap();
+                assert_eq!([&start, rest].concat(), [header, b"hello"].concat());
+            }
             for len in 0..header.len() {
                 assert_eq!(split_packet(&header[..len]), None);
                 assert!(packet_target(&header[..len]).is_err());

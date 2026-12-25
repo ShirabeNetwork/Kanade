@@ -14,6 +14,8 @@ import time
 
 PACKETS = 1000
 SIZES = [4, 200, 1000, 1400]  # the last does not fit into one datagram
+# As an address and as a name, which take different ways to the server.
+HOSTS = [b"\1\x7f\0\0\1", b"\3\x09127.0.0.1"]
 
 
 def serve(port):
@@ -42,10 +44,11 @@ def share(proxy, target):
     assert reply[:4] == b"\5\0\5\0", reply
     local = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     local.connect(("127.0.0.1", struct.unpack("!H", reply[10:])[0]))
-    header = b"\0\0\0\1\x7f\0\0\1" + struct.pack("!H", target)
 
     def packet(number):
-        size = SIZES[number % len(SIZES)]
+        kind, host = divmod(number, len(HOSTS))
+        header = b"\0\0\0" + HOSTS[host] + struct.pack("!H", target)
+        size = SIZES[kind % len(SIZES)]
         return header + (struct.pack("!I", number) * (size // 4))
 
     back = set()
@@ -62,7 +65,7 @@ def share(proxy, target):
                 continue
             except OSError:
                 continue  # as above
-            number = struct.unpack("!I", data[10:14])[0]
+            number = struct.unpack("!I", data[-4:])[0]
             assert data == packet(number), "a packet changed on the way"
             back.add(number)
 

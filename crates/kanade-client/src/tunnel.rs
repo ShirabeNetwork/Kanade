@@ -6,6 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use kanade_link::random;
 use kanade_proto::basic::Credentials;
+use kanade_proto::bound::{self, Capsule};
 use kanade_proto::datagram;
 use kanade_proto::padding::{self, Padder, Unpadder, Writer};
 use kanade_proto::target::Target;
@@ -46,8 +47,22 @@ pub struct Flow<S, D> {
     pub(crate) datagrams: D,
     /// Whether the server can put packets together.
     pub(crate) parts: bool,
+    /// The context ID of whole packets.
+    pub(crate) context: u64,
     _open: Open,
 }
+
+/// The server has no bound UDP flows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unbound;
+
+impl std::fmt::Display for Unbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the server has no bound UDP flows")
+    }
+}
+
+impl std::error::Error for Unbound {}
 
 #[derive(Debug)]
 struct Open(watch::Sender<usize>);
@@ -131,26 +146,56 @@ impl<T: Transport> Client<T> {
 
     /// A UDP flow to `target`.
     pub async fn open_udp(&self, target: &Target) -> Result<Flow<T::Stream, T::Datagrams>> {
+        self.flow(&datagram::path(target), false).await
+    }
+
+    /// A UDP flow to every target. Each packet starts with an
+    /// [address](bound::encode). The error is [`Unbound`] if this server has
+    /// only the other kind.
+    pub async fn open_bound(&self) -> Result<Flow<T::Stream, T::Datagrams>> {
+        let mut flow = match self.flow(bound::PATH, true).await {
+            // How servers put it that do not know this path.
+            Err(e) if matches!(e.downcast_ref(), Some(Refused(400 | 404 | 501))) => {
+                bail!(Unbound);
+            }
+            result => result?,
+        };
+        // Packets do not wait for the answer. A server that gets one before
+        // this capsule keeps it for a moment.
+        let capsule = Capsule::Assign(bound::CONTEXT, None).to_bytes();
+        flow.stream.write_all(&capsule).await?;
+        flow.stream.flush().await?;
+        Ok(flow)
+    }
+
+    async fn flow(&self, path: &str, bind: bool) -> Result<Flow<T::Stream, T::Datagrams>> {
         let open = Open::new(&self.open);
-        let headers = vec![
+        let mut headers = vec![
             self.authorization(),
             (datagram::CAPSULE_HEADER, datagram::CAPSULE_VALUE.to_owned()),
             (datagram::PARTS_HEADER, datagram::PARTS_VERSION.to_owned()),
         ];
-        let path = datagram::path(target);
+        if bind {
+            headers.push((bound::BIND_HEADER, bound::BIND_VALUE.to_owned()));
+        }
         let answer = self
             .transport
-            .connect_datagrams(datagram::PROTOCOL, &path, headers);
+            .connect_datagrams(datagram::PROTOCOL, path, headers);
         let answer = timeout(OPEN_TIMEOUT, answer).await;
         let (head, stream, datagrams) = answer.context(NO_ANSWER)??;
         if head.status != 200 {
             bail!(Refused(head.status));
         }
         ensure!(datagrams.max_size() > 0, "the server takes no datagrams");
+        ensure!(
+            !bind || head.header(bound::BIND_HEADER) == Some(bound::BIND_VALUE),
+            Unbound
+        );
         Ok(Flow {
             stream,
             datagrams,
             parts: head.header(datagram::PARTS_HEADER) == Some(datagram::PARTS_VERSION),
+            context: if bind { bound::CONTEXT } else { 0 },
             _open: open,
         })
     }

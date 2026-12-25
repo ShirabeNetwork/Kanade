@@ -14,6 +14,7 @@ use h3::client::SendRequest;
 use h3::ext::Protocol;
 use http::{HeaderMap, Method, Request, StatusCode};
 use kanade_client::transport::{self, Head, Headers, Transport};
+use kanade_proto::bound::BIND_HEADER;
 use kanade_proto::datagram::{Payloads, put_varint, take_varint};
 use kanade_server::Server;
 use kanade_server::config::{Config, Congestion, Fallback, Tls, User};
@@ -127,6 +128,8 @@ pub struct H3 {
     endpoint: quinn::Endpoint,
     address: SocketAddr,
     connection: Mutex<Option<Connection>>,
+    /// Pass on requests for bound UDP flows as such.
+    pub bind: bool,
 }
 
 impl H3 {
@@ -150,6 +153,7 @@ impl H3 {
             endpoint,
             address,
             connection: Mutex::new(None),
+            bind: true,
         }
     }
 
@@ -223,8 +227,9 @@ impl Transport for H3 {
         &self,
         protocol: &'static str,
         path: &str,
-        headers: Headers,
+        mut headers: Headers,
     ) -> io::Result<(Head, DuplexStream, FlowDatagrams)> {
+        headers.retain(|(name, _)| self.bind || *name != BIND_HEADER);
         let request = Request::connect(format!("https://{NAME}{path}"))
             .extension(protocol.parse::<Protocol>().ok().unwrap());
         let (head, stream, id) = self.open(request, headers).await?;

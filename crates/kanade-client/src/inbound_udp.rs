@@ -1,5 +1,9 @@
 //! UDP that arrives on this machine: for one target, or with a SOCKS5 header
 //! that names one.
+//!
+//! Packets for addresses go through one [bound](kanade_proto::bound) flow per
+//! local sender, so that all their targets see the same port. A target that is
+//! given as a name gets a flow of its own, because the server resolves it.
 
 use std::collections::HashMap;
 use std::io;
@@ -9,18 +13,19 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use kanade_proto::bound::{Capsule, Capsules};
 use kanade_proto::datagram::{Joiner, Payloads, Splitter};
 use kanade_proto::socks5::{self, Reply};
 use kanade_proto::target::Target;
 use socket2::SockRef;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
 
 use crate::transport::{Datagrams, Transport};
-use crate::tunnel::{Client, Flow};
+use crate::tunnel::{Client, Flow, Unbound};
 
 /// Flows at once. Each is a stream of the proxy connection, of which the
 /// server allows 512, and TCP needs some too.
@@ -36,6 +41,8 @@ const BATCH: usize = 64;
 const SOCKET_BUFFER: usize = 1 << 20;
 /// The largest UDP payload there is.
 const MAX_PACKET: usize = 65_535;
+/// How long to believe that the server has no bound flows.
+const UNBOUND: Duration = Duration::from_secs(600);
 /// RFC 4787 wants at least two minutes for a mapping without traffic.
 const IDLE: Duration = Duration::from_secs(150);
 
@@ -45,6 +52,8 @@ pub struct Flows<T> {
     client: Arc<Client<T>>,
     open: Mutex<HashMap<Key, Entry>>,
     next_port: AtomicU64,
+    /// When the server last said that it has no bound flows.
+    unbound: Arc<Mutex<Option<Instant>>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -52,9 +61,16 @@ struct Key {
     /// The number of the [`Port`].
     port: u64,
     sender: SocketAddr,
-    /// The SOCKS5 header, which is in front of answers too. Empty without
-    /// SOCKS5.
-    header: Vec<u8>,
+    way: Way,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Way {
+    /// A flow for one target. This SOCKS5 header is in front of answers too;
+    /// it is empty without SOCKS5.
+    Target(Vec<u8>),
+    /// A bound flow. Only for SOCKS5.
+    Any,
 }
 
 #[derive(Debug)]
@@ -98,6 +114,7 @@ impl<T: Transport> Flows<T> {
             client,
             open: Mutex::default(),
             next_port: AtomicU64::new(0),
+            unbound: Arc::default(),
         }
     }
 
@@ -107,6 +124,10 @@ impl<T: Transport> Flows<T> {
             number: self.next_port.fetch_add(1, Ordering::Relaxed),
             socket: Arc::new(socket),
         }
+    }
+
+    fn has_bound(&self) -> bool {
+        lock(&self.unbound).is_none_or(|at| at.elapsed() >= UNBOUND)
     }
 }
 
@@ -128,28 +149,36 @@ impl<T: Transport> Port<'_, T> {
         Key {
             port: self.number,
             sender: ([0; 4], 0).into(),
-            header: Vec::new(),
+            way: Way::Target(Vec::new()),
         }
     }
 
     /// Send a packet through the flow for `key`, which opens if there is
     /// none. Packets are lost when that is not possible, as on any path.
-    fn send(&self, key: &Key, packet: &[u8], target: impl FnOnce() -> Option<Target>) {
+    /// `target` is asked only for a new flow that is for one target.
+    fn send(&self, key: &Key, packet: Vec<u8>, target: impl FnOnce() -> Option<Target>) {
         let mut open = lock(&self.flows.open);
         if let Some(entry) = open.get(key).filter(|e| !e.packets.is_closed()) {
-            let _ = entry.packets.try_send(packet.to_vec());
+            let _ = entry.packets.try_send(packet);
             return;
         }
-        let Some(target) = target() else {
-            return;
+        let target = match key.way {
+            Way::Any => None,
+            Way::Target(_) => match target() {
+                Some(target) => Some(target),
+                None => return,
+            },
         };
+        let name = target
+            .as_ref()
+            .map_or("any target".into(), Target::to_string);
         open.remove(key);
         if open.len() >= MAX_FLOWS && !make_room(&mut open) {
-            tracing::debug!("too many UDP flows for one to {target}");
+            tracing::debug!("too many UDP flows for one to {name}");
             return;
         }
         let (packets, waiting) = mpsc::channel(MAX_WAITING);
-        let _ = packets.try_send(packet.to_vec());
+        let _ = packets.try_send(packet);
         let active = Active::new();
         let near = Near {
             packets: waiting,
@@ -158,15 +187,22 @@ impl<T: Transport> Port<'_, T> {
             active: active.clone(),
         };
         let client = Arc::clone(&self.flows.client);
+        let unbound = Arc::clone(&self.flows.unbound);
         let task = tokio::spawn(async move {
             let done = async {
-                let flow = client.open_udp(&target).await?;
+                let flow = match &target {
+                    Some(target) => client.open_udp(target).await?,
+                    None => client.open_bound().await?,
+                };
                 let max = flow.datagrams.max_size();
-                tracing::debug!("{target} over UDP: {max} bytes fit into a datagram");
+                tracing::debug!("UDP to {name}: {max} bytes fit into a datagram");
                 near.run(flow).await
             };
             if let Err(e) = done.await {
-                tracing::warn!("{target} over UDP: {e:#}");
+                if e.is::<Unbound>() {
+                    *lock(&unbound) = Some(Instant::now());
+                }
+                tracing::warn!("UDP to {name}: {e:#}");
             }
         });
         let entry = Entry {
@@ -203,16 +239,17 @@ struct Near {
 
 impl Near {
     /// Carry packets until the server ends the flow or it is quiet for long.
-    async fn run<S: tokio::io::AsyncRead + Unpin, D: Datagrams>(
+    async fn run<S: AsyncRead + AsyncWrite + Unpin, D: Datagrams>(
         mut self,
         mut flow: Flow<S, D>,
     ) -> Result<()> {
         let max = flow.datagrams.max_size();
-        let mut splitter = Splitter::default();
-        let mut joiner = Joiner::default();
+        let mut splitter = Splitter::new(flow.context);
+        let mut joiner = Joiner::new(flow.context);
         let mut batch = Vec::with_capacity(BATCH);
-        let mut answer = self.key.header.clone();
-        let mut capsules = [0; 256];
+        let mut answer = Vec::new();
+        let mut body = [0; 256];
+        let mut capsules = Capsules::default();
         loop {
             let left = IDLE.saturating_sub(self.active.quiet_for());
             tokio::select! {
@@ -239,17 +276,45 @@ impl Near {
                         let Some(packet) = joiner.join(now, payload) else {
                             continue;
                         };
-                        answer.truncate(self.key.header.len());
-                        answer.extend_from_slice(&packet);
+                        answer.clear();
+                        match &self.key.way {
+                            Way::Target(header) => {
+                                answer.extend_from_slice(header);
+                                answer.extend_from_slice(&packet);
+                            }
+                            Way::Any => match socks5::from_bound(&packet) {
+                                Some((header, rest)) => {
+                                    answer.extend_from_slice(&header);
+                                    answer.extend_from_slice(rest);
+                                }
+                                None => continue,
+                            },
+                        }
                         // The sender may have gone.
                         let _ = self.socket.send_to(&answer, self.key.sender).await;
                     }
                     self.active.touch();
                 }
-                // Capsules, which RFC 9297 lets us ignore.
-                read = flow.stream.read(&mut capsules) => {
-                    if read? == 0 {
+                read = flow.stream.read(&mut body) => {
+                    let len = read?;
+                    if len == 0 {
                         return Ok(());
+                    }
+                    // RFC 9297 lets a flow for one target ignore them.
+                    if self.key.way != Way::Any {
+                        continue;
+                    }
+                    for capsule in capsules.read(&body[..len])? {
+                        match capsule {
+                            Capsule::Close(c) if c == flow.context => return Ok(()),
+                            // Every packet may come with its address.
+                            Capsule::Assign(context, _) => {
+                                let no = Capsule::Close(context).to_bytes();
+                                flow.stream.write_all(&no).await?;
+                                flow.stream.flush().await?;
+                            }
+                            Capsule::Ack(_) | Capsule::Close(_) => {}
+                        }
                     }
                 }
                 () = sleep(left) => {
@@ -297,7 +362,7 @@ pub async fn forward<T: Transport>(listener: Listener, target: Target, flows: Ar
     let mut key = port.key();
     receive(&port.socket, |sender, packet| {
         key.sender = sender;
-        port.send(&key, packet, || Some(target.clone()));
+        port.send(&key, packet.to_vec(), || Some(target.clone()));
     })
     .await;
 }
@@ -333,9 +398,13 @@ pub async fn associate<T: Transport>(
             return;
         };
         key.sender = sender;
-        key.header.clear();
-        key.header.extend_from_slice(header);
-        port.send(&key, packet, || socks5::packet_target(header).ok());
+        if let Some(packet) = socks5::to_bound(header, packet).filter(|_| flows.has_bound()) {
+            key.way = Way::Any;
+            port.send(&key, packet, || None);
+        } else {
+            key.way = Way::Target(header.to_vec());
+            port.send(&key, packet.to_vec(), || socks5::packet_target(header).ok());
+        }
     });
     let mut ignored = [0; 256];
     let ended = async {

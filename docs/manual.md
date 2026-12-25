@@ -39,10 +39,10 @@ Downloads depend on the server's congestion control, whatever the client chooses
 
 ### UDP
 
-A UDP flow, that is a local port and a target, is an HTTP/3 request too, but its packets travel in QUIC datagrams next to the streams. QUIC neither sends a lost datagram again nor puts datagrams in order, and neither does kanade: a packet is handed over the moment it arrives, and no packet waits for another. In a stream, every packet behind a lost one would.
+UDP is carried by HTTP/3 requests too, but the packets travel in QUIC datagrams next to the streams. QUIC neither sends a lost datagram again nor puts datagrams in order, and neither does kanade: a packet is handed over the moment it arrives, and no packet waits for another. In a stream, every packet behind a lost one would.
 
 - *Loss.* With `b2on`, UDP loses what the network loses; congestion control only decides when packets leave. With `recovery`, most lost packets are rebuilt a few milliseconds later, but anything above a few Mbit/s is slowed down as uploads are.
-- *Size.* Chromium's QUIC packets have 1250 bytes and stay like that, so 1210 bytes of UDP payload fit into one, or 1190 if the server's address is IPv6. A larger packet, up to four times that, is cut into parts and put together at the other end. Only that packet waits for its parts, half a second at most; if one of them is lost, the packet is. So cut packets get lost about twice as often.
+- *Size.* Chromium's QUIC packets have 1250 bytes and stay like that, so 1210 bytes of UDP payload fit into one, or 1190 if the server's address is IPv6. In [bound flows](#bound-flows) it is 7 bytes less, or 19 for targets with an IPv6 address. A larger packet, up to four times that, is cut into parts and put together at the other end. Only that packet waits for its parts, half a second at most; if one of them is lost, the packet is. So cut packets get lost about twice as often.
 - *Congestion.* When the connection cannot keep up, packets are dropped after about one round trip, not queued.
 
 **Browsers.** The HTTP/3 of a website fits through, but every full packet a browser sends is cut in two, and a second congestion control runs inside the first. In [the measurements](#udp-1) TCP through the same tunnel was faster in every case. Whatever sends a browser's traffic here should therefore block UDP port 443, so that the browser uses TCP. Browsers that use this client as their SOCKS5 proxy do that by themselves: none of them sends UDP over SOCKS5 today.
@@ -72,7 +72,7 @@ Unknown keys are errors. `RUST_LOG=debug` shows why individual requests fail; it
 
 **TCP 443.** The server only speaks HTTP/3, over UDP. A site that answers on UDP 443 and not on TCP 443 is unusual. Run a normal web server for the same name on TCP 443, let it send `Alt-Svc: h3=":443"; ma=86400`, and use the same content as the fallback.
 
-**UDP.** Every flow has a socket of its own, connected to its target, which receives nothing from anybody else. A flow ends with its request or after three minutes without a packet. Raise the limit on open files (`LimitNOFILE` in systemd) for many users.
+**UDP.** Every flow has sockets of its own. A flow for one target receives nothing from anybody else. A [bound flow](#bound-flows) has a port for IPv4 and one for IPv6, through which the client reaches all targets and anybody reaches the client; `allow_private_targets` is checked for every packet it sends. A flow ends with its request or after three minutes without a packet. Raise the limit on open files (`LimitNOFILE` in systemd) for many users.
 
 **Fallback.** Requests go to `fallback.upstream` with the original path, headers and body, plus `X-Forwarded-For` and `X-Forwarded-Proto: https`. Connection-specific headers are removed. A CONNECT request without valid credentials gets a 405, as from a web server that does not know the method.
 
@@ -127,7 +127,9 @@ kanade-client --from-uri --print-config < link.txt         # print the two secti
 
 SOCKS5 supports CONNECT and UDP ASSOCIATE, not BIND. Applications should send names, not addresses (`socks5h` in curl), or their DNS requests leave the tunnel. The SOCKS5 reply is sent after the server has connected to the target, so failures are reported as such, at the cost of one round trip.
 
-**UDP over SOCKS5.** An association has a port of its own on the address that the application connected to, and takes packets only from the application's address, and only from the port it announced if it did. It ends with its TCP connection. Fragments (`FRAG` other than 0) are dropped. An answer has the target as the application wrote it, also if that is a name. Answers come only from targets that the application has sent something to, address and port: to peers, this is a symmetric NAT.
+**UDP over SOCKS5.** An association has a port of its own on the address that the application connected to, and takes packets only from the application's address, and only from the port it announced if it did. It ends with its TCP connection. Fragments (`FRAG` other than 0) are dropped. An answer has the target as the application wrote it, also if that is a name.
+
+Packets for addresses, IPv4 and IPv6, leave the server from the same port as long as the application sends them from the same port, and whatever arrives there goes back to the application, from whomever it is. To peers this is a full-cone NAT, so games, calls and other programs that connect to each other directly can do so, unless the server is behind a NAT or a firewall of its own. Each target that is given as a name has another port, on which only it can answer. A server that does not have [bound flows](#bound-flows) gets one flow per target for addresses as well.
 
 At most 256 flows are open at once, of all applications together, because the server allows 512 requests per connection and TCP needs some of them. When there are more, the one that has been quiet for the longest makes room if that is at least two seconds. A flow without packets ends after two and a half minutes.
 
@@ -135,7 +137,7 @@ A listener without a login on an address other than loopback lets the whole netw
 
 ## 5. Protocol
 
-Version 1. `kanade-proto` implements all of it without I/O. [UDP](#57-udp) is optional.
+Version 1. `kanade-proto` implements all of it without I/O. [UDP](#58-udp) is optional.
 
 ### 5.1 Tunnels
 
@@ -416,7 +418,7 @@ invalid   kanade://alice:secret@proxy.example.org#%zz
 
 The tests in `crates/kanade-proto` read this block.
 
-### 5.7 UDP
+### 5.8 UDP
 
 A flow is an extended CONNECT request (RFC 9220) as in RFC 9298, "Proxying UDP in HTTP":
 
@@ -429,7 +431,7 @@ A flow is an extended CONNECT request (RFC 9220) as in RFC 9298, "Proxying UDP i
 | `capsule-protocol` | `?1` |
 | `kanade-udp-parts` | `1`: the client can put packets together |
 
-A 200 response opens the flow. `kanade-udp-parts: 1` in it says that the server can put packets together too; only then may either end send parts. Without the header this is plain RFC 9298, and either end works with other software that uses this path. Both ends ignore the capsules in the body. The end of the body is the end of the flow.
+A 200 response opens the flow. `kanade-udp-parts: 1` in it says that the server can put packets together too; only then may either end send parts. Without the header this is plain RFC 9298, and either end works with other software that uses this path. Both ends ignore the capsules in the body, except in [bound flows](#bound-flows). The end of the body is the end of the flow.
 
 The server announces `SETTINGS_ENABLE_CONNECT_PROTOCOL` and `SETTINGS_H3_DATAGRAM`; a server that does not has no UDP. A request without valid credentials gets the same 405 as any other CONNECT, one with another protocol or path a 400, and one for a target that is not allowed or cannot be resolved a 502.
 
@@ -452,6 +454,39 @@ An HTTP datagram (RFC 9297) of a flow starts with a context ID:
  02 0005 81 dd ee
 ```
 
+#### Bound flows
+
+One flow for many targets, all of which see the same address and port of the server's. This is the subset of [draft-ietf-masque-connect-udp-listen-16](https://datatracker.ietf.org/doc/html/draft-ietf-masque-connect-udp-listen-16) without compression.
+
+The request is the one above with `:path` `/.well-known/masque/udp/%2A/%2A/` and `connect-udp-bind: ?1`. The 200 response has `connect-udp-bind: ?1` as well, and `proxy-public-address` with the addresses of the sockets as the server knows them, such as `"192.0.2.1:4433", "[2001:db8::1]:4434"`. The client takes a 400, 404 or 501, or a 200 without that header, to mean that the server has only flows with one target.
+
+What a context ID means is agreed in capsules (RFC 9297) in the bodies of the request and the response:
+
+```text
+ COMPRESSION_ASSIGN:  11 | length | context ID | IP version | IP address | port (u16)
+ COMPRESSION_ACK:     12 | length | context ID
+ COMPRESSION_CLOSE:   13 | length | context ID
+```
+
+- The client sends an assignment for context ID 4 with IP version 0 and no address or port: datagrams with this context carry an address each. It does not wait for the answer. The server accepts any even number and keeps up to 32 datagrams that come before the capsule.
+- Either end answers an assignment with an address, which is what the draft calls compression, with COMPRESSION_CLOSE.
+- A second assignment without an address, an acknowledgement of nothing and a malformed capsule end the flow. Capsules of other types are skipped.
+
+```text
+ whole packet:  04 | address | UDP payload
+ part:          02 | packet number (u16) | position (u8) | bytes
+ address:       IP version (u8, 4 or 6) | IP address | port (u16)
+```
+
+The address is that of the target on the way to the server and that of the sender on the way back. Parts are put together to address and payload. The server drops packets for targets that are not allowed.
+
+*Example.* The capsule, and a packet with the payload `aa bb` for 192.0.2.1, port 53:
+
+```text
+ 11 02 04 00
+ 04 04 c0000201 0035 aa bb
+```
+
 ## 6. What it protects against, and what not
 
 **Protected.** The content of tunnels, their targets and the credentials are inside TLS 1.3 between Chromium and the server. An observer sees a QUIC connection of Chromium's to the server's name and address. Somebody who probes the server without credentials sees the fallback website.
@@ -460,6 +495,7 @@ An HTTP datagram (RFC 9297) of a flow starts with a context ID:
 
 - *The server's name.* It is in the TLS handshake in the clear unless the domain uses Encrypted Client Hello.
 - *Traffic analysis.* Padding covers the first eight frames, not the volume or timing of a whole connection.
+- *The port of a bound UDP flow.* Whoever finds it can send packets to the application behind it, as with any NAT that lets peers connect. The application has to know its peers itself.
 - *The sizes of UDP packets.* They are not padded. A call looks like a call from outside.
 - *The server's own fingerprint.* The server's QUIC and HTTP/3 are quinn's and h3's, not those of a common web server, and the 405 for CONNECT may differ from that of the website behind it. It announces extended CONNECT and HTTP datagrams to everybody, which few websites do. Somebody who looks for this server in particular can find signs of it.
 - *`recovery` mode.* Two connections with correlated traffic to the same server are not what a browser does. The mode also relays QUIC over the loopback interface, where any local process can send packets to the server from your address. It cannot read or forge the connection.
