@@ -10,7 +10,7 @@ use super::wire::{self, Direction, LENGTH_PREFIX, MAX_SOURCES, Report, Tag};
 use super::{Entropy, Stats};
 
 /// A generation closes this long after its first datagram, full or not.
-const FLUSH: Duration = Duration::from_millis(8);
+pub(super) const FLUSH: Duration = Duration::from_millis(8);
 /// A repair still queued after this long would arrive after QUIC's own
 /// retransmission, so it is dropped.
 const REPAIR_LIFETIME: Duration = Duration::from_millis(20);
@@ -139,6 +139,7 @@ impl Sender {
     fn close_generation(&mut self, now: Instant, entropy: Entropy<'_>, stats: &mut Stats) {
         self.opened = None;
         let sources = self.datagrams.len();
+        let sparse = sources < MAX_SOURCES;
         let Some(longest) = self.datagrams.iter().map(Vec::len).max() else {
             return;
         };
@@ -157,7 +158,7 @@ impl Sender {
         );
         push_bounded(&mut self.generations, now, record, stats);
 
-        for _ in 0..self.rate.repairs_for(sources) {
+        for _ in 0..self.rate.repairs_for(sources, sparse) {
             let mut coefficients = [0; MAX_SOURCES];
             entropy(&mut coefficients[..sources]);
             if coefficients == [0; MAX_SOURCES] {
