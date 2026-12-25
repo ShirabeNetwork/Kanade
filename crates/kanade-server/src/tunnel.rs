@@ -22,9 +22,9 @@ pub type RecvStream = RequestStream<h3_quinn::RecvStream, Bytes>;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_SIZE: usize = 64 * 1024;
 
-/// Open the TCP side. Private targets are refused after name resolution,
-/// on the very addresses that are then used.
-pub async fn connect(target: &Target, allow_private: bool) -> Result<TcpStream> {
+/// The addresses of a target, at least one. Private ones are refused after
+/// name resolution, on the very addresses that are then used.
+pub async fn addresses(target: &Target, allow_private: bool) -> Result<Vec<SocketAddr>> {
     let addresses: Vec<SocketAddr> = match &target.host {
         Host::Ip(ip) => vec![(*ip, target.port).into()],
         Host::Name(name) => tokio::net::lookup_host((name.as_str(), target.port))
@@ -37,6 +37,12 @@ pub async fn connect(target: &Target, allow_private: bool) -> Result<TcpStream> 
         .filter(|a| allow_private || is_public(a.ip()))
         .collect();
     ensure!(!allowed.is_empty(), "no address this server may connect to");
+    Ok(allowed)
+}
+
+/// Open the TCP side.
+pub async fn connect(target: &Target, allow_private: bool) -> Result<TcpStream> {
+    let allowed = addresses(target, allow_private).await?;
     let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(&allowed[..]))
         .await
         .context("timed out")??;

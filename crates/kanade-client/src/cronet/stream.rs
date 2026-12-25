@@ -1,6 +1,8 @@
 //! One bidirectional stream as `AsyncRead` and `AsyncWrite`.
 
+use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::future::poll_fn;
 use std::io;
 use std::ops::Range;
 use std::pin::Pin;
@@ -8,11 +10,18 @@ use std::ptr::{self, NonNull};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker, ready};
 
+use kanade_proto::datagram::Payloads;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::oneshot;
 
 use super::{Engine, ffi, net_error};
-use crate::transport::{Head, Headers};
+use crate::transport::{self, Head, Headers};
+
+/// Received datagrams that nobody has picked up yet, in bytes. Reading them
+/// takes microseconds, so this is for moments when the system is busy.
+const MAX_WAITING: usize = 1 << 20;
+/// Batches of datagrams that Cronet's thread has not taken over yet.
+const MAX_SENDING: usize = 64;
 
 const BUFFER: usize = 64 * 1024;
 /// `REQUEST_PRIORITY_MEDIUM`, what a page's own requests use.
@@ -29,6 +38,12 @@ static CALLBACKS: ffi::Callbacks = ffi::Callbacks {
     on_canceled,
 };
 
+static DATAGRAM_CALLBACKS: ffi::DatagramCallbacks = ffi::DatagramCallbacks {
+    on_datagrams_ready,
+    on_datagram_received,
+    on_datagrams_sent,
+};
+
 /// Cancelled when dropped.
 #[derive(Debug)]
 pub struct Stream {
@@ -39,6 +54,7 @@ pub struct Stream {
 #[derive(Debug)]
 struct Shared {
     api: ffi::Api,
+    datagrams: Option<ffi::Datagrams>,
     state: Mutex<State>,
 }
 
@@ -55,6 +71,18 @@ struct State {
     write_buffer: Buffer,
     reader: Option<Waker>,
     writer: Option<Waker>,
+    datagrams: DatagramState,
+}
+
+#[derive(Debug, Default)]
+struct DatagramState {
+    /// The largest payload; 0 until the connection is there.
+    max: usize,
+    received: Payloads,
+    /// Batches that Cronet still reads from, oldest first. Nobody else
+    /// touches them.
+    sending: VecDeque<Vec<u8>>,
+    reader: Option<Waker>,
 }
 
 // SAFETY: Cronet's functions may be called on any thread; the buffers follow
@@ -157,14 +185,16 @@ fn wake(waker: &mut Option<Waker>) {
 }
 
 impl Stream {
+    /// `kind`: the header that tells Cronet which sort of CONNECT this is.
     pub(super) async fn connect(
         engine: &Engine,
-        authority: &str,
+        path: &str,
+        kind: (&'static str, &str),
         headers: Headers,
     ) -> io::Result<(Head, Self)> {
         let (sender, head) = oneshot::channel();
         // Dropping this, also when nobody awaits it any longer, cancels.
-        let stream = Self::start(engine, authority, headers, sender)?;
+        let stream = Self::start(engine, path, kind, headers, sender)?;
         let head = head
             .await
             .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))??;
@@ -173,16 +203,15 @@ impl Stream {
 
     fn start(
         engine: &Engine,
-        authority: &str,
+        path: &str,
+        (kind, value): (&'static str, &str),
         headers: Headers,
         head: oneshot::Sender<io::Result<Head>>,
     ) -> io::Result<Self> {
-        // naiveproxy's extensions: the authority of a CONNECT request, and
-        // no protocol but HTTP/3 whatever happened before.
-        let control = [
-            ("-connect-authority", authority.to_owned()),
-            ("-force-quic", "true".to_owned()),
-        ];
+        let url = CString::new(format!("{}{path}", engine.url))?;
+        // Extensions of the forks: what to connect to, and no protocol but
+        // HTTP/3 whatever happened before.
+        let control = [(kind, value.to_owned()), ("-force-quic", "true".to_owned())];
         let strings = control
             .into_iter()
             .chain(headers)
@@ -204,6 +233,7 @@ impl Stream {
         let api = engine.api;
         let shared = Arc::new(Shared {
             api,
+            datagrams: engine.datagrams,
             state: Mutex::new(State {
                 stream: ptr::null_mut(),
                 head: Some(head),
@@ -214,6 +244,7 @@ impl Stream {
                 write_buffer: Buffer::new(),
                 reader: None,
                 writer: None,
+                datagrams: DatagramState::default(),
             }),
         });
         // Callbacks wait for the lock until the stream is stored.
@@ -228,11 +259,15 @@ impl Stream {
                 &CALLBACKS,
             )
         };
+        if let Some(datagrams) = engine.datagrams {
+            // SAFETY: the stream has not started. The callbacks live for ever.
+            unsafe { (datagrams.set_callbacks)(stream, &DATAGRAM_CALLBACKS) };
+        }
         // SAFETY: the stream was just created; Cronet copies the strings.
         let result = unsafe {
             (api.stream_start)(
                 stream,
-                engine.url.as_ptr(),
+                url.as_ptr(),
                 PRIORITY,
                 c"CONNECT".as_ptr(),
                 &array,
@@ -253,6 +288,61 @@ impl Stream {
         state.stream = stream;
         drop(state);
         Ok(Self { shared })
+    }
+}
+
+impl Stream {
+    /// The datagrams of this request.
+    pub(super) fn datagrams(&self) -> Datagrams {
+        Datagrams {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+}
+
+/// They end with the [`Stream`].
+#[derive(Debug)]
+pub struct Datagrams {
+    shared: Arc<Shared>,
+}
+
+impl transport::Datagrams for Datagrams {
+    fn max_size(&self) -> usize {
+        self.shared.lock().datagrams.max
+    }
+
+    fn send(&self, payloads: Payloads) {
+        let Payloads { data, sizes } = payloads;
+        let sizes: Vec<_> = sizes.into_iter().map(|size| size as c_int).collect();
+        let mut state = self.shared.lock();
+        let room = state.datagrams.sending.len() < MAX_SENDING;
+        let Some(api) = self.shared.datagrams.filter(|_| room && !sizes.is_empty()) else {
+            return;
+        };
+        if state.stream.is_null() {
+            return;
+        }
+        let (stream, count) = (state.stream, sizes.len() as c_int);
+        // SAFETY: the stream is alive. Moving the vector into the queue does
+        // not move its contents, which stay there untouched until Cronet is
+        // done with them. It copies the sizes.
+        unsafe { (api.send)(stream, data.as_ptr().cast(), sizes.as_ptr(), count) };
+        state.datagrams.sending.push_back(data);
+    }
+
+    async fn receive(&self) -> Option<Payloads> {
+        poll_fn(|cx| {
+            let mut state = self.shared.lock();
+            if !state.datagrams.received.is_empty() {
+                return Poll::Ready(Some(std::mem::take(&mut state.datagrams.received)));
+            }
+            if state.stream.is_null() {
+                return Poll::Ready(None);
+            }
+            state.datagrams.reader = Some(cx.waker().clone());
+            Poll::Pending
+        })
+        .await
     }
 }
 
@@ -438,6 +528,46 @@ unsafe extern "C" fn on_write_completed(stream: *mut ffi::Stream, _: *const c_ch
     wake(&mut state.writer);
 }
 
+unsafe extern "C" fn on_datagrams_ready(stream: *mut ffi::Stream, max: c_int) {
+    // SAFETY: called by Cronet before the last callback.
+    let shared = unsafe { shared(stream) };
+    shared.lock().datagrams.max = usize::try_from(max).unwrap_or(0);
+}
+
+unsafe extern "C" fn on_datagram_received(
+    stream: *mut ffi::Stream,
+    data: *const c_char,
+    len: c_int,
+) {
+    // SAFETY: called by Cronet before the last callback, with memory that is
+    // valid during the call.
+    let (shared, payload) = unsafe {
+        let payload = match usize::try_from(len) {
+            Ok(len @ 1..) => std::slice::from_raw_parts(data.cast::<u8>(), len),
+            _ => &[],
+        };
+        (shared(stream), payload)
+    };
+    let mut state = shared.lock();
+    let datagrams = &mut state.datagrams;
+    let waiting = datagrams.received.data.len() + datagrams.received.sizes.len();
+    if waiting + payload.len() < MAX_WAITING {
+        datagrams.received.push(&[payload]);
+        wake(&mut datagrams.reader);
+    }
+}
+
+unsafe extern "C" fn on_datagrams_sent(stream: *mut ffi::Stream, _: *const c_char, dropped: c_int) {
+    // SAFETY: called by Cronet before the last callback.
+    let shared = unsafe { shared(stream) };
+    let mut state = shared.lock();
+    // They come back in the order they went.
+    state.datagrams.sending.pop_front();
+    if dropped > 0 {
+        tracing::debug!("{dropped} datagrams do not fit");
+    }
+}
+
 unsafe extern "C" fn on_succeeded(stream: *mut ffi::Stream) {
     // SAFETY: this is the last callback.
     unsafe { finish(stream, None) };
@@ -475,4 +605,5 @@ unsafe fn finish(stream: *mut ffi::Stream, failure: Option<c_int>) {
     }
     wake(&mut state.reader);
     wake(&mut state.writer);
+    wake(&mut state.datagrams.reader);
 }

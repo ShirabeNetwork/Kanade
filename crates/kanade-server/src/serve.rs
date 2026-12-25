@@ -7,13 +7,14 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use bytes::{Buf, Bytes};
 use h3::error::Code;
+use h3::ext::Protocol;
 use http::header::{HeaderMap, HeaderValue, PROXY_AUTHORIZATION};
 use http::{Method, Request, Response, StatusCode};
 use kanade_link::{Link, random};
 use kanade_proto::basic::Credentials;
 use kanade_proto::pairing::{self, Token, Tokens};
 use kanade_proto::recovery::Role;
-use kanade_proto::{padding, target::Target};
+use kanade_proto::{datagram, padding, target::Target};
 use quinn::congestion::{BbrConfig, ControllerFactory, CubicConfig};
 use quinn::crypto::rustls::QuicServerConfig;
 use quinn::{
@@ -27,6 +28,7 @@ use crate::config::{Config, Congestion, Tls};
 use crate::fallback;
 use crate::tap::{ConnectionIds, Tap};
 use crate::tunnel::{self, RecvStream, SendStream};
+use crate::udp::{self, Flows};
 
 /// Tunnels per connection. A client opens one connection for all of them.
 const MAX_STREAMS: u32 = 512;
@@ -34,6 +36,9 @@ const MAX_STREAMS: u32 = 512;
 /// 1.3 Gbit/s.
 const STREAM_WINDOW: u32 = 8 << 20;
 const CONNECTION_WINDOW: u32 = 32 << 20;
+/// Datagrams that congestion control holds back. When there are more, the
+/// oldest are dropped: what is late is worth less than what is not.
+const DATAGRAM_BUFFER: usize = 256 << 10;
 const IDLE_TIMEOUT_MS: u32 = 60_000;
 const SOCKET_BUFFER: usize = 4 << 20;
 /// How often a recovery channel checks that its connection's client has not
@@ -164,6 +169,7 @@ fn server_config(tls: &Tls, congestion: Congestion) -> Result<quinn::ServerConfi
         .stream_receive_window(STREAM_WINDOW.into())
         .receive_window(CONNECTION_WINDOW.into())
         .send_window(CONNECTION_WINDOW.into())
+        .datagram_send_buffer_size(DATAGRAM_BUFFER)
         .max_idle_timeout(Some(IdleTimeout::from(VarInt::from_u32(IDLE_TIMEOUT_MS))))
         .congestion_controller_factory(match congestion {
             Congestion::Bbr => {
@@ -179,16 +185,26 @@ fn server_config(tls: &Tls, congestion: Congestion) -> Result<quinn::ServerConfi
 async fn connection(shared: Arc<Shared>, incoming: quinn::Incoming) -> Result<()> {
     let quic = incoming.await?;
     let mut http = h3::server::builder()
+        .enable_extended_connect(true)
+        .enable_datagram(true)
         .build::<_, Bytes>(h3_quinn::Connection::new(quic.clone()))
         .await?;
+    let flows = Arc::new(Flows::default());
+    tokio::spawn({
+        let (flows, quic) = (Arc::clone(&flows), quic.clone());
+        async move { flows.forward(&quic).await }
+    });
     while let Some(resolver) = http.accept().await? {
         let shared = Arc::clone(&shared);
+        let flows = Arc::clone(&flows);
         let quic = quic.clone();
         tokio::spawn(async move {
             let done = async {
                 let (request, stream) = resolver.resolve_request().await?;
                 let (mut send, recv) = stream.split();
-                let result = shared.request(&quic, request, &mut send, recv).await;
+                let result = shared
+                    .request(&quic, &flows, request, &mut send, recv)
+                    .await;
                 if result.is_err() {
                     // Dropping the stream would look like a normal end.
                     send.stop_stream(Code::H3_CONNECT_ERROR);
@@ -224,6 +240,7 @@ impl Shared {
     async fn request(
         &self,
         quic: &quinn::Connection,
+        flows: &Flows,
         request: Request<()>,
         send: &mut SendStream,
         recv: RecvStream,
@@ -240,6 +257,15 @@ impl Shared {
             // What a web server that knows no CONNECT says.
             return fallback::refuse(send, StatusCode::METHOD_NOT_ALLOWED).await;
         };
+        if let Some(protocol) = request.extensions().get::<Protocol>() {
+            let target = datagram::parse_path(request.uri().path());
+            return match target {
+                Some(target) if *protocol == Protocol::CONNECT_UDP => {
+                    self.udp(quic, flows, &target, headers, send, recv).await
+                }
+                _ => fallback::refuse(send, StatusCode::BAD_REQUEST).await,
+            };
+        }
         let authority = request.uri().authority().map_or("", |a| a.as_str());
         match authority {
             pairing::PAIR_AUTHORITY => self.pair(quic, user, headers, send).await,
@@ -281,6 +307,38 @@ impl Shared {
             recv.stop_sending(Code::H3_CONNECT_ERROR);
         }
         result
+    }
+
+    /// A UDP flow. Its packets are datagrams of the connection.
+    async fn udp(
+        &self,
+        quic: &quinn::Connection,
+        flows: &Flows,
+        target: &Target,
+        headers: &HeaderMap,
+        send: &mut SendStream,
+        mut recv: RecvStream,
+    ) -> Result<()> {
+        udp::check(quic)?;
+        let socket = match udp::connect(target, self.allow_private).await {
+            Ok(socket) => socket,
+            Err(e) => {
+                tracing::debug!("{target} over UDP: {e:#}");
+                return fallback::refuse(send, StatusCode::BAD_GATEWAY).await;
+            }
+        };
+        let parts = header(headers, datagram::PARTS_HEADER) == Some(datagram::PARTS_VERSION);
+        let mut response =
+            Response::builder().header(datagram::CAPSULE_HEADER, datagram::CAPSULE_VALUE);
+        if parts {
+            response = response.header(datagram::PARTS_HEADER, datagram::PARTS_VERSION);
+        }
+        let flow = flows.open(send.send_id().index(), socket);
+        send.send_response(response.body(())?).await?;
+        flow.run(quic, &mut recv, parts).await?;
+        recv.stop_sending(Code::H3_NO_ERROR);
+        send.finish().await?;
+        Ok(())
     }
 
     /// Offer recovery for the connection this request came on.

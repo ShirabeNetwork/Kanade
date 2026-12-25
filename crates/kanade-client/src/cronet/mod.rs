@@ -16,13 +16,14 @@ use anyhow::{Context, Result, ensure};
 
 use crate::config::{Loss, Server};
 use crate::transport::{Head, Headers, Transport};
-pub use stream::Stream;
+pub use stream::{Datagrams, Stream};
 
 /// A loaded libcronet. It stays loaded: Cronet cannot be unloaded.
 #[derive(Debug, Clone, Copy)]
 pub struct Library {
     api: ffi::Api,
     roots: Option<ffi::Roots>,
+    datagrams: Option<ffi::Datagrams>,
 }
 
 impl Library {
@@ -38,7 +39,13 @@ impl Library {
             .with_context(|| format!("{} is not a suitable libcronet", path.display()))?;
         // SAFETY: as above.
         let roots = unsafe { ffi::Roots::load(library) }.ok();
-        Ok(Self { api, roots })
+        // SAFETY: as above.
+        let datagrams = unsafe { ffi::Datagrams::load(library) }.ok();
+        Ok(Self {
+            api,
+            roots,
+            datagrams,
+        })
     }
 
     pub fn version(&self) -> String {
@@ -60,7 +67,9 @@ impl Library {
 pub struct Engine {
     api: ffi::Api,
     streams: *mut ffi::Opaque,
-    url: CString,
+    datagrams: Option<ffi::Datagrams>,
+    /// Without a path.
+    url: String,
 }
 
 // SAFETY: the stream engine is only passed back to Cronet, whose functions
@@ -77,7 +86,11 @@ impl Engine {
         loss: Loss,
         connect_to: Option<SocketAddr>,
     ) -> Result<Self> {
-        let Library { api, roots } = library;
+        let Library {
+            api,
+            roots,
+            datagrams,
+        } = library;
         let host = CString::new(server.name.as_str())?;
         let port = i32::from(server.port);
         let options = CString::new(experimental_options(&server.name, loss, connect_to))?;
@@ -124,16 +137,36 @@ impl Engine {
         Ok(Self {
             api,
             streams,
-            url: CString::new(format!("https://{}:{}", server.name, server.port))?,
+            datagrams,
+            url: format!("https://{}:{}", server.name, server.port),
         })
     }
 }
 
 impl Transport for Engine {
     type Stream = Stream;
+    type Datagrams = Datagrams;
 
     async fn connect(&self, authority: &str, headers: Headers) -> io::Result<(Head, Stream)> {
-        Stream::connect(self, authority, headers).await
+        Stream::connect(self, "", ("-connect-authority", authority), headers).await
+    }
+
+    async fn connect_datagrams(
+        &self,
+        protocol: &'static str,
+        path: &str,
+        headers: Headers,
+    ) -> io::Result<(Head, Stream, Datagrams)> {
+        if self.datagrams.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "this libcronet has no datagrams",
+            ));
+        }
+        let kind = ("-connect-protocol", protocol);
+        let (head, stream) = Stream::connect(self, path, kind, headers).await?;
+        let datagrams = stream.datagrams();
+        Ok((head, stream, datagrams))
     }
 }
 
@@ -157,6 +190,10 @@ fn net_error(code: i32) -> io::Error {
     let (kind, name) = match code {
         -3 => (ErrorKind::Interrupted, "ERR_ABORTED"),
         -7 | -118 => (ErrorKind::TimedOut, "timed out"),
+        -322 => (
+            ErrorKind::Unsupported,
+            "the server does not do extended CONNECT",
+        ),
         -100 => (
             ErrorKind::ConnectionReset,
             "the server closed the connection",

@@ -9,11 +9,12 @@
 //! - [`cronet`]: HTTP/3 as Chromium speaks it;
 //! - [`tunnel`]: CONNECT with padding, over any [`transport`];
 //! - [`relay`] and [`recovery`]: the `recovery` loss strategy;
-//! - [`inbound`]: what listens on this machine.
+//! - [`inbound`] and [`inbound_udp`]: what listens on this machine.
 
 pub mod config;
 pub mod cronet;
 pub mod inbound;
+pub mod inbound_udp;
 pub mod link;
 pub mod recovery;
 pub mod relay;
@@ -31,6 +32,7 @@ use tokio::task::JoinSet;
 
 use config::{Config, Loss};
 use cronet::{Engine, Library};
+use inbound_udp::Listener;
 use relay::Relay;
 use tunnel::Client;
 
@@ -51,6 +53,12 @@ pub async fn run(config: Config) -> Result<()> {
             listen(forward.listen).await?,
             inbound::Kind::Forward(forward.target()?),
         ));
+    }
+    let mut sockets = Vec::new();
+    for forward in &config.forward_udp {
+        let socket = Listener::bind(forward.listen)
+            .with_context(|| format!("cannot listen on {}", forward.listen))?;
+        sockets.push((socket, forward.target()?));
     }
 
     let library = Library::open(&config.cronet.library)?;
@@ -84,6 +92,10 @@ pub async fn run(config: Config) -> Result<()> {
     for (listener, kind) in listeners {
         tracing::info!("{} on {}", kind, listener.local_addr()?);
         tasks.spawn(inbound::serve(listener, kind, Arc::clone(&client)));
+    }
+    for (socket, target) in sockets {
+        tracing::info!("UDP forward to {target} on {}", socket.local_addr()?);
+        tasks.spawn(inbound_udp::serve(socket, target, Arc::clone(&client)));
     }
     while let Some(ended) = tasks.join_next().await {
         ended?;
