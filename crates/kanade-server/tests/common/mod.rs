@@ -11,9 +11,11 @@ use std::time::Duration;
 
 use bytes::{Buf, Bytes};
 use h3::client::SendRequest;
+use h3::error::StreamError;
 use h3::ext::Protocol;
 use http::{HeaderMap, Method, Request, StatusCode};
 use kanade_client::transport::{self, Head, Headers, Transport};
+use kanade_proto::basic::Credentials;
 use kanade_proto::bound::BIND_HEADER;
 use kanade_proto::datagram::{Payloads, put_varint, take_varint};
 use kanade_server::Server;
@@ -211,6 +213,22 @@ impl H3 {
         }
         let body = String::from_utf8(body).unwrap();
         (head.status(), head.headers().clone(), body)
+    }
+
+    /// Open a tunnel, say nothing, and listen until it ends.
+    pub async fn listen_to(&self, target: SocketAddr) -> Result<Vec<u8>, StreamError> {
+        let credentials = Credentials::new(USER.0, USER.1).unwrap();
+        let request = Request::connect(target.to_string())
+            .header("proxy-authorization", credentials.as_header())
+            .body(())
+            .unwrap();
+        let mut stream = self.requests().await.send_request(request).await?;
+        assert_eq!(stream.recv_response().await?.status(), StatusCode::OK);
+        let mut heard = Vec::new();
+        while let Some(mut data) = stream.recv_data().await? {
+            heard.extend_from_slice(&data.copy_to_bytes(data.remaining()));
+        }
+        Ok(heard)
     }
 }
 

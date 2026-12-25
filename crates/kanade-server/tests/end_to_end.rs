@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{H3, Running, USER, echo, lossy, server};
+use h3::error::{Code, StreamError};
 use http::{Method, StatusCode};
 use kanade_client::inbound::{self, Kind};
 use kanade_client::inbound_udp::{self, Flows, Listener};
@@ -15,6 +16,7 @@ use kanade_client::relay::{Relay, Upstream};
 use kanade_client::tunnel::{Client, Unbound};
 use kanade_link::Link;
 use kanade_proto::basic::Credentials;
+use socket2::SockRef;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::timeout;
@@ -99,6 +101,39 @@ async fn tunnels() {
         .await
         .unwrap()
         .unwrap();
+}
+
+/// A download that breaks off must not look complete.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reset_is_no_normal_end() {
+    let server = server(None, true);
+    let client = H3::new(&server, server.address);
+    for reset in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap();
+        let serve = async {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            tcp.write_all(b"half of it").await.unwrap();
+            // Let it arrive: a reset throws away what is on the way.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if reset {
+                SockRef::from(&tcp)
+                    .set_linger(Some(Duration::ZERO))
+                    .unwrap();
+            }
+        };
+        let both = async { tokio::join!(client.listen_to(target), serve).0 };
+        let heard = timeout(Duration::from_secs(5), both).await.unwrap();
+        if reset {
+            let code = Code::H3_CONNECT_ERROR;
+            assert!(
+                matches!(heard, Err(StreamError::RemoteTerminate { code: c, .. }) if c == code),
+                "{heard:?}"
+            );
+        } else {
+            assert_eq!(heard.unwrap(), b"half of it");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
