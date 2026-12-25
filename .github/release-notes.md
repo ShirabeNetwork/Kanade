@@ -1,17 +1,22 @@
 ## Kanade 0.3.0
 
-**Server operators should review the [Linux migration guide](https://github.com/ShirabeNetwork/Kanade/blob/v0.3.0/skills/kanade/references/dual-envoy.md) before switching services.** Upgrade every 0.1.0 server. Its website fallback cannot be relied on for protection against active probing. A client upgrade alone leaves the old server in place.
+**Breaking upgrade.** Upgrade the server and all clients together. Regenerate the private HTTP/3 YAML and all share links. Follow the [Linux migration guide](https://github.com/ShirabeNetwork/Kanade/blob/v0.3.0/skills/kanade/references/dual-envoy.md) before switching services. Do not rely on the 0.1.0 fallback for protection against active probing.
+
+### Migration
+
+- Add a top-level `min_version = "0.3.0"` to both TOML files. Use the examples shipped with these binaries. Missing, obsolete and unsupported future revisions are rejected.
+- The new CLI generates links with `min_version=0.3.0`. Every tunnel request and successful response must contain `kanade-version: 0.3.0`. Older peers cannot complete the handshake. Roll back the complete deployment as a unit if necessary.
 
 ### Server
 
-- The Linux example puts two stock Envoy services on the public ports. The website service handles TCP. The HTTP/3 service handles UDP and sends authenticated TCP tunnels over a private Unix socket. UDP flows still use HTTP/3 on loopback. Existing 0.2.0 configurations retain their loopback TCP listener until you set `front.socket`.
+- Only the Linux Envoy front is supported. Use separate TCP and HTTP/3 services. The backend requires a private HTTP/2 Unix socket and loopback UDP for HTTP/3. Public binds, TCP backend listeners and all `[fallback]` settings are rejected.
 - Create the runtime directory and shared group as documented. Run `kanade-server --config server.toml --render-envoy DOMAIN` with stdout redirected to a private file. The output contains credentials. Review the origin, CA and certificate paths, then validate both services before restarting.
 - The example disables privileged recovery. To use IPv4 packet repair, enable `front.recovery` and grant the backend `CAP_NET_RAW`. The client continues to work without repair.
 - Set global and per-user tunnel limits and deny specific target IPs, including addresses translated to the host by a gateway. The public listener uses Envoy’s default QPACK settings, rejects TLS early data and denies unmatched CONNECT requests.
 
 ### Client
 
-- Both modes now use B2ON on the main connection. The experimental `recovery` mode adds a repair connection. The wire protocol and link syntax are unchanged.
+- Use `b2on` (default) or `b2on+recovery`. Every Cronet engine requests B2ON. The old `recovery` value is rejected in TOML, CLI flags and links. Canonical links use `loss=b2on%2Brecovery`.
 - Config-relative library loading uses absolute paths. A share link preserves local CA and IP settings for the same endpoint. Changing the host or port with either override configured requires a separate config.
 - Datagram completions release only the matching accepted buffer. The client checks batch lengths, limits relay allocation and removes sampling bias from initial TCP padding.
 

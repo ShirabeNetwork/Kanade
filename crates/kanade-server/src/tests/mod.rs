@@ -14,6 +14,7 @@ use kanade_client::inbound::{self, Kind};
 use kanade_client::inbound_udp::{self, Flows, Listener};
 use kanade_client::recovery::{self, Status};
 use kanade_client::relay::{Relay, Upstream};
+use kanade_client::transport::Transport;
 use kanade_client::tunnel::{Client, Unbound};
 use kanade_link::Link;
 use kanade_proto::basic::Credentials;
@@ -25,6 +26,38 @@ use tokio::time::timeout;
 fn client(server: &Running, address: SocketAddr) -> Arc<Client<H3>> {
     let credentials = Credentials::new(USER.0, USER.1).unwrap();
     Arc::new(Client::new(H3::new(server, address), credentials))
+}
+
+#[tokio::test]
+async fn credentials_without_the_current_version_cannot_open_a_tunnel() {
+    let server = server(true);
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = target.local_addr().unwrap().to_string();
+    let h3 = H3::new(&server, server.address);
+    let login = Credentials::new(USER.0, USER.1).unwrap();
+    for version in [None, Some("1")] {
+        let mut headers = vec![("proxy-authorization", login.as_header().to_owned())];
+        if let Some(value) = version {
+            headers.push(("kanade-version", value.to_owned()));
+        }
+        let (head, _) = h3.connect(&address, headers.clone()).await.unwrap();
+        assert_eq!(head.status, 404);
+        headers.push(("capsule-protocol", "?1".to_owned()));
+        let (head, _, _) = h3
+            .connect_datagrams(
+                "connect-udp",
+                "/.well-known/masque/udp/127.0.0.1/9000/",
+                headers,
+            )
+            .await
+            .unwrap();
+        assert_eq!(head.status, 404);
+    }
+    assert!(
+        timeout(Duration::from_millis(100), target.accept())
+            .await
+            .is_err()
+    );
 }
 
 async fn listen(kind: Kind, client: &Arc<Client<H3>>) -> SocketAddr {

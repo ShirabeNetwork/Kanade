@@ -18,12 +18,14 @@ server = program("kanade-server")
 client = program("kanade-client")
 
 
-def run(*args, reject=False, stdin=""):
+def run(*args, reject=False, stdin="", reason=None):
     result = subprocess.run(args, input=stdin, capture_output=True, timeout=10, text=True)
     assert (result.returncode != 0) == reject, (args[0], args[-1], result.returncode)
     if reject:
         assert not result.stdout, "rejected command printed output"
         assert result.returncode > 0 and result.stderr, "expected a configuration error"
+        if reason:
+            assert reason in result.stderr, f"expected rejection about {reason}"
     return result.stdout.strip()
 
 
@@ -69,6 +71,20 @@ users = [{{ name = "alice", password = "test" }}]
     for query in ["loss=recovery", "loss=b2on", "min_version=0.3.0&loss=recovery",
                   "min_version=0.2.0&loss=b2on", "min_version=1.0.0&loss=b2on"]:
         run(*read, stdin="kanade://alice:test@proxy.example.org?" + query, reject=True)
+    # An imported link cannot mask an invalid local version or obsolete loss mode.
+    local = f"""{version}
+cronet = {{ library = "missing.so" }}
+socks5 = [{{ listen = "127.0.0.1:1080" }}]
+"""
+    for bad, reason in [(local.replace(version, ""), "min_version"),
+                        (local.replace("0.3.0", "0.2.0"), "min_version"),
+                        (local.replace("0.3.0", "9.0.0"), "min_version"),
+                        (local + '[transport]\nloss = "recovery"\n', "recovery")]:
+        Path("client.toml").write_text(bad)
+        run(client, "--from-uri", stdin=link, reject=True, reason=reason)
+        Path("client.toml").write_text(bad + '\n[server]\nname = "proxy.example.org"\n'
+                                        'username = "alice"\npassword = "test"\n')
+        run(client, reject=True, reason=reason)
     backend = subprocess.Popen([server], stdout=subprocess.DEVNULL)
     try:
         for _ in range(100):

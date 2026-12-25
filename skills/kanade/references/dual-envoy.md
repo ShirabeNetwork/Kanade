@@ -1,6 +1,6 @@
 # Two Envoy services on TCP and UDP 443
 
-Use these instructions on Linux with Kanade 0.3.0 or later. The examples were tested with stock Envoy 1.40.2. Use the two YAML files, server and verifier from the same package or checkout. No Envoy extension or client protocol change is required.
+Use the 0.3.0 Linux server, verifier, clients and both YAML files from the same revision. The examples were tested with stock Envoy 1.40.2. Only the Envoy front layout is supported.
 
 | Public socket | Process and configuration | Upstream |
 | --- | --- | --- |
@@ -47,7 +47,7 @@ sudo getcap /opt/kanade/bin/envoy
 
 Check `sysctl net.ipv4.ip_unprivileged_port_start` in the relevant network namespace. Port numbers at or above that value need no bind capability. Kanade binds only the high loopback port in this layout.
 
-**Optional recovery.** Start with `loss = "b2on"` and no backend capability. For IPv4 `loss = "recovery"`, the backend needs raw socket access in the HTTP/3 Envoy's network namespace. It can observe packets there, so grant this only to a trusted, restricted backend on a suitable host.
+**Optional recovery.** Start with `loss = "b2on"` and no backend capability. For IPv4 `loss = "b2on+recovery"`, the backend needs raw socket access in the HTTP/3 Envoy's network namespace. It can observe packets there, so grant this only to a trusted, restricted backend on a suitable host.
 
 ```sh
 sudo setcap cap_net_raw=ep /opt/kanade/bin/kanade-server
@@ -63,6 +63,7 @@ Keep `prefer_gro: false`. Check `ethtool -k <interface>` and the backend log for
 Make a private working copy of the examples. Install each finished config as 0600, readable by its service account. Keep backups private. Use a unique random password and a username without a colon. An example `/etc/kanade/server.toml` follows. Keep all top-level settings above the first table and remove the entire `[fallback]` table.
 
 ```toml
+min_version = "0.3.0"
 listen = "127.0.0.1:8443"
 front = { port = 443, socket = "/run/kanade/backend.sock", recovery = false }
 max_tunnels = 8192
@@ -101,7 +102,9 @@ The generated configuration uses the shipped website address `127.0.0.1:8081` an
 )
 ```
 
-**Migration from 0.2.0.** Existing `front = { port = 443 }` keeps loopback TCP for H2 and attempts recovery when privileged. To isolate H2, change the backend configuration, unit permissions and generated HTTP/3 YAML together. Never deploy the unrendered template with its sample credentials. Normal website requests reach the origin. Both listeners deny unmatched CONNECT requests. Keep HTTP/2 website upgrades disabled and QUIC early data disabled.
+**Migration from older releases.** Provision a new private Unix socket and the service groups below. A private TCP port no longer works for HTTP/2. Remove `[fallback]` even if it is empty. Set the top-level `min_version = "0.3.0"` in both TOML files and regenerate the secret HTTP/3 YAML and every link. Never install sample credentials. The backend and clients require `kanade-version: 0.3.0` on CONNECT, CONNECT-UDP and both repair requests, including their successful responses.
+
+Use `--loss b2on` or `--loss b2on+recovery` when issuing links. A link includes `min_version=0.3.0`, and a plus is encoded as `%2B`. Old links and `loss=recovery` fail. Test the new clients before cutover. Roll back both endpoints, configuration and links together.
 
 **Limitations.** The private Unix socket authorizes access to H2 through filesystem permissions. UDP still uses authenticated HTTP/3 over loopback. Keep the host and service accounts trusted. Stock [Envoy 1.40.2](https://github.com/envoyproxy/envoy/blob/v1.40.2/api/envoy/config/listener/v3/quic_config.proto) has no `stateless_reset_token_key` listener field. The public connection availability risk remains. An extra YAML field cannot fix it.
 

@@ -3,9 +3,9 @@
 # kanade
 
 > [!WARNING]
-> **Server upgrade required.** Do not consider the 0.1.0 server safe against active probing. [Upgrade to 0.2.0 or later](https://github.com/ShirabeNetwork/Kanade/releases) and review the deployment. Updating the client alone leaves the old server in place.
+> **Breaking change in 0.3.0.** Upgrade both endpoints, replace old configurations and regenerate all links. Do not rely on the 0.1.0 server for protection against active probing.
 >
-> Version 0.2.0 completely reworks website fallback. On Linux we recommend [putting Envoy in front](skills/kanade/references/dual-envoy.md) for both TCP and UDP 443. This requires a configuration change. Existing clients and links work at the same endpoint. No deployment guarantees that a proxy cannot be identified.
+> Only [Envoy in front on Linux](skills/kanade/references/dual-envoy.md) is supported. Both TOML files must start with `min_version = "0.3.0"` before any table. All successful tunnels require the 0.3.0 protocol revision. No deployment guarantees that a proxy cannot be identified.
 
 > [!IMPORTANT]
 > **kanade follows two projects, [NaiveProxy](https://github.com/klzgrad/naiveproxy) and [tsubasa](https://github.com/AFK-in-RL/tsubasa), and keeps their copyright notices and licences.**
@@ -91,7 +91,7 @@
 A proxy protocol that looks like Chromium talking HTTP/3 to a website, because it is Chromium's network stack talking HTTP/3 to a web server. This repository has:
 
 - `kanade-client`, a minimal command line client: SOCKS5 and static port forwards in, for TCP and UDP; HTTP/3 out through libcronet. No routing, no TUN.
-- `kanade-server`, a minimal server: authenticated CONNECT tunnels for TCP and UDP, and a fallback website for everybody else. It loads a certificate; it does not obtain one.
+- `kanade-server`, a Linux backend for authenticated TCP and UDP tunnels behind Envoy.
 - `kanade-proto`, the protocol without any I/O, for other implementations.
 
 UDP travels in QUIC datagrams, so a lost packet does not hold up the ones after it. This is for calls, games and DNS. For websites a browser is better off with TCP, [here is why](docs/manual.md#udp).
@@ -105,7 +105,7 @@ The client offers two loss modes for HTTP/3 uploads.
 | `loss =` | How it works | Cost |
 |---|---|---|
 | `"b2on"` (default) | Chromium's own BBRv2 with an option that tolerates loss | no extra traffic |
-| `"recovery"` | the 0.3.0 client keeps B2ON on the main connection and adds a separate repair channel | experimental, extra traffic and CPU. Measure on your own path |
+| `"b2on+recovery"` | the 0.3.0 client keeps B2ON on the main connection and adds a separate repair channel | experimental, extra traffic and CPU. Measure on your own path |
 
 ## Quick start
 
@@ -125,7 +125,7 @@ UDP 443   Envoy for HTTP/3 ──┬────────────► same
 
 The server archive includes [the TCP template](examples/envoy-front-tcp.yaml), [the HTTP/3 template](examples/envoy-front.yaml), `dual-envoy.md` and `verify-deployment.py`. Set credentials in `server.toml`, generate the secret HTTP/3 file with `--render-envoy DOMAIN` and review certificate and website paths. Check the backend with `kanade-server --config server.toml --check` before starting the services. The client continues to use HTTP/3.
 
-The [Linux example](examples/server.toml) now uses a private Unix socket for HTTP/2 and loopback UDP for HTTP/3. It disables privileged packet recovery by default. Existing configurations retain their previous behavior. Follow the [migration guide](skills/kanade/references/dual-envoy.md) for service accounts, recovery, limits and rollback.
+The [Linux example](examples/server.toml) requires a private Unix socket for HTTP/2 and loopback UDP for HTTP/3. Remove `[fallback]` entirely. IPv4 packet repair is opt-in. Follow the [migration guide](skills/kanade/references/dual-envoy.md) for permissions, limits and rollback.
 
 **Client.** Get a libcronet for your system ([where from](docs/manual.md#3-libcronet)) and put it next to `client.toml`, from the archive or [`examples/`](examples/client.toml). Set your server there, then:
 
@@ -134,9 +134,10 @@ kanade-client --config client.toml
 curl --proxy socks5h://127.0.0.1:1080 https://example.org/
 ```
 
-**Links.** The server can print a `kanade://` link for each user, and the client can take its server from one ([details](docs/manual.md#4-running-the-client)):
+**Links.** Regenerate links with the new server. Versionless links and `loss=recovery` are rejected. Use `--loss b2on+recovery` to request repair. The generated link encodes the plus sign as `%2B`. Keep link files private.
 
 ```sh
+umask 077
 kanade-server --config server.toml --link proxy.example.org > link.txt
 kanade-client --config client.toml --from-uri < link.txt
 ```

@@ -345,6 +345,23 @@ async fn download(
 mod tests {
     use super::*;
 
+    #[test]
+    fn success_requires_one_matching_version() {
+        let mut reply = Head {
+            status: 200,
+            ..Head::default()
+        };
+        assert!(accepted(&reply).is_err());
+        reply.headers.push((version::HEADER.into(), "1".into()));
+        assert!(accepted(&reply).is_err());
+        reply.headers[0].1 = version::WIRE.into();
+        assert!(accepted(&reply).is_ok());
+        reply
+            .headers
+            .push(("Kanade-Version".into(), version::WIRE.into()));
+        assert!(accepted(&reply).is_err());
+    }
+
     /// `early` was read before the tunnel opened, `rest` comes after.
     async fn upload_arrives(early: usize, rest: usize) {
         let (mut app, mut near) = tokio::io::duplex(1 << 20);

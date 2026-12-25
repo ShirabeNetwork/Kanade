@@ -16,7 +16,10 @@ pub fn links(config: &Config, address: &str, loss: Loss) -> Result<Vec<String>> 
         .iter()
         .map(|user| {
             KanadeUri::new(&user.name, &user.password, host.clone(), port, loss)
-                .map(|link| link.to_uri())
+                .map(|mut link| {
+                    link.min_version.clone_from(&config.min_version);
+                    link.to_uri()
+                })
                 .with_context(|| format!("user {:?}", user.name))
         })
         .collect()

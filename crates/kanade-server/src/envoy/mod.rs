@@ -1,11 +1,7 @@
-//! What strangers see of this server is what they would see of Envoy 1.40.
+//! Internal HTTP/3 codec on the loopback link from Envoy.
 //!
-//! Whoever suspects a proxy can ask it questions that no browser asks:
-//! malformed requests, packets of connections that never were. Every HTTP/3
-//! implementation answers those in its own way, and an implementation that
-//! no web server uses stands out. So the answers are Envoy's, with the
-//! configuration in the manual. `scripts/envoy.py` puts the same questions
-//! to both and compares.
+//! The public HTTP/3 endpoint belongs to Envoy. In production this codec
+//! handles only the private CONNECT-UDP hop to the backend.
 //!
 //! Everything here works on bytes, without I/O.
 //!

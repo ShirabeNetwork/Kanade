@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# As interop.sh, with independent TCP and HTTP/3 Envoy processes.
+# End-to-end tests with independent TCP and HTTP/3 Envoy processes.
 #
 #   scripts/front.sh <libcronet.so> <directory of the programs> <envoy> [python]
 #
@@ -44,7 +44,7 @@ fail() {
 cd "$work"
 
 # The server and its target live behind a router that loses packets. They must
-# not get lost on arrival, as in interop.sh: kanade-server would still see them.
+# not be lost at ingress where kanade-server would still see them.
 ip netns add "$ns"
 ip netns add "$net"
 ip link add kan0 type veth peer name net0 netns "$net"
@@ -92,7 +92,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path in ("/hints", "/headers"):
             if ("proxy-authorization" in self.headers or "x-kanade-peer" in self.headers
-                    or self.headers.get("authorization") != "Bearer test-origin"):
+                    or "kanade-version" in self.headers or self.headers.get("authorization") != "Bearer test-origin"):
                 return self.send_error(400)
             if self.path == "/headers":
                 return self.reply(b"ready")
@@ -190,7 +190,7 @@ website() {
 
 website_headers() {
     website "$1" hints "$2" -H 'Authorization: Bearer test-origin' \
-        -H 'Proxy-Authorization: Basic dGVzdDppbnZhbGlk' -H 'X-Kanade-Peer: test'
+        -H 'Proxy-Authorization: Basic dGVzdDppbnZhbGlk' -H 'X-Kanade-Peer: test' -H 'Kanade-Version: 0.3.0'
     grep -Eq '^HTTP/[^ ]+ 103([[:space:]]|$)' headers || fail "missing HTTP/$1 Early Hints"
     website "$1" wait "$2" -H 'Expect: 100-continue' --data upload
     grep -Eq '^HTTP/[^ ]+ 100([[:space:]]|$)' headers || fail "missing HTTP/$1 Continue"

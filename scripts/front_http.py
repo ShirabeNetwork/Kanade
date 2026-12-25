@@ -1,6 +1,7 @@
 """Public HTTP checks for the isolated network and private CA in front.sh."""
 
 import asyncio
+import base64
 import socket
 import ssl
 import sys
@@ -95,15 +96,20 @@ async def website_h3():
     async with connect(ADDRESS, 443, configuration=config, create_protocol=Website) as client:
         assert await client.request(b"GET", b"/") == (b"200", Path("data").read_bytes())
         headers = [(b"authorization", b"Bearer test-origin"),
-                   (b"proxy-authorization", b"Basic dGVzdDppbnZhbGlk"), (b"x-kanade-peer", b"test")]
+                   (b"proxy-authorization", b"Basic dGVzdDppbnZhbGlk"), (b"x-kanade-peer", b"test"),
+                   (b"kanade-version", b"0.3.0")]
         assert await client.request(b"GET", b"/headers", headers) == (b"200", b"ready")
         print("HTTP/3 website: content and header isolation OK")
-        udp = [(b":protocol", b"connect-udp"), (b"capsule-protocol", b"?1")]
-        status, _ = await client.request(b"CONNECT", b"/.well-known/masque/udp/127.0.0.1/9000/", udp)
-        assert status == b"403", status
+    udp = [(b":protocol", b"connect-udp"), (b"capsule-protocol", b"?1")]
+    login = (b"proxy-authorization", b"Basic " + base64.b64encode(b"other:unused"))
+    for extra in [[], [(b"kanade-version", b"0.3.0")], [login], [login, (b"kanade-version", b"1")]]:
+        async with connect(ADDRESS, 443, configuration=config, create_protocol=Website) as client:
+            status, _ = await client.request(b"CONNECT", b"/.well-known/masque/udp/127.0.0.1/9000/",
+                                             udp + extra)
+            assert status == b"403", status
     async with connect(ADDRESS, 443, configuration=config, create_protocol=Website) as client:
         assert await client.request(b"GET", b"/health") == (b"200", b"ready")
-        print("HTTP/3: CONNECT-UDP denied, website still available")
+        print("HTTP/3: CONNECT-UDP denied without both version and credentials, website still available")
 
 
 if __name__ == "__main__":

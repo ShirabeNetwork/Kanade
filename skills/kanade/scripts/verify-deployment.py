@@ -1,19 +1,8 @@
 #!/usr/bin/env python3
-"""Verify the two Envoy front services or the side-by-side deployment.
+"""Verify a Kanade 0.3.0 deployment with separate TCP and HTTP/3 Envoy services.
 
-Checks (strictly against the operator's explicit config and domain; never scans):
-  1. server.toml syntax, file permissions, and fallback address policy
-     (loopback by default; private RFC1918/ULA/CGNAT only with fallback.allow_private = true;
-      public IPs and hostnames are always rejected).
-  2. Optional `kanade-server --config ... --check` validation when the binary is available.
-  3. Front mode checks the backend bind address and front.port. Only side-by-side
-     mode checks the plain HTTP/1.1 endpoint on fallback.upstream.
-  4. Public TCP 443 TLS validity (CA trust chain, hostname SAN match, expiry, leaf cert parity
-     with server.toml `[tls] certificate`), `Alt-Svc` h3 advertisement, and status/header parity
-     against `fallback.upstream`.
-  5. Check HTTP/2 and HTTP/3 when supported by curl. --require-all makes both mandatory.
-
-Stdlib only (Python 3.8+). Never prints passwords or private keys.
+Check the private backend, TLS identity, public website and Alt-Svc. Only use
+the explicitly supplied domain and endpoint. Use --require-all to require H2 and H3.
 """
 
 from __future__ import annotations
@@ -35,12 +24,6 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-
-# What kanade-server accepts with fallback.allow_private = true.
-PRIVATE_NETS = [
-    ipaddress.ip_network(net)
-    for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7")
-]
 
 
 def parse_toml_minimal(text: str) -> Dict[str, Any]:
@@ -114,17 +97,6 @@ def split_host_port(addr: str) -> Tuple[str, int]:
     return host, port
 
 
-def classify_fallback_ip(ip: ipaddress._BaseAddress) -> str:
-    """Return 'loopback', 'private_mesh', or 'public'."""
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
-    if ip.is_loopback:
-        return "loopback"
-    if any(ip in net for net in PRIVATE_NETS):
-        return "private_mesh"
-    return "public"
-
-
 def load_first_cert_der(pem_path: Path) -> bytes:
     pem = pem_path.read_text(encoding="utf-8")
     m = re.search(
@@ -135,20 +107,6 @@ def load_first_cert_der(pem_path: Path) -> bytes:
     if not m:
         raise ValueError(f"no CERTIFICATE PEM block found in {pem_path}")
     return ssl.PEM_cert_to_DER_cert(m.group(0))
-
-
-def http1_get(
-    host: str, port: int, domain: str, path: str, timeout: float
-) -> Tuple[int, Dict[str, str], int]:
-    conn = http.client.HTTPConnection(host, port, timeout=timeout)
-    try:
-        conn.request("GET", path, headers={"Host": domain, "User-Agent": "kanade-verify/1"})
-        resp = conn.getresponse()
-        body = resp.read(65536)
-        headers = {k.lower(): v for k, v in resp.getheaders()}
-        return resp.status, headers, len(body)
-    finally:
-        conn.close()
 
 
 def https_check(
@@ -218,13 +176,13 @@ def curl_features(curl_bin: str) -> List[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Verify kanade-server + Envoy deployment (fallback policy, reachability, TLS/SSL, Alt-Svc, optional H3)."
+        description="Verify kanade-server + Envoy deployment (private Unix socket, reachability, TLS/SSL, Alt-Svc, optional H3)."
     )
     parser.add_argument("--config", required=True, help="Path to kanade server.toml")
     parser.add_argument("--domain", required=True, help="Public domain name in TLS certificate (SNI / Host)")
     parser.add_argument("--connect-ip", help="Override target IP for TCP 443 / UDP H3 checks (keeps SNI = --domain)")
     parser.add_argument("--tcp-port", type=int, default=443, help="Public Envoy TCP HTTPS port (default: 443)")
-    parser.add_argument("--udp-port", type=int, help="Override public HTTP/3 port (defaults to front.port, otherwise listen)")
+    parser.add_argument("--udp-port", type=int, help="Override public HTTP/3 port (defaults to front.port)")
     parser.add_argument("--path", default="/", help="HTTP path to probe (default: /)")
     parser.add_argument("--expect-status", type=int, help="Require a specific final website status, e.g. 200")
     parser.add_argument("--timeout", type=float, default=6.0, help="Per-probe timeout in seconds (default: 6.0)")
@@ -283,7 +241,10 @@ def main() -> int:
         record("FAIL", "config.parse", f"Failed to parse {cfg_path}: {e}")
         return emit_and_exit(results, args.json)
 
-    listen_raw = str(cfg.get("listen", "[::]:443"))
+    if cfg.get("min_version") != "0.3.0":
+        record("FAIL", "config.min_version", 'Use min_version = "0.3.0" with this verifier')
+        return emit_and_exit(results, args.json)
+    listen_raw = str(cfg.get("listen", ""))
     try:
         listen_host, listen_port = split_host_port(listen_raw)
         listen_ip = ipaddress.ip_address(listen_host)
@@ -291,33 +252,31 @@ def main() -> int:
         record("FAIL", "config.listen", str(e))
         return emit_and_exit(results, args.json)
     front = cfg.get("front")
-    advertised = listen_port
-    if front is not None:
-        port = front.get("port") if isinstance(front, dict) else None
-        if type(port) is not int or not 1 <= port <= 65535 or not listen_ip.is_loopback:
-            record("FAIL", "front.config", "Use a loopback listen address and a front.port in 1..65535")
-            return emit_and_exit(results, args.json)
-        if "fallback" in cfg or port == listen_port:
-            record("FAIL", "front.config", "Remove [fallback] and use a separate loopback backend port")
-            return emit_and_exit(results, args.json)
-        advertised = port
-        backend = front.get("socket")
-        if backend is not None:
-            try:
-                path = Path(backend)
-                if not path.is_absolute():
-                    raise ValueError("front.socket must be absolute")
-                meta = path.lstat()
-                directory = path.parent.lstat()
-                if not stat.S_ISSOCK(meta.st_mode) or stat.S_IMODE(meta.st_mode) != 0o660:
-                    raise ValueError("expected an active Unix socket with mode 0660")
-                if not stat.S_ISDIR(directory.st_mode) or directory.st_mode & 0o027 or directory.st_uid != meta.st_uid:
-                    raise ValueError("expected a private directory owned by the backend service")
-            except (OSError, ValueError, TypeError) as e:
-                record("FAIL", "front.socket", str(e))
-                return emit_and_exit(results, args.json)
-        record("PASS", "front.config", f"Envoy UDP {port}, Kanade UDP {listen_raw}, H2 {backend or listen_raw}")
-    udp_port = args.udp_port or advertised
+    port = front.get("port") if isinstance(front, dict) else None
+    if type(port) is not int or not 1 <= port <= 65535 or not listen_ip.is_loopback:
+        record("FAIL", "front.config", "Use a loopback listen address and a front.port in 1..65535")
+        return emit_and_exit(results, args.json)
+    if "fallback" in cfg or port == listen_port or not 1 <= listen_port <= 65535:
+        record("FAIL", "front.config", "Remove [fallback] and use a separate loopback backend port")
+        return emit_and_exit(results, args.json)
+    try:
+        path = Path(front.get("socket", ""))
+        if not path.is_absolute():
+            raise ValueError("front.socket is required and must be absolute")
+        meta = path.lstat()
+        directory = path.parent.lstat()
+        if not stat.S_ISSOCK(meta.st_mode) or stat.S_IMODE(meta.st_mode) != 0o660:
+            raise ValueError("expected a Unix socket with mode 0660")
+        if not stat.S_ISDIR(directory.st_mode) or directory.st_mode & 0o027 or directory.st_uid != meta.st_uid:
+            raise ValueError("expected a private directory owned by the backend service")
+        with socket.socket(socket.AF_UNIX) as control:
+            control.settimeout(args.timeout)
+            control.connect(str(path))
+    except (OSError, ValueError, TypeError) as e:
+        record("FAIL", "front.socket", str(e))
+        return emit_and_exit(results, args.json)
+    record("PASS", "front.config", f"Envoy UDP {port}, Kanade UDP {listen_raw}, H2 {path}")
+    udp_port = args.udp_port or port
 
     if bool(cfg.get("allow_private_targets", False)):
         record(
@@ -328,60 +287,7 @@ def main() -> int:
     else:
         record("PASS", "config.allow_private_targets", "allow_private_targets = false")
 
-    # 3. Validate fallback.upstream policy (loopback default; private mesh with allow_private=true; never public).
-    fb = cfg.get("fallback", {})
-    if not isinstance(fb, dict):
-        record("FAIL", "fallback.policy", "Expected a [fallback] table")
-        return emit_and_exit(results, args.json)
-    fb_upstream = fb.get("upstream")
-    fb_allow_private = bool(fb.get("allow_private", False))
-    fb_host: Optional[str] = None
-    fb_port: Optional[int] = None
-
-    if front is not None:
-        record("SKIP", "fallback.policy", "Front mode routes website requests directly in Envoy")
-    elif not fb_upstream:
-        record(
-            "FAIL",
-            "fallback.policy",
-            "fallback.upstream is not configured; pair with a local Envoy (e.g. 127.0.0.1:8080) for active-probing consistency",
-        )
-    else:
-        try:
-            host_s, port_i = split_host_port(str(fb_upstream))
-            ip_obj = ipaddress.ip_address(host_s)
-            scope = classify_fallback_ip(ip_obj)
-            if scope == "loopback":
-                fb_host, fb_port = host_s, port_i
-                record("PASS", "fallback.policy", f"Loopback fallback allowed: {fb_upstream}")
-            elif scope == "private_mesh":
-                if fb_allow_private:
-                    fb_host, fb_port = host_s, port_i
-                    record(
-                        "PASS",
-                        "fallback.policy",
-                        f"Private/mesh fallback allowed with fallback.allow_private = true: {fb_upstream} (ensure encrypted VPC/WireGuard/Tailscale link)",
-                    )
-                else:
-                    record(
-                        "FAIL",
-                        "fallback.policy",
-                        f"Private IP {fb_upstream} requires fallback.allow_private = true (and a private mesh/VPC link); default allows loopback only",
-                    )
-            else:
-                record(
-                    "FAIL",
-                    "fallback.policy",
-                    f"External/public fallback {fb_upstream} is forbidden; deploy Envoy on loopback or a private mesh network",
-                )
-        except ValueError:
-            record(
-                "FAIL",
-                "fallback.policy",
-                f"fallback.upstream ({fb_upstream!r}) must be a literal loopback/private ip:port (hostnames and external sites are forbidden)",
-            )
-
-    # 4. Run `kanade-server --config ... --check` if available.
+    # 3. Run `kanade-server --config ... --check` if available.
     kanade_bin = args.kanade_bin or shutil.which("kanade-server")
     if kanade_bin:
         proc = subprocess.run(
@@ -396,31 +302,7 @@ def main() -> int:
     else:
         record("SKIP", "kanade.check", "kanade-server not in PATH (pass --kanade-bin to verify)")
 
-    # 5. Probe fallback.upstream over plain HTTP/1.1.
-    fb_status: Optional[int] = None
-    fb_server: str = ""
-    if fb_host and fb_port:
-        try:
-            fb_status, fb_headers, fb_bytes = http1_get(
-                fb_host, fb_port, args.domain, args.path, args.timeout
-            )
-            fb_server = fb_headers.get("server", "")
-            if fb_status >= 500:
-                record(
-                    "FAIL",
-                    "fallback.reachability",
-                    f"fallback {fb_upstream} returned HTTP {fb_status} ({fb_bytes} B, server={fb_server!r})",
-                )
-            else:
-                record(
-                    "PASS",
-                    "fallback.reachability",
-                    f"fallback {fb_upstream} reachable: HTTP {fb_status} ({fb_bytes} B, server={fb_server!r})",
-                )
-        except Exception as e:
-            record("FAIL", "fallback.reachability", f"Cannot reach fallback {fb_upstream}: {e}")
-
-    # 6. Verify public TCP 443 TLS chain, hostname, expiry, cert parity, Alt-Svc, and site parity.
+    # 4. Verify public TCP 443 TLS chain, hostname, expiry, cert parity, Alt-Svc, and site parity.
     connect_target = args.connect_ip or args.domain
     tls_cfg = cfg.get("tls", {})
     if not isinstance(tls_cfg, dict):
@@ -495,19 +377,6 @@ def main() -> int:
                 f"Missing `Alt-Svc: {expected_h3}; ma=86400` header on TCP {args.tcp_port} Envoy response",
             )
 
-        if fb_status is not None:
-            if fb_status != tcp_status or fb_server.lower() != tcp_server.lower():
-                record(
-                    "WARN",
-                    "consistency.tcp_vs_fallback",
-                    f"TCP {args.tcp_port} (HTTP {tcp_status}, server={tcp_server!r}) differs from fallback {fb_upstream} (HTTP {fb_status}, server={fb_server!r})",
-                )
-            else:
-                record(
-                    "PASS",
-                    "consistency.tcp_vs_fallback",
-                    f"TCP {args.tcp_port} and fallback {fb_upstream} match (HTTP {tcp_status}, server={tcp_server!r})",
-                )
     except Exception as e:
         record("FAIL", "tls.tcp443", f"HTTPS/TLS check failed on {connect_target}:{args.tcp_port} (SNI={args.domain}): {e}")
 
