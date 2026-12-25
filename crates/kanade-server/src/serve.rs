@@ -552,7 +552,7 @@ impl Shared {
                 tracing::debug!("recovery for {client} is up");
                 let inject = |packets| self.tap.inject(client, packets);
                 let result = tokio::select! {
-                    r = read_channel(&link, inject, &mut recv) => r,
+                    r = read_channel(&link, inject, recv) => r,
                     r = write_channel(&link, send) => r,
                     () = until(|| proxy.close_reason().is_some()) => Ok(()),
                     () = until(|| proxy.remote_address() != client) => Ok(()),
@@ -569,7 +569,7 @@ impl Shared {
                 tracing::debug!("recovery for {client} behind the front is up");
                 let inject = |packets| front.inject(client, packets);
                 let result = tokio::select! {
-                    r = read_channel(&link, inject, &mut recv) => r,
+                    r = read_channel(&link, inject, recv) => r,
                     r = write_channel(&link, send) => r,
                     () = until(|| front.is_quiet(client, GONE)) => Ok(()),
                 };
