@@ -41,89 +41,29 @@ Validate before starting:
 kanade-server --config /etc/kanade/server.toml --check
 ```
 
-## 2. Minimal Local Envoy Configuration (`/etc/envoy/envoy.yaml`)
+## 2. Envoy Configuration (`/etc/envoy/envoy.yaml`)
 
-This runs stock Envoy on:
-- **TCP `0.0.0.0:443`** (HTTPS/H2, same TLS cert, advertises `Alt-Svc: h3=":443"; ma=86400`), and
-- **TCP `127.0.0.1:8080`** (loopback plain HTTP/1.1 fallback for `kanade-server`).
+Use [`examples/envoy.yaml`](https://github.com/ShirabeNetwork/Kanade/blob/main/examples/envoy.yaml). The server archive has it as `envoy.yaml`, or:
 
-Replace the `direct_response` block with a `route: { cluster: ... }` pointing to your own local site backend if you host a real static or dynamic site behind Envoy.
-
-```yaml
-static_resources:
-  listeners:
-    # Public TCP 443 (HTTPS + Alt-Svc advertising HTTP/3 on UDP 443)
-    - name: https_tcp_443
-      address:
-        socket_address:
-          address: 0.0.0.0
-          port_value: 443
-      filter_chains:
-        - transport_socket:
-            name: envoy.transport_sockets.tls
-            typed_config:
-              "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
-              common_tls_context:
-                alpn_protocols: ["h2", "http/1.1"]
-                tls_certificates:
-                  - certificate_chain:
-                      filename: /etc/letsencrypt/live/proxy.example.org/fullchain.pem
-                    private_key:
-                      filename: /etc/letsencrypt/live/proxy.example.org/privkey.pem
-          filters:
-            - name: envoy.filters.network.http_connection_manager
-              typed_config:
-                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
-                stat_prefix: ingress_https
-                route_config:
-                  name: site_route
-                  response_headers_to_add:
-                    - header:
-                        key: alt-svc
-                        value: 'h3=":443"; ma=86400'
-                  virtual_hosts:
-                    - name: site
-                      domains: ["proxy.example.org", "proxy.example.org:443"]
-                      routes:
-                        - match: { prefix: "/" }
-                          direct_response:
-                            status: 200
-                            body:
-                              inline_string: "<!doctype html><html><head><meta charset='utf-8'><title>Welcome</title></head><body><h1>OK</h1></body></html>\n"
-                http_filters:
-                  - name: envoy.filters.http.router
-                    typed_config:
-                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
-
-    # Loopback HTTP/1.1 fallback for kanade-server (NOT exposed externally)
-    - name: fallback_loopback_8080
-      address:
-        socket_address:
-          address: 127.0.0.1
-          port_value: 8080
-      filter_chains:
-        - filters:
-            - name: envoy.filters.network.http_connection_manager
-              typed_config:
-                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
-                stat_prefix: fallback_http1
-                codec_type: HTTP1
-                route_config:
-                  name: fallback_route
-                  virtual_hosts:
-                    - name: fallback_site
-                      domains: ["*"]
-                      routes:
-                        - match: { prefix: "/" }
-                          direct_response:
-                            status: 200
-                            body:
-                              inline_string: "<!doctype html><html><head><meta charset='utf-8'><title>Welcome</title></head><body><h1>OK</h1></body></html>\n"
-                http_filters:
-                  - name: envoy.filters.http.router
-                    typed_config:
-                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+```sh
+curl -fsSLo envoy.yaml https://raw.githubusercontent.com/ShirabeNetwork/Kanade/main/examples/envoy.yaml
 ```
+
+It has:
+
+- **TCP `[::]:443`** (IPv4 too): HTTPS with HTTP/1.1 and HTTP/2, `Alt-Svc: h3=":443"; ma=86400`.
+- **TCP `127.0.0.1:8080`**: plain HTTP/1.1 for `fallback.upstream`.
+- **Cluster `website`** at `127.0.0.1:8081`: the site itself, plain HTTP/1.1.
+
+Change the paths of the certificate and key to those in `server.toml`, and the port of the cluster to the site's. For a page without a site of its own, replace `route: { cluster: website, timeout: 0s }` with a `direct_response` and remove the cluster.
+
+Keep the rest. CI compares `kanade-server` behind exactly this file with a real Envoy that speaks HTTP/3, and these settings are there because the answers differed without them:
+
+- the loopback listener's `allow_custom_methods`, `max_headers_count` and `max_request_headers_kb`;
+- `alt-svc` on TCP 443 only, not on the loopback listener;
+- `server_header_transformation: PASS_THROUGH` and `suppress_envoy_headers: true` on both. A `Server` header is therefore the site's own, or none.
+
+Do **not** add a QUIC listener: UDP 443 belongs to `kanade-server`.
 
 Verify Envoy serves identically on TCP 443 and loopback 8080:
 
@@ -171,7 +111,13 @@ LimitNOFILE=65536
 WantedBy=multi-user.target
 ```
 
-After ACME certificate renewal, reload both Envoy and `kanade-server` (`systemctl reload kanade-server` sends `SIGHUP`, keeping existing tunnels alive).
+After ACME certificate renewal, restart Envoy, which reads the files only once, and reload `kanade-server` (`systemctl reload kanade-server` sends `SIGHUP`, keeping existing tunnels alive).
+
+Without systemd, let the program bind port 443 as an ordinary user, again after every update (`setcap` is in `libcap2-bin` on Debian and Ubuntu, `libcap` elsewhere):
+
+```sh
+sudo setcap cap_net_bind_service=+ep /usr/local/bin/kanade-server
+```
 
 ## 5. Mandatory Post-Deployment Verification
 

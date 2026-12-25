@@ -70,6 +70,12 @@ impl std::fmt::Debug for Server {
 }
 
 impl Server {
+    /// Whether the certificate and key of a [loaded](Config::load)
+    /// configuration are usable too. Opens no socket.
+    pub fn check(config: &Config) -> Result<()> {
+        server_configs(&config.tls, config.congestion).map(drop)
+    }
+
     /// Load the certificate and bind the socket. Needs a tokio runtime.
     pub fn bind(config: Config) -> Result<Self> {
         let [server_config, known_config] = server_configs(&config.tls, config.congestion)?;

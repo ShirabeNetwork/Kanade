@@ -13,8 +13,8 @@ struct Args {
     /// Configuration file.
     #[arg(short, long, default_value = "server.toml")]
     config: PathBuf,
-    /// Check the configuration, certificate and key, then exit. Binds the
-    /// configured address for a moment.
+    /// Check the configuration, certificate and key, then exit. A running
+    /// server does not mind.
     #[arg(long)]
     check: bool,
     /// Print a kanade:// link for every user, password included, and exit.
@@ -42,10 +42,10 @@ async fn main() -> Result<()> {
         }
         return Ok(());
     }
-    let server = Server::bind(config)?;
     if args.check {
-        return Ok(());
+        return Server::check(&config);
     }
+    let server = Server::bind(config)?;
     tracing::info!("listening on UDP {}", server.local_addr()?);
     tokio::select! {
         () = server.run() => {}

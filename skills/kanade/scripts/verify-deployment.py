@@ -34,8 +34,11 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
-NON_ENVOY_SERVERS = ("nginx", "caddy", "apache", "cloudflare", "openresty", "lighttpd", "iis")
+# What kanade-server accepts with fallback.allow_private = true.
+PRIVATE_NETS = [
+    ipaddress.ip_network(net)
+    for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7")
+]
 
 
 def parse_toml_minimal(text: str) -> Dict[str, Any]:
@@ -108,9 +111,7 @@ def classify_fallback_ip(ip: ipaddress._BaseAddress) -> str:
         ip = ip.ipv4_mapped
     if ip.is_loopback:
         return "loopback"
-    if isinstance(ip, ipaddress.IPv4Address) and ip in CGNAT_NET:
-        return "private_mesh"
-    if ip.is_private and not ip.is_unspecified and not ip.is_multicast and not ip.is_link_local:
+    if any(ip in net for net in PRIVATE_NETS):
         return "private_mesh"
     return "public"
 
@@ -350,21 +351,6 @@ def main() -> int:
                     "PASS",
                     "fallback.reachability",
                     f"fallback {fb_upstream} reachable: HTTP {fb_status} ({fb_bytes} B, server={fb_server!r})",
-                )
-            lower_srv = fb_server.lower()
-            if any(tok in lower_srv for tok in NON_ENVOY_SERVERS):
-                record(
-                    "WARN",
-                    "fallback.server_header",
-                    f"fallback Server header is {fb_server!r} (looks non-Envoy); pair kanade-server with Envoy for full H3/HTTP consistency",
-                )
-            elif "envoy" in lower_srv:
-                record("PASS", "fallback.server_header", f"fallback Server header matches Envoy ({fb_server!r})")
-            else:
-                record(
-                    "PASS",
-                    "fallback.server_header",
-                    f"fallback Server header is {fb_server!r} (ensure it matches your TCP {args.tcp_port} Envoy response)",
                 )
         except Exception as e:
             record("FAIL", "fallback.reachability", f"Cannot reach fallback {fb_upstream}: {e}")

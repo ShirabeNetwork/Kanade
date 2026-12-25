@@ -25,14 +25,16 @@ import time
 import urllib.parse
 import urllib.request
 
-from loopback import certificates, free_port
+from loopback import NAME, certificates, free_port
 
 VERSION = "1.40.2"
 ENVOY = {
     "x86_64": "1d64506e25c1844f146162ddb2ece7010fa4e784faddb40a079021491f1f03cc",
     "aarch64": "b9d6d1e06dd5838a3506de9f4deebad3de9a2ce6cadb87cd76222ca286213baf",
 }
-EXAMPLE = pathlib.Path(__file__).resolve().parent.parent / "examples/envoy.yaml"
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+EXAMPLE = ROOT / "examples/envoy.yaml"
+VERIFY = ROOT / "skills/kanade/scripts/verify-deployment.py"
 BETWEEN = ", Envoy in between"
 KNOWN = {
     # Envoy sends an acknowledgement on its own first.
@@ -257,7 +259,13 @@ fallback = {{ {fallback} }}
         time.sleep(3)
         for process in running:
             assert process.poll() is None, process.args
-        same_page(public["site" + BETWEEN], fallbacks["site" + BETWEEN])
+        name = "site" + BETWEEN
+        same_page(public[name], fallbacks[name])
+        # What the agent skill tells people to run, next to the running server.
+        subprocess.run([sys.executable, VERIFY, "--config", f"{name}.toml",
+                        "--kanade-bin", program, "--domain", NAME, "--connect-ip", "127.0.0.1",
+                        "--tcp-port", str(public[name]), "--ca-file", "ca.pem", "--skip-h3"],
+                       cwd=work, check=True)
         prober = pathlib.Path(__file__).with_name("probe.py")
         probes = {key: subprocess.Popen([sys.executable, prober, str(port)],
                                         stdout=open(work / f"{key[0]}, {key[1]}.json", "wb"))

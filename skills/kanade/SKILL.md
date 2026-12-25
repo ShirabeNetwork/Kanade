@@ -75,6 +75,8 @@ Key steps (full templates in [references/envoy-deployment.md](references/envoy-d
 2. Configure **local Envoy** to:
    - Listen on **TCP `:443`** with the same TLS cert, serving your website and sending `Alt-Svc: h3=":443"; ma=86400`.
    - Listen on **loopback plain HTTP/1.1** (`127.0.0.1:8080`, NOT exposed publicly) serving the exact same site content.
+   - Have **no QUIC / UDP 443 listener**: UDP 443 belongs to `kanade-server`.
+   - Start from [`examples/envoy.yaml`](https://github.com/ShirabeNetwork/Kanade/blob/main/examples/envoy.yaml), also in the server archive as `envoy.yaml`. CI compares exactly this file with a real Envoy that speaks HTTP/3; do not write one from memory.
 3. Configure `server.toml` (`chmod 600`) with:
    - `listen = "[::]:443"` (covers IPv4 + IPv6 UDP)
    - `congestion = "bbr"` (`"bbr"` or `"cubic"`)
@@ -149,8 +151,8 @@ Shirabe (desktop app) and Kirika Core include a wire-compatible native Kanade cl
 
 ## 4. Quick Troubleshooting Checklist
 
-- **Client fails to load `libcronet`:** verify `[cronet] library` points to the exact `libcronet.dylib` / `libcronet.so` / `cronet.dll` matching CPU architecture; on macOS clear quarantine with `xattr -d com.apple.quarantine`.
-- **Fallback returns `502 Bad Gateway` or rejects startup:** confirm local Envoy is listening on loopback HTTP/1.1 (`127.0.0.1:8080`) and `fallback.upstream` is a loopback `ip:port` (never a public host/domain).
+- **Client fails to load `libcronet`:** verify `[cronet] library` points to the exact `libcronet.dylib` / `libcronet.so` / `libcronet.dll` matching CPU architecture; on macOS clear quarantine with `xattr -d com.apple.quarantine`.
+- **Visitors get `503`, or the server refuses to start:** confirm local Envoy is listening on loopback HTTP/1.1 (`127.0.0.1:8080`) and `fallback.upstream` is a loopback `ip:port` (never a name, not even `localhost`, and never a public address).
 - **TLS handshake fails:** confirm `server.name` matches the certificate SAN (never an IP literal with `--from-uri` or `loss=recovery`), and both UDP 443 and TCP 443 are open in host/cloud firewalls.
 - **UDP stops or drops at >1500 B:** confirm `libcronet` is `v154.0.8037.49-2`+; check whether the client path traverses a 1500-MTU TUN vs SOCKS5; check server `LimitNOFILE` and `allow_private_targets = false` if testing against RFC1918/loopback targets.
 - **High debug verbosity warning:** `RUST_LOG=debug` on `kanade-server` logs target destinations — disable debug logging after troubleshooting.

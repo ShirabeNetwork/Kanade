@@ -65,7 +65,7 @@ The client needs [libcronet](#3-libcronet) in addition. On macOS the files have 
 
 ```sh
 kanade-server --config server.toml   # run
-kanade-server --config server.toml --check   # only check the file and certificate
+kanade-server --config server.toml --check   # only check the file and certificate, also while a server runs
 kanade-server --config server.toml --link proxy.example.org   # print links for the users
 ```
 
