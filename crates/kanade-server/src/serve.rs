@@ -23,6 +23,7 @@ use quinn::{
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use socket2::{Domain, Protocol, Socket, Type};
+use tokio::task::JoinSet;
 
 use crate::config::{Config, Congestion, Tls};
 use crate::fallback;
@@ -190,7 +191,9 @@ async fn connection(shared: Arc<Shared>, incoming: quinn::Incoming) -> Result<()
         .build::<_, Bytes>(h3_quinn::Connection::new(quic.clone()))
         .await?;
     let flows = Arc::new(Flows::default());
-    tokio::spawn({
+    // Ends with this function: it would keep the connection open.
+    let mut datagrams = JoinSet::new();
+    datagrams.spawn({
         let (flows, quic) = (Arc::clone(&flows), quic.clone());
         async move { flows.forward(&quic).await }
     });
