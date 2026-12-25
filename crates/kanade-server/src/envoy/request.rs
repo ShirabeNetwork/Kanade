@@ -8,8 +8,6 @@ use super::frames::MAX_FIELD_SECTION;
 use super::{Fault, code};
 
 const MAX_FIELDS: usize = 100;
-/// What a field counts in addition to its name and value.
-const FIELD_OVERHEAD: usize = 32;
 
 #[derive(Debug)]
 pub struct Request {
@@ -20,7 +18,8 @@ pub struct Request {
     pub authority: String,
     /// Empty for an ordinary CONNECT request.
     pub path: String,
-    /// Without `host`, which says the same as `authority`.
+    /// What to tell the website as `host`, which is not in `headers`.
+    pub host: String,
     pub headers: HeaderMap,
     pub content_length: Option<u64>,
 }
@@ -55,8 +54,7 @@ struct Pseudo {
 
 impl Request {
     pub fn new(fields: &[HeaderField]) -> Result<Self, Refusal> {
-        let size = |f: &HeaderField| f.name.len() + f.value.len() + FIELD_OVERHEAD;
-        let total: usize = fields.iter().map(size).sum();
+        let total: usize = fields.iter().map(|f| f.name.len() + f.value.len()).sum();
         if fields.len() > MAX_FIELDS || total as u64 > MAX_FIELD_SECTION {
             return Err(Refusal::Reset(code::EXCESSIVE_LOAD));
         }
@@ -68,7 +66,7 @@ impl Request {
         for (name, value) in fields {
             let Some(name) = name.strip_prefix(':') else {
                 if name == "host" {
-                    if host.replace(value).is_some() {
+                    if host.replace(value.to_owned()).is_some() {
                         return Err(invalid());
                     }
                     continue;
@@ -86,6 +84,9 @@ impl Request {
                 _ => &mut pseudo.protocol,
             };
             let again = place.replace(value.to_owned()).is_some();
+            if name == "protocol" && pseudo.method.as_deref().is_some_and(|m| m != "CONNECT") {
+                return Err(invalid());
+            }
             if !headers.is_empty() || host.is_some() || (again && name == "path") {
                 return Err(Refusal::Reset(code::GENERAL_PROTOCOL_ERROR));
             }
@@ -93,7 +94,7 @@ impl Request {
                 return Err(Refusal::Reset(code::NO_ERROR));
             }
         }
-        if host.is_some_and(|host| pseudo.authority.as_deref() != Some(host)) {
+        if host.is_some() && host != pseudo.authority {
             return Err(invalid());
         }
         let mut lengths = headers.get_all(header::CONTENT_LENGTH).iter();
@@ -106,6 +107,8 @@ impl Request {
         Ok(Self {
             method,
             protocol: pseudo.protocol,
+            // The website gets both. Hardly anybody sends both.
+            host: host.map_or_else(|| authority.clone(), |host| format!("{authority},{host}")),
             authority,
             path,
             headers,
@@ -172,6 +175,9 @@ fn number(value: &HeaderValue) -> Option<u64> {
 fn target(pseudo: &Pseudo) -> Result<(Method, String, String), Refusal> {
     let method = pseudo.method.as_deref().ok_or_else(invalid)?;
     let authority = pseudo.authority.as_deref();
+    if method != "CONNECT" && pseudo.protocol.is_some() {
+        return Err(invalid());
+    }
     if method == "CONNECT" && pseudo.protocol.is_none() {
         if pseudo.path.is_some() || pseudo.scheme.is_some() {
             return Err(invalid());
@@ -183,9 +189,6 @@ fn target(pseudo: &Pseudo) -> Result<(Method, String, String), Refusal> {
     let (Some(path), Some(_), Some(authority)) = (&pseudo.path, &pseudo.scheme, authority) else {
         return Err(invalid());
     };
-    if method != "CONNECT" && pseudo.protocol.is_some() {
-        return Err(invalid());
-    }
     if method.is_empty() {
         return Err(Refusal::Answer(StatusCode::BAD_REQUEST));
     }

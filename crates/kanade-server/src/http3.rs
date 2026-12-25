@@ -3,14 +3,17 @@
 //! What the bytes mean is [`envoy`](crate::envoy)'s business.
 
 use std::fmt;
-use std::time::SystemTime;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use http::StatusCode;
 use http::header::{self, HeaderMap, HeaderValue};
+use kanade_proto::datagram::take_varint;
 use quinn::{Connection, VarInt};
-use tokio::task::JoinSet;
+use tokio::time::sleep;
 
 use crate::envoy::frames::{self, ControlFrames, Part, RequestFrames};
 use crate::envoy::qpack::{self, Instructions, Side};
@@ -19,6 +22,10 @@ use crate::envoy::{Fault, code, date};
 
 /// As much as is read at once.
 const READ_SIZE: usize = 64 * 1024;
+/// `quinn` sends frames about streams before the data of streams, and what
+/// is waiting when a stream is reset it does not send at all. After this
+/// time, everything has left that could.
+const FLUSH_TIME: Duration = Duration::from_millis(2);
 
 fn varint(code: u64) -> VarInt {
     VarInt::from_u64(code).unwrap_or(VarInt::MAX)
@@ -81,6 +88,17 @@ impl SendStream {
         Ok(self.0.finish()?)
     }
 
+    /// Give what has been sent time to leave.
+    pub async fn flush(&self) {
+        sleep(FLUSH_TIME).await;
+    }
+
+    /// The client's code when it no longer wants what is sent here.
+    pub fn stopped(&self) -> impl Future<Output = Option<u64>> + use<> {
+        let stopped = self.0.stopped();
+        async { stopped.await.ok().flatten().map(VarInt::into_inner) }
+    }
+
     /// Break off. Without this, dropping the stream is a normal end.
     pub fn reset(&mut self, code: u64) {
         // It may have ended already.
@@ -99,7 +117,10 @@ pub fn dated(mut headers: HeaderMap) -> HeaderMap {
 /// The client's half of a request stream.
 #[derive(Debug)]
 pub struct RecvStream {
-    stream: quinn::RecvStream,
+    /// Always there until this is dropped.
+    stream: Option<quinn::RecvStream>,
+    /// Its number.
+    id: u64,
     quic: Connection,
     frames: RequestFrames,
     /// What has been received but not looked at.
@@ -108,24 +129,36 @@ pub struct RecvStream {
     peeked: Option<Option<Bytes>>,
     /// What is missing of a body whose length the client has announced.
     missing: Option<u64>,
+    /// There is nothing more to read, or nobody who does.
+    done: bool,
 }
 
 impl Drop for RecvStream {
+    /// Tell the client, unless it is done, that nobody reads the rest. The
+    /// answer goes first.
     fn drop(&mut self) {
-        // Has no effect if the client is done.
-        self.stop(code::NO_ERROR);
+        if let Some(mut stream) = self.stream.take()
+            && !self.done
+        {
+            tokio::spawn(async move {
+                sleep(FLUSH_TIME).await;
+                let _ = stream.stop(varint(code::NO_ERROR));
+            });
+        }
     }
 }
 
 impl RecvStream {
     pub fn new(stream: quinn::RecvStream, quic: Connection) -> Self {
         Self {
-            stream,
+            id: stream.id().into(),
+            stream: Some(stream),
             quic,
             frames: RequestFrames::default(),
             unread: Bytes::new(),
             peeked: None,
             missing: None,
+            done: false,
         }
     }
 
@@ -153,10 +186,7 @@ impl RecvStream {
     }
 
     fn decode(&self, block: &[u8]) -> Result<Vec<h3::qpack::HeaderField>> {
-        qpack::decode(block).map_err(|text| {
-            let id = u64::from(self.stream.id());
-            close(&self.quic, Fault::undecodable(id, text))
-        })
+        qpack::decode(block).map_err(|text| close(&self.quic, Fault::undecodable(self.id, text)))
     }
 
     /// The next piece of the body. Can be cancelled.
@@ -193,7 +223,10 @@ impl RecvStream {
 
     /// Tell the client that nobody reads what it sends.
     pub fn stop(&mut self, code: u64) {
-        let _ = self.stream.stop(varint(code));
+        self.done = true;
+        if let Some(stream) = &mut self.stream {
+            let _ = stream.stop(varint(code));
+        }
     }
 
     async fn data(&mut self) -> Result<Option<Bytes>> {
@@ -219,10 +252,12 @@ impl RecvStream {
             if let Some(part) = part.map_err(|fault| close(&self.quic, fault))? {
                 return Ok(Some(part));
             }
-            if let Some(chunk) = self.stream.read_chunk(READ_SIZE, true).await? {
+            let stream = self.stream.as_mut().context("no stream")?;
+            if let Some(chunk) = stream.read_chunk(READ_SIZE, true).await? {
                 self.unread = chunk.bytes;
                 continue;
             }
+            self.done = true;
             let complete = self.frames.end();
             if complete.map_err(|fault| close(&self.quic, fault))? {
                 return Ok(None);
@@ -234,78 +269,59 @@ impl RecvStream {
 
 /// Open the server's control stream and watch the client's streams that are
 /// no requests, until the connection ends.
-pub async fn control(quic: Connection) -> Result<()> {
+pub async fn control(quic: &Connection) -> Result<()> {
     let mut control = quic.open_uni().await?;
     control.write_all(&frames::control_stream()).await?;
-    let mut streams = JoinSet::new();
-    let mut seen = [false; 3];
-    let fault = loop {
-        tokio::select! {
-            stream = quic.accept_uni() => {
-                streams.spawn(start(stream?));
+    let seen = Arc::new(AtomicU8::new(0));
+    loop {
+        let mut stream = quic.accept_uni().await?;
+        let (quic, seen) = (quic.clone(), Arc::clone(&seen));
+        tokio::spawn(async move {
+            if let Err(fault) = read_unidirectional(&mut stream, &seen).await {
+                tracing::debug!("connection from {}: {fault}", quic.remote_address());
+                // While the stream is there: dropping it would tell the
+                // client something else first.
+                close(&quic, fault);
             }
-            Some(done) = streams.join_next() => {
-                // Every stream that is of use is read until it ends.
-                let fault = match done.context("a stream's task")? {
-                    Ok(Some((kind, stream))) => match begin(kind, &mut seen) {
-                        Ok(()) => {
-                            streams.spawn(read(kind, stream));
-                            continue;
-                        }
-                        Err(fault) => fault,
-                    },
-                    Ok(None) => continue,
-                    Err(fault) => fault,
-                };
-                break fault;
-            }
-        }
-    };
-    Err(close(&quic, fault))
+        });
+    }
 }
 
-/// Types of unidirectional streams. The one in between is for pushes.
+/// Types of unidirectional streams (RFC 9114, section 6.2).
 const CONTROL: u64 = 0;
+const PUSH: u64 = 1;
 const ENCODER: u64 = 2;
 const DECODER: u64 = 3;
 
-type Unidirectional = (u64, quinn::RecvStream);
-
-/// The type of a stream, if it is of use.
-async fn start(mut stream: quinn::RecvStream) -> Result<Option<Unidirectional>, Fault> {
-    let mut kind = Vec::new();
-    let mut byte = [0];
+/// Read a stream to its end. `seen` has a bit for each type that the client
+/// has opened.
+async fn read_unidirectional(stream: &mut quinn::RecvStream, seen: &AtomicU8) -> Result<(), Fault> {
+    let mut start = Vec::new();
     let kind = loop {
+        let mut byte = [0];
         match stream.read(&mut byte).await {
-            Ok(Some(_)) => kind.push(byte[0]),
+            Ok(Some(_)) => start.push(byte[0]),
             // Nobody has to say what a stream was for.
-            _ => return Ok(None),
+            _ => return Ok(()),
         }
-        if let Some((kind, _)) = kanade_proto::datagram::take_varint(&kind) {
+        if let Some((kind, _)) = take_varint(&start) {
             break kind;
         }
     };
-    if kind <= DECODER {
-        return Ok(Some((kind, stream)));
-    }
-    let _ = stream.stop(varint(code::STREAM_CREATION_ERROR));
-    Ok(None)
-}
-
-fn begin(kind: u64, seen: &mut [bool; 3]) -> Result<(), Fault> {
-    let (seen, name) = match kind {
-        CONTROL => (&mut seen[0], "Control"),
-        ENCODER => (&mut seen[1], "QPACK encoder"),
-        DECODER => (&mut seen[2], "QPACK decoder"),
-        _ => return Err(Fault::push_stream()),
+    let name = match kind {
+        CONTROL => "Control",
+        PUSH => return Err(Fault::push_stream()),
+        ENCODER => "QPACK encoder",
+        DECODER => "QPACK decoder",
+        _ => {
+            let _ = stream.stop(varint(code::STREAM_CREATION_ERROR));
+            return Ok(());
+        }
     };
-    if std::mem::replace(seen, true) {
+    let bit = 1 << kind;
+    if seen.fetch_or(bit, Ordering::Relaxed) & bit != 0 {
         return Err(Fault::second_stream(name));
     }
-    Ok(())
-}
-
-async fn read(kind: u64, mut stream: quinn::RecvStream) -> Result<Option<Unidirectional>, Fault> {
     let mut control = ControlFrames::default();
     let mut instructions = Instructions::new(match kind {
         ENCODER => Side::Encoder,
@@ -316,8 +332,8 @@ async fn read(kind: u64, mut stream: quinn::RecvStream) -> Result<Option<Unidire
             Ok(Some(chunk)) if kind == CONTROL => control.read(&chunk.bytes)?,
             Ok(Some(chunk)) => instructions.read(&chunk.bytes)?,
             Err(quinn::ReadError::Reset(_)) => return Err(Fault::critical_reset(kind == CONTROL)),
-            // RFC 9114 says that this is an error too, but Envoy does not.
-            Ok(None) | Err(_) => return Ok(None),
+            // RFC 9114 says that the end is an error too. Envoy does not.
+            Ok(None) | Err(_) => return Ok(()),
         }
     }
 }

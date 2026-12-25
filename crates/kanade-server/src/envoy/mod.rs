@@ -30,7 +30,6 @@ pub mod tls;
 pub mod code {
     pub const NO_ERROR: u64 = 0x100;
     pub const GENERAL_PROTOCOL_ERROR: u64 = 0x101;
-    pub const INTERNAL_ERROR: u64 = 0x102;
     pub const STREAM_CREATION_ERROR: u64 = 0x103;
     pub const CLOSED_CRITICAL_STREAM: u64 = 0x104;
     pub const FRAME_UNEXPECTED: u64 = 0x105;
@@ -39,6 +38,7 @@ pub mod code {
     pub const ID_ERROR: u64 = 0x108;
     pub const SETTINGS_ERROR: u64 = 0x109;
     pub const MISSING_SETTINGS: u64 = 0x10a;
+    pub const REQUEST_REJECTED: u64 = 0x10b;
     pub const CONNECT_ERROR: u64 = 0x10f;
     pub const QPACK_DECOMPRESSION_FAILED: u64 = 0x200;
     pub const QPACK_ENCODER_STREAM_ERROR: u64 = 0x201;

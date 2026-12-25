@@ -84,6 +84,10 @@ users = [{ name = "alice", password = "$password" }]
 fallback = { upstream = "127.0.0.1:8080" }
 EOF
 RUST_LOG=debug ip netns exec "$ns" "$programs/kanade-server" --config server.toml >server.log 2>&1 &
+for _ in $(seq 100); do
+    grep -q listening server.log && break
+    sleep 0.1
+done
 
 for loss in b2on recovery; do
     cat >client.toml <<EOF

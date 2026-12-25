@@ -22,7 +22,7 @@ const WEBTRANSPORT_STREAM: u64 = 0x41;
 const MAX_BLOCK: usize = 256 << 10;
 const MAX_SETTINGS: u64 = 1 << 20;
 
-/// The fields a request may have, counted as RFC 9114, section 4.2.2 does.
+/// The names and values of a request may have this many bytes.
 pub const MAX_FIELD_SECTION: u64 = 60 << 10;
 
 /// An identifier that is reserved so that everybody learns to ignore the

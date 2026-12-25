@@ -46,26 +46,49 @@ fn integer(data: &mut &[u8], bits: u32) -> Result<u64, Error> {
     Ok(value)
 }
 
-/// Skip a string whose length starts in the last `bits` bits.
-fn string(data: &mut &[u8], bits: u32) -> Result<(), Error> {
+/// Take a string whose length starts in the last `bits` bits.
+fn string<'a>(data: &mut &'a [u8], bits: u32) -> Result<&'a [u8], Error> {
     let len = integer(data, bits)?;
     if len > MAX_STRING {
         return Err(Error::TooLong);
     }
-    *data = data.get(len as usize..).ok_or(Error::Incomplete)?;
-    Ok(())
+    let (string, rest) = data
+        .split_at_checked(len as usize)
+        .ok_or(Error::Incomplete)?;
+    *data = rest;
+    Ok(string)
 }
 
 /// Decode a header block.
 pub fn decode(block: &[u8]) -> Result<Vec<HeaderField>, &'static str> {
-    check(block)?;
-    // What the check does not look at is the Huffman code.
+    let huffman = check(block)?;
+    if !huffman.into_iter().all(is_huffman) {
+        return Err("Error in Huffman-encoded string.");
+    }
     decode_stateless(&mut &block[..], u64::MAX)
         .map(|decoded| decoded.fields)
         .map_err(|_| "Error in Huffman-encoded string.")
 }
 
-fn check(block: &[u8]) -> Result<(), &'static str> {
+/// Whether this is what a Huffman code makes of some string. `h3` forgives
+/// wrong bits at the end, so see if they are the same once coded again.
+fn is_huffman(string: &[u8]) -> bool {
+    let value = |start: &mut Vec<u8>| {
+        put_integer(0x80, 7, string.len(), start);
+        start.extend_from_slice(string);
+    };
+    let mut block = b"\0\0\x21-".to_vec();
+    value(&mut block);
+    let mut expected = Vec::new();
+    value(&mut expected);
+    let mut again = Vec::new();
+    decode_stateless(&mut &block[..], u64::MAX)
+        .is_ok_and(|decoded| encode_stateless(&mut again, decoded.fields).is_ok())
+        && again.ends_with(&expected)
+}
+
+/// Whether the block is well-formed; returns its Huffman-coded strings.
+fn check<'a>(block: &'a [u8]) -> Result<Vec<&'a [u8]>, &'static str> {
     const RELATIVE: &str = "Invalid relative index.";
     const POST_BASE: &str = "Absolute Index must be smaller than Required Insert Count.";
     let in_prefix = |e| match e {
@@ -77,6 +100,7 @@ fn check(block: &[u8]) -> Result<(), &'static str> {
         Error::TooLarge => "Encoded integer too large.",
         Error::TooLong => "String literal too long.",
     };
+    let mut huffman = Vec::new();
     let mut data = block;
     if integer(&mut data, 8).map_err(in_prefix)? != 0 {
         return Err("Error decoding Required Insert Count.");
@@ -86,6 +110,15 @@ fn check(block: &[u8]) -> Result<(), &'static str> {
     if negative {
         return Err("Error calculating Base.");
     }
+    let value =
+        |data: &mut &'a [u8], bits: u32, huffman: &mut Vec<&'a [u8]>| -> Result<(), Error> {
+            let coded = data.first().is_some_and(|b| b >> bits & 1 != 0);
+            let string = string(data, bits)?;
+            if coded {
+                huffman.push(string);
+            }
+            Ok(())
+        };
     while let Some(&first) = data.first() {
         let index = match first {
             0x80.. => {
@@ -94,12 +127,12 @@ fn check(block: &[u8]) -> Result<(), &'static str> {
             }
             0x40.. => {
                 let index = integer(&mut data, 4).map_err(in_field)?;
-                string(&mut data, 7).map_err(in_field)?;
+                value(&mut data, 7, &mut huffman).map_err(in_field)?;
                 (first & 0x10 != 0).then_some(index).ok_or(RELATIVE)?
             }
             0x20.. => {
-                string(&mut data, 3).map_err(in_field)?;
-                string(&mut data, 7).map_err(in_field)?;
+                value(&mut data, 3, &mut huffman).map_err(in_field)?;
+                value(&mut data, 7, &mut huffman).map_err(in_field)?;
                 0
             }
             0x10.. => {
@@ -116,7 +149,7 @@ fn check(block: &[u8]) -> Result<(), &'static str> {
             return Err("Static table entry not found.");
         }
     }
-    Ok(())
+    Ok(huffman)
 }
 
 /// Encode the headers of an answer.
@@ -333,6 +366,10 @@ mod tests {
             (b"\0\0\x51\x05", "Incomplete header block."),
             (b"\0\0\x51\x81\0", "Error in Huffman-encoded string."),
             (
+                b"\0\0\x51\x84\xff\xff\xff\xff",
+                "Error in Huffman-encoded string.",
+            ),
+            (
                 b"\0\0\x10",
                 "Absolute Index must be smaller than Required Insert Count.",
             ),
@@ -340,6 +377,9 @@ mod tests {
             assert_eq!(decode(block), Err(text), "{block:?}");
         }
         assert!(decode(b"\0\0").unwrap().is_empty());
+        // "a" and its padding.
+        let path = decode(b"\0\0\x51\x81\x1f").unwrap();
+        assert_eq!(&path[0].value[..], b"a");
     }
 
     #[test]

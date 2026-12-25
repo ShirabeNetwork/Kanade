@@ -13,6 +13,7 @@ import socket
 import ssl
 import struct
 import sys
+import time
 
 from aioquic.asyncio import client as quic_client
 from aioquic.asyncio.client import connect
@@ -100,6 +101,9 @@ class Client(QuicConnectionProtocol):
     def datagram_received(self, data, address):
         self.sizes.append(len(data))
         super().datagram_received(data, address)
+        # aioquic itself waits before it says so.
+        if (end := self._quic._close_event) and self.end is None:
+            self.quic_event_received(end)
 
     def note(self, stream, *what):
         self.seen.setdefault(stream, []).append(list(what))
@@ -149,11 +153,15 @@ class Client(QuicConnectionProtocol):
             pass
 
     def result(self, stream):
-        seen = self.seen.get(stream, [])
-        data = "".join(e[1] for e in seen if e[0] == "data")
-        seen = [e for e in seen if e[0] != "data"]
-        if data:
-            seen.insert(1, ["data", data if len(data) < 400 else f"{len(data)} bytes"])
+        seen = []
+        for what, *more in self.seen.get(stream, []):
+            if what == "data" and seen and seen[-1][0] == "data":
+                seen[-1][1] += more[0]
+            else:
+                seen.append([what, *more])
+        for event in seen:
+            if event[0] == "data" and len(event[1]) >= 400:
+                event[1] = f"{len(event[1])} bytes"
         return seen + ([self.end] if self.end else [])
 
     async def ask(self, headers, body=None, end=True, seconds=3):
@@ -165,15 +173,18 @@ class Client(QuicConnectionProtocol):
             self.http.send_data(stream, body, end)
         self.transmit()
         await self.wait(stream, seconds)
+        if self.end is None:
+            await asyncio.sleep(0.2)
         return self.result(stream) or ["nothing"]
 
     async def write(self, *streams, seconds=1.2):
         """Each of `streams`: (kind, bytes, whether the stream ends)."""
         ids = []
         for kind, data, end in streams:
-            if kind == "reset":
+            if kind in ("reset", "stop"):
                 await asyncio.sleep(0.1)
-                self._quic.reset_stream(ids[data], end)
+                act = self._quic.reset_stream if kind == "reset" else self._quic.stop_stream
+                act(ids[data], end)
                 self.transmit()
                 continue
             uni = kind == "uni"
@@ -253,9 +264,9 @@ def many(count):
 
 
 def large(size):
-    """A request whose fields count this much (RFC 9114, section 4.2.2)."""
+    """A request whose names and values have this many bytes."""
     fields = [*request(), (b"x-big", b""), (b"x-big", b"")]
-    missing = size - sum(len(k) + len(v) + 32 for k, v in fields)
+    missing = size - sum(len(k) + len(v) for k, v in fields)
     return [*fields[:-2], *((b"x-big", b"a" * n) for n in (missing // 2, missing - missing // 2))]
 
 
@@ -387,6 +398,8 @@ REQUESTS = {
     "content-length too small": (request("POST", b"/", (b"content-length", b"1")), b"a=b"),
     "two content-lengths": (request("POST", b"/", (b"content-length", b"3"),
                                     (b"content-length", b"4")), b"a=b"),
+    "expect: 100-continue and no body": request("GET", b"/", (b"expect", b"100-continue")),
+    "expect: something": request("GET", b"/", (b"expect", b"something")),
     "expect: 100-continue": (request("POST", b"/", (b"expect", b"100-continue")), b"a=b"),
     "headers of 40 kB": large(40_000),
     "headers of 60 KiB": large(60 << 10),
@@ -404,6 +417,7 @@ REQUESTS = {
 # GET / in QPACK, from the static table and one literal.
 GET = b"\0\0\xd1\xd7\xc1\x50" + bytes([len(HOST)]) + HOST
 HEADERS = b"\x01" + encode_uint_var(len(GET)) + GET
+POST = HEADERS.replace(b"\xd1", b"\xd4", 1)
 TRAILERS = b"\1\x08\0\0\x23x-a\1b"
 SETTINGS_FRAME = b"\0\4\0"
 ON_REQUEST_STREAM = {
@@ -511,6 +525,8 @@ UNIDIRECTIONAL = {
     "control stream is reset": [CONTROL, ("reset", 0, 0x10C)],
     "QPACK encoder stream is reset": [CONTROL, ("uni", b"\2", False), ("reset", 1, 0x10C)],
     "request is reset": [CONTROL, ("bidi", HEADERS, False), ("reset", 1, 0x10C)],
+    "POST is reset": [CONTROL, ("bidi", POST, False), ("reset", 1, 0x10C)],
+    "answer to POST is not wanted": [CONTROL, ("bidi", POST, False), ("stop", 1, 0x10C)],
     "QPACK encoder: the end": [CONTROL, ("uni", b"\2", True)],
     "QPACK decoder: increment": [CONTROL, ("uni", b"\3\1", False)],
     "QPACK decoder: acknowledgement": [CONTROL, ("uni", b"\3\x84", False)],
@@ -671,7 +687,26 @@ def udp(port, data, seconds=0.6):
             return None
 
 
-def versions(port, size):
+def unfinished(port):
+    """What the server sends to somebody who starts a handshake and falls silent."""
+    quic = quic_client.QuicConnection(configuration=configuration())
+    quic.connect(("127.0.0.1", port), 0.0)
+    out, start = [], time.monotonic()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.connect(("127.0.0.1", port))
+        for data, _ in quic.datagrams_to_send(0.0):
+            s.send(data)
+        while (left := start + 24 - time.monotonic()) > 0:
+            s.settimeout(left)
+            try:
+                size = len(s.recv(2048))
+            except OSError:
+                break
+            out.append([round(time.monotonic() - start, 1), size])
+    return out
+
+
+def versions(port, size, in_order=True):
     ids = b"\x08" + b"d" * 8 + b"\x08" + b"s" * 8
     packet = b"\xc0" + struct.pack("!I", 0x1A2A3A4A) + ids
     answer = udp(port, packet + bytes(size - len(packet)))
@@ -679,11 +714,12 @@ def versions(port, size):
         return None
     listed = struct.unpack(f"!{(len(answer) - 23) // 4}I", answer[23:])
     listed = ["GREASE" if v & 0x0F0F0F0F == GREASE_VERSION else hex(v) for v in listed]
-    return [hex(answer[0]), *listed]
+    return [hex(answer[0]), *(sorted(listed) if in_order else listed)]
 
 
 async def main(port):
     out = {}
+    silence = asyncio.create_task(asyncio.to_thread(unfinished, port))
     first, *others = await asyncio.gather(*(with_client(port, basics) for _ in range(4)))
     if isinstance(first, list):
         sys.exit(f"no handshake: {first}")
@@ -727,9 +763,11 @@ async def main(port):
         jobs.append(probe("TLS", k, asking(request()), config=config))
     await asyncio.gather(*jobs)
 
+    out["silence after the first packet"] = await silence
+
     out["version negotiation"] = versions(port, 1200)
     out["version negotiation, small packet"] = versions(port, 300)
-    out["order of versions is random"] = len({str(versions(port, 1200)) for _ in range(8)}) > 1
+    out["order of versions is random"] = len({str(versions(port, 1200, False)) for _ in range(8)}) > 1
     unknown = {}
     for size in (20, 21, 22, 30, 41, 42, 43, 44, 61, 200, 1200):
         packet, answers = b"\x40" + os.urandom(size - 1), []

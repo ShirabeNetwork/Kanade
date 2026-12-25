@@ -18,6 +18,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::task::JoinSet;
+use tokio::time::timeout;
 
 use crate::config::{Config, Congestion, Tls};
 use crate::envoy::request::Request;
@@ -33,6 +34,7 @@ const SEND_WINDOW: u32 = 32 << 20;
 /// oldest are dropped: what is late is worth less than what is not.
 const DATAGRAM_BUFFER: usize = 256 << 10;
 const SOCKET_BUFFER: usize = 4 << 20;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 /// How often a recovery channel checks that its connection's client has not
 /// moved to another address.
 const ADDRESS_CHECK: Duration = Duration::from_secs(1);
@@ -181,7 +183,7 @@ fn server_config(tls: &Tls, congestion: Congestion) -> Result<quinn::ServerConfi
 
 async fn connection(shared: Arc<Shared>, incoming: quinn::Incoming) -> Result<()> {
     // What the server says first goes out with its part of the handshake.
-    let (quic, _) = endpoint::accept(incoming)?
+    let (quic, handshake) = endpoint::accept(incoming)?
         .into_0rtt()
         .map_err(|_| anyhow::anyhow!("no connection"))?;
     let flows = Arc::new(Flows::default());
@@ -193,12 +195,12 @@ async fn connection(shared: Arc<Shared>, incoming: quinn::Incoming) -> Result<()
     });
     tasks.spawn({
         let quic = quic.clone();
-        async move {
-            if let Err(e) = http3::control(quic.clone()).await {
-                tracing::debug!("connection from {}: {e:#}", quic.remote_address());
-            }
-        }
+        // The loop below fails for the same reason.
+        async move { http3::control(&quic).await.unwrap_or_default() }
     });
+    if timeout(HANDSHAKE_TIMEOUT, handshake).await.is_err() {
+        quic.close(VarInt::default(), b"");
+    }
     loop {
         let (send, recv) = quic.accept_bi().await?;
         let shared = Arc::clone(&shared);
@@ -236,17 +238,19 @@ impl Shared {
         &self,
         quic: &quinn::Connection,
         flows: &Flows,
-        mut send: SendStream,
+        mut stream: SendStream,
         mut recv: RecvStream,
     ) -> Result<()> {
-        let Some(mut request) = recv.request(&mut send).await? else {
+        let Some(mut request) = recv.request(&mut stream).await? else {
             return Ok(());
         };
         let failure = match request.method {
             Method::CONNECT => code::CONNECT_ERROR,
-            _ => code::INTERNAL_ERROR,
+            _ => code::REQUEST_REJECTED,
         };
-        let result = async {
+        let stopped = stream.stopped();
+        let send = &mut stream;
+        let result = async move {
             if request.content_length.is_some() {
                 // Fails if there is no body.
                 recv.has_ended().await?;
@@ -255,12 +259,18 @@ impl Shared {
                 let status = StatusCode::CONTINUE;
                 send.send_head(status, &HeaderMap::new()).await?;
             }
-            self.request(quic, flows, request, &mut send, recv).await
+            self.request(quic, flows, request, send, recv).await
         };
-        let result = result.await;
+        let result = tokio::select! {
+            result = result => result,
+            Some(code) = stopped => {
+                stream.reset(code);
+                anyhow::bail!("the client has cancelled it");
+            }
+        };
         if let Err(e) = &result {
             // Dropping the stream would look like a normal end.
-            send.reset(if e.is::<WrongLength>() {
+            stream.reset(if e.is::<WrongLength>() {
                 code::GENERAL_PROTOCOL_ERROR
             } else {
                 failure

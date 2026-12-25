@@ -10,7 +10,7 @@ use bytes::Bytes;
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use http::{Method, Response, StatusCode, Uri};
 use http_body_util::{BodyExt, Channel, Either, Empty};
-use hyper::body::Incoming;
+use hyper::body::{Frame, Incoming};
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 use tokio::task::JoinSet;
@@ -99,8 +99,14 @@ async fn pass_on(mut response: Response<Incoming>, send: &mut SendStream) -> Res
     end_to_end(&mut headers);
     send.send_head(response.status(), &dated(headers)).await?;
     while let Some(frame) = response.body_mut().frame().await {
-        if let Ok(data) = frame?.into_data() {
-            send.send_data(data).await?;
+        match frame.map(Frame::into_data) {
+            Ok(Ok(data)) => send.send_data(data).await?,
+            // Trailers.
+            Ok(Err(_)) => {}
+            Err(e) => {
+                send.flush().await;
+                return Err(e.into());
+            }
         }
     }
     send.finish()
@@ -132,7 +138,7 @@ async fn unavailable(error: &anyhow::Error, is_head: bool, send: &mut SendStream
 fn to_http1(client: IpAddr, request: Request, has_body: bool) -> Result<http::Request<()>> {
     let mut headers = request.headers;
     end_to_end(&mut headers);
-    headers.insert(header::HOST, request.authority.try_into()?);
+    headers.insert(header::HOST, request.host.try_into()?);
     if has_body && request.content_length.is_none() {
         let chunked = HeaderValue::from_static("chunked");
         headers.insert(header::TRANSFER_ENCODING, chunked);
@@ -200,6 +206,7 @@ mod tests {
             method: Method::GET,
             protocol: None,
             authority: "example.org".into(),
+            host: "example.org".into(),
             path: "/a?b=<\"{^}\">".into(),
             headers,
             content_length: None,
