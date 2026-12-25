@@ -9,7 +9,7 @@ use std::time::Duration;
 use common::{H3, Running, USER, echo, lossy, server};
 use http::{Method, StatusCode};
 use kanade_client::inbound::{self, Kind};
-use kanade_client::inbound_udp::{self, Listener};
+use kanade_client::inbound_udp::{self, Flows, Listener};
 use kanade_client::recovery::{self, Status};
 use kanade_client::relay::{Relay, Upstream};
 use kanade_client::tunnel::Client;
@@ -27,7 +27,8 @@ fn client(server: &Running, address: SocketAddr) -> Arc<Client<H3>> {
 async fn listen(kind: Kind, client: &Arc<Client<H3>>) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    tokio::spawn(inbound::serve(listener, kind, Arc::clone(client)));
+    let flows = Arc::new(Flows::new(Arc::clone(client)));
+    tokio::spawn(inbound::serve(listener, kind, Arc::clone(client), flows));
     address
 }
 
@@ -223,7 +224,8 @@ fn forward_udp(target: SocketAddr, client: &Arc<Client<H3>>) -> SocketAddr {
     let listener = Listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let address = listener.local_addr().unwrap();
     let target = target.to_string().parse().unwrap();
-    tokio::spawn(inbound_udp::serve(listener, target, Arc::clone(client)));
+    let flows = Arc::new(Flows::new(Arc::clone(client)));
+    tokio::spawn(inbound_udp::forward(listener, target, flows));
     address
 }
 
@@ -259,6 +261,69 @@ async fn udp_packets_of_every_size() {
     while let Some(done) = senders.join_next().await {
         done.unwrap();
     }
+}
+
+/// Ask for a UDP association. Returns its connection and where to send.
+async fn associate(inbound: SocketAddr, port: u16) -> (TcpStream, SocketAddr) {
+    let mut tcp = TcpStream::connect(inbound).await.unwrap();
+    let mut request = b"\x05\x01\x00\x05\x03\x00\x01\0\0\0\0".to_vec();
+    request.extend_from_slice(&port.to_be_bytes());
+    tcp.write_all(&request).await.unwrap();
+    let mut reply = [0; 12];
+    tcp.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply[..10], [5, 0, 5, 0, 0, 1, 127, 0, 0, 1]);
+    let port = u16::from_be_bytes([reply[10], reply[11]]);
+    (tcp, ([127, 0, 0, 1], port).into())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn udp_over_socks5() {
+    let server = server(None, true);
+    let client = client(&server, server.address);
+    let socks = listen(Kind::Socks5(None), &client).await;
+    let (tcp, relay) = associate(socks, 0).await;
+    let socket = udp_socket(relay).await;
+    let mut buf = [0; 2048];
+    let mut packets = Vec::new();
+    for payload in [&b""[..], b"hello", &[7; 1400]] {
+        // Two targets on one socket; answers say which one they are from.
+        for echo in [udp_echo().await, udp_echo().await] {
+            let mut packet = b"\0\0\0\x01\x7f\0\0\x01".to_vec();
+            packet.extend_from_slice(&echo.port().to_be_bytes());
+            packet.extend_from_slice(payload);
+            socket.send(&packet).await.unwrap();
+            let reply = timeout(Duration::from_secs(5), socket.recv(&mut buf));
+            let len = reply.await.unwrap().unwrap();
+            assert!(buf[..len] == packet, "{:?}", &buf[..len.min(20)]);
+            packets.push(packet);
+        }
+    }
+
+    // Everything ends with the connection.
+    let mut open = client.open_tunnels();
+    assert_eq!(*open.borrow(), packets.len());
+    drop(tcp);
+    let closed = open.wait_for(|n| *n == 0);
+    timeout(Duration::from_secs(5), closed)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Who announces a port has to use it, and a fragment goes nowhere.
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let (_tcp, relay) = associate(socks, port).await;
+    let stranger = udp_socket(relay).await;
+    stranger.send(&packets[2]).await.unwrap();
+    let mut fragment = packets[2].clone();
+    fragment[2] = 1;
+    socket.send_to(&fragment, relay).await.unwrap();
+    socket.send_to(&packets[3], relay).await.unwrap();
+    let reply = timeout(Duration::from_secs(5), socket.recv(&mut buf));
+    let len = reply.await.unwrap().unwrap();
+    assert_eq!(buf[..len], packets[3]);
+    assert!(stranger.try_recv(&mut buf).is_err());
+    assert_eq!(client.open_tunnels().borrow().to_owned(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

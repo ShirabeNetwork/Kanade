@@ -1,4 +1,5 @@
-//! The server half of a SOCKS5 handshake (RFC 1928, RFC 1929), CONNECT only.
+//! The server half of SOCKS5 (RFC 1928, RFC 1929): the handshake for CONNECT
+//! and UDP ASSOCIATE, and the header of UDP packets.
 //!
 //! ```
 //! use kanade_proto::socks5::{Handshake, Progress};
@@ -16,7 +17,7 @@
 //! ```
 
 use std::fmt;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, SocketAddr};
 
 use crate::target::{Host, Target};
 
@@ -24,8 +25,10 @@ const VERSION: u8 = 5;
 const NO_AUTH: u8 = 0;
 const PASSWORD: u8 = 2;
 const NO_ACCEPTABLE_METHOD: u8 = 0xff;
+const CONNECT: u8 = 1;
+const UDP_ASSOCIATE: u8 = 3;
 
-/// Reply codes for a CONNECT request.
+/// Reply codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Reply {
@@ -45,6 +48,47 @@ impl Reply {
     }
 }
 
+/// The answer to UDP ASSOCIATE: send packets to `relay`.
+pub fn associated(relay: SocketAddr) -> Vec<u8> {
+    let mut message = vec![VERSION, Reply::Succeeded as u8, 0];
+    match relay.ip() {
+        IpAddr::V4(ip) => {
+            message.push(1);
+            message.extend_from_slice(&ip.octets());
+        }
+        IpAddr::V6(ip) => {
+            message.push(4);
+            message.extend_from_slice(&ip.octets());
+        }
+    }
+    message.extend_from_slice(&relay.port().to_be_bytes());
+    message
+}
+
+/// Take a UDP packet from the client apart into its header, which names the
+/// target, and what is for the target. The same header, in front of an answer,
+/// says where that comes from. Fragments are not supported; nobody sends any.
+pub fn split_packet(packet: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut r = Cursor(packet);
+    let [_, _, 0, kind] = r.array()? else {
+        return None;
+    };
+    r.host(kind)?.ok()?;
+    r.array::<2>()?;
+    packet.split_at_checked(packet.len() - r.0.len())
+}
+
+/// The target in a header from [`split_packet`].
+pub fn packet_target(header: &[u8]) -> Result<Target, Rejected> {
+    let mut r = Cursor(header);
+    let [_, _, _, kind] = r.array().ok_or(Rejected::BadAddress)?;
+    let host = r.host(kind).ok_or(Rejected::BadAddress)??;
+    match (host.into_host()?, r.array().map(u16::from_be_bytes)) {
+        (_, None | Some(0)) => Err(Rejected::BadAddress),
+        (host, Some(port)) => Ok(Target { host, port }),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Progress {
     /// Send the output, then read more input.
@@ -52,6 +96,10 @@ pub enum Progress {
     /// Send the output, open the tunnel, then send a [`Reply`]. Input left
     /// in the buffer belongs to the tunnel.
     Connect(Target),
+    /// Send the output, then the answer from [`associated`]. If not zero, the
+    /// client's packets will come from this port. They may come until the
+    /// client closes the connection.
+    Associate(u16),
 }
 
 /// The client cannot be served. Send the output, then close.
@@ -151,43 +199,39 @@ impl<'a> Handshake<'a> {
                     if version != VERSION {
                         return Err(Rejected::NotSocks5);
                     }
-                    let host = match kind {
-                        1 => r
-                            .array()
-                            .map(|a: [u8; 4]| Ok(Host::Ip(Ipv4Addr::from(a).into()))),
-                        3 => r.counted().map(|name| {
-                            std::str::from_utf8(name)
-                                .ok()
-                                .and_then(|n| Host::parse(n).ok())
-                                .ok_or(Rejected::BadAddress)
-                        }),
-                        4 => r
-                            .array()
-                            .map(|a: [u8; 16]| Ok(Host::Ip(Ipv6Addr::from(a).into()))),
-                        _ => Some(Err(Rejected::BadAddress)),
+                    let host = match r.host(kind) {
+                        None => return Ok(Progress::NeedMore),
+                        Some(Err(e)) => Err(e),
+                        // UDP ASSOCIATE says here where packets will come
+                        // from. Clients rarely know and say anything.
+                        Some(Ok(_)) if command == UDP_ASSOCIATE => Ok(None),
+                        Some(Ok(host)) => host.into_host().map(Some),
                     };
                     let host = match host {
-                        None => return Ok(Progress::NeedMore),
-                        Some(Err(e)) => {
+                        Ok(host) => host,
+                        Err(e) => {
                             output.extend_from_slice(&Reply::AddressTypeNotSupported.message());
                             return Err(e);
                         }
-                        Some(Ok(host)) => host,
                     };
                     let Some(port) = r.array().map(u16::from_be_bytes) else {
                         return Ok(Progress::NeedMore);
                     };
-                    if command != 1 {
-                        output.extend_from_slice(&Reply::CommandNotSupported.message());
-                        return Err(Rejected::UnsupportedCommand(command));
-                    }
-                    if port == 0 {
-                        output.extend_from_slice(&Reply::GeneralFailure.message());
-                        return Err(Rejected::BadAddress);
-                    }
+                    let progress = match (command, host, port) {
+                        (UDP_ASSOCIATE, ..) => Progress::Associate(port),
+                        (CONNECT, Some(host), 1..) => Progress::Connect(Target { host, port }),
+                        (CONNECT, ..) => {
+                            output.extend_from_slice(&Reply::GeneralFailure.message());
+                            return Err(Rejected::BadAddress);
+                        }
+                        _ => {
+                            output.extend_from_slice(&Reply::CommandNotSupported.message());
+                            return Err(Rejected::UnsupportedCommand(command));
+                        }
+                    };
                     let rest = r.0.len();
                     input.drain(..input.len() - rest);
-                    return Ok(Progress::Connect(Target { host, port }));
+                    return Ok(progress);
                 }
             }
             let rest = r.0.len();
@@ -215,6 +259,34 @@ impl<'a> Cursor<'a> {
         let (head, rest) = self.0.split_at_checked(len)?;
         self.0 = rest;
         Some(head)
+    }
+
+    /// An address of this kind without its port. `None`: it goes on.
+    fn host(&mut self, kind: u8) -> Option<Result<Address<'a>, Rejected>> {
+        match kind {
+            1 => self.array().map(|a: [u8; 4]| Ok(Address::Ip(a.into()))),
+            3 => self.counted().map(|name| Ok(Address::Name(name))),
+            4 => self.array().map(|a: [u8; 16]| Ok(Address::Ip(a.into()))),
+            _ => Some(Err(Rejected::BadAddress)),
+        }
+    }
+}
+
+/// As it was sent.
+enum Address<'a> {
+    Name(&'a [u8]),
+    Ip(IpAddr),
+}
+
+impl Address<'_> {
+    fn into_host(self) -> Result<Host, Rejected> {
+        match self {
+            Self::Ip(ip) => Ok(Host::Ip(ip)),
+            Self::Name(name) => std::str::from_utf8(name)
+                .ok()
+                .and_then(|name| Host::parse(name).ok())
+                .ok_or(Rejected::BadAddress),
+        }
     }
 }
 
@@ -304,8 +376,8 @@ mod tests {
             Err(Rejected::NotSocks5)
         );
         assert_eq!(
-            after_greeting(b"\x05\x03\x00\x01\0\0\0\0\0\0"),
-            (Err(Rejected::UnsupportedCommand(3)), Some(7))
+            after_greeting(b"\x05\x02\x00\x01\0\0\0\0\0\0"),
+            (Err(Rejected::UnsupportedCommand(2)), Some(7))
         );
         assert_eq!(
             after_greeting(b"\x05\x01\x00\x09\0\0\0\0\0\0"),
@@ -319,5 +391,57 @@ mod tests {
             after_greeting(b"\x05\x01\x00\x03\x03a.b\0\0"),
             (Err(Rejected::BadAddress), Some(1))
         );
+    }
+
+    #[test]
+    fn udp_associate() {
+        for (request, port) in [
+            (&b"\x05\x03\x00\x01\0\0\0\0\0\0"[..], 0),
+            (b"\x05\x03\x00\x01\x7f\0\0\x01\x12\x34", 0x1234),
+            (b"\x05\x03\x00\x03\0\0\0", 0),
+        ] {
+            let input = [b"\x05\x01\x00", request].concat();
+            for step in 1..=input.len() {
+                let (result, output, rest) = run(None, &input, step);
+                assert_eq!(result, Ok(Progress::Associate(port)));
+                assert_eq!(output, [5, 0]);
+                assert!(rest.is_empty());
+            }
+        }
+        assert_eq!(
+            associated("127.0.0.1:4660".parse().unwrap()),
+            b"\x05\0\0\x01\x7f\0\0\x01\x12\x34"
+        );
+        assert_eq!(
+            associated("[::1]:80".parse().unwrap()),
+            b"\x05\0\0\x04\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\0\x50"
+        );
+    }
+
+    #[test]
+    fn udp_packets() {
+        for (header, target) in [
+            (&b"\0\0\0\x01\xc0\x00\x02\x01\x00\x35"[..], "192.0.2.1:53"),
+            (b"\0\0\0\x03\x03a.b\x01\xbb", "a.b:443"),
+            (
+                b"\0\0\0\x04\x20\x01\x0d\xb8\0\0\0\0\0\0\0\0\0\0\0\x01\x00\x35",
+                "[2001:db8::1]:53",
+            ),
+        ] {
+            for payload in [&b""[..], b"\0", b"hello"] {
+                let packet = [header, payload].concat();
+                assert_eq!(split_packet(&packet), Some((header, payload)));
+            }
+            assert_eq!(packet_target(header), Ok(target.parse().unwrap()));
+            for len in 0..header.len() {
+                assert_eq!(split_packet(&header[..len]), None);
+                assert!(packet_target(&header[..len]).is_err());
+            }
+        }
+        // A fragment, an unknown kind of address, port 0 and a strange name.
+        assert_eq!(split_packet(b"\0\0\x01\x01\xc0\0\x02\x01\0\x35x"), None);
+        assert_eq!(split_packet(b"\0\0\0\x02\xc0\0\x02\x01\0\x35x"), None);
+        assert!(packet_target(b"\0\0\0\x01\xc0\0\x02\x01\0\0").is_err());
+        assert!(packet_target(b"\0\0\0\x03\x03a/b\0\x35").is_err());
     }
 }

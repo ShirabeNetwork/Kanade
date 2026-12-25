@@ -1,6 +1,6 @@
 //! A minimal kanade client.
 //!
-//! It accepts SOCKS5 connections and static forwards and carries them to one
+//! It accepts SOCKS5 and static forwards, TCP and UDP, and carries them to one
 //! server in HTTP/3 CONNECT tunnels. There is no routing, no DNS and no
 //! system integration.
 //!
@@ -32,7 +32,7 @@ use tokio::task::JoinSet;
 
 use config::{Config, Loss};
 use cronet::{Engine, Library};
-use inbound_udp::Listener;
+use inbound_udp::{Flows, Listener};
 use relay::Relay;
 use tunnel::Client;
 
@@ -89,13 +89,15 @@ pub async fn run(config: Config) -> Result<()> {
         library.version(),
         config.transport.loss
     );
+    let flows = Arc::new(Flows::new(Arc::clone(&client)));
     for (listener, kind) in listeners {
         tracing::info!("{} on {}", kind, listener.local_addr()?);
-        tasks.spawn(inbound::serve(listener, kind, Arc::clone(&client)));
+        let (client, flows) = (Arc::clone(&client), Arc::clone(&flows));
+        tasks.spawn(inbound::serve(listener, kind, client, flows));
     }
     for (socket, target) in sockets {
         tracing::info!("UDP forward to {target} on {}", socket.local_addr()?);
-        tasks.spawn(inbound_udp::serve(socket, target, Arc::clone(&client)));
+        tasks.spawn(inbound_udp::forward(socket, target, Arc::clone(&flows)));
     }
     while let Some(ended) = tasks.join_next().await {
         ended?;

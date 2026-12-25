@@ -11,6 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
+use crate::inbound_udp::{self, Flows};
 use crate::transport::Transport;
 use crate::tunnel::{Client, Refused};
 
@@ -39,8 +40,13 @@ impl fmt::Debug for Kind {
     }
 }
 
-/// Accept connections for ever.
-pub async fn serve<T: Transport>(listener: TcpListener, kind: Kind, client: Arc<Client<T>>) {
+/// Accept connections for ever. `flows` are for UDP over SOCKS5.
+pub async fn serve<T: Transport>(
+    listener: TcpListener,
+    kind: Kind,
+    client: Arc<Client<T>>,
+    flows: Arc<Flows<T>>,
+) {
     let kind = Arc::new(kind);
     loop {
         let (tcp, peer) = match listener.accept().await {
@@ -52,9 +58,9 @@ pub async fn serve<T: Transport>(listener: TcpListener, kind: Kind, client: Arc<
                 continue;
             }
         };
-        let (kind, client) = (Arc::clone(&kind), Arc::clone(&client));
+        let (kind, client, flows) = (Arc::clone(&kind), Arc::clone(&client), Arc::clone(&flows));
         tokio::spawn(async move {
-            if let Err(e) = connection(tcp, &kind, &client).await {
+            if let Err(e) = connection(tcp, &kind, &client, &flows).await {
                 tracing::debug!("{peer}: {e:#}");
             }
         });
@@ -65,15 +71,22 @@ async fn connection<T: Transport>(
     mut tcp: TcpStream,
     kind: &Kind,
     client: &Client<T>,
+    flows: &Flows<T>,
 ) -> Result<()> {
     tcp.set_nodelay(true)?;
     let (target, early) = match kind {
         Kind::Forward(target) => (target.clone(), Vec::new()),
         Kind::Socks5(login) => {
             let login = login.as_ref().map(|(n, p)| (n.as_str(), p.as_str()));
-            timeout(HANDSHAKE_TIMEOUT, handshake(&mut tcp, login))
+            let request = timeout(HANDSHAKE_TIMEOUT, handshake(&mut tcp, login))
                 .await
-                .context("the SOCKS5 handshake took too long")??
+                .context("the SOCKS5 handshake took too long")??;
+            match request {
+                Request::Connect(target, early) => (target, early),
+                Request::Associate(port) => {
+                    return inbound_udp::associate(&mut tcp, port, flows).await;
+                }
+            }
         }
     };
     let opened = client.open(&target).await;
@@ -97,8 +110,15 @@ async fn connection<T: Transport>(
     }
 }
 
-/// The target and what the client sent beyond the handshake.
-async fn handshake(tcp: &mut TcpStream, login: Option<(&str, &str)>) -> Result<(Target, Vec<u8>)> {
+/// What a SOCKS5 client asks for.
+enum Request {
+    /// With what it sent beyond the handshake.
+    Connect(Target, Vec<u8>),
+    /// UDP, from this port if it is not 0.
+    Associate(u16),
+}
+
+async fn handshake(tcp: &mut TcpStream, login: Option<(&str, &str)>) -> Result<Request> {
     let mut handshake = Handshake::new(login);
     let mut input = Vec::with_capacity(1024);
     let mut output = Vec::new();
@@ -107,8 +127,10 @@ async fn handshake(tcp: &mut TcpStream, login: Option<(&str, &str)>) -> Result<(
         let progress = handshake.advance(&mut input, &mut output);
         tcp.write_all(&output).await?;
         output.clear();
-        if let Progress::Connect(target) = progress? {
-            return Ok((target, input));
+        match progress? {
+            Progress::NeedMore => {}
+            Progress::Connect(target) => return Ok(Request::Connect(target, input)),
+            Progress::Associate(port) => return Ok(Request::Associate(port)),
         }
     }
 }
