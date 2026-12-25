@@ -116,7 +116,7 @@ To everybody who is not a user, this server looks like [Envoy](https://www.envoy
 | CONNECT without valid credentials | an empty 404 |
 | extended CONNECT without valid credentials | an empty 403, or an empty 404 without a fallback |
 
-`scripts/envoy.py` puts more than 300 questions to this server and to a real Envoy, with a website, with one that is down, and with none. CI runs it for every change and fails if an answer differs that is not on this list:
+`scripts/envoy.py` puts some 400 questions to this server and to a real Envoy, with a website, with one that is down, and with none. CI runs it for every change and fails if an answer differs that is not on this list:
 
 - the first packets of the handshake have other sizes, because Envoy sends an acknowledgement on its own first;
 - the connection ID that a client gets in reserve is random, not a hash of the first one;
