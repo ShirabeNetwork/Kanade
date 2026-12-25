@@ -9,6 +9,7 @@
 //! - [`padding`]: the NaiveProxy tunnel padding and its negotiation;
 //! - [`basic`]: HTTP Basic credentials;
 //! - [`target`]: `host:port` authorities;
+//! - [`uri`]: `kanade://` links;
 //! - [`socks5`]: the server half of a SOCKS5 handshake;
 //! - [`aged`]: the bounded map behind all of the above.
 //!
@@ -26,3 +27,4 @@ pub mod pairing;
 pub mod recovery;
 pub mod socks5;
 pub mod target;
+pub mod uri;

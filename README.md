@@ -113,6 +113,13 @@ kanade-client --config client.toml
 curl --proxy socks5h://127.0.0.1:1080 https://example.org/
 ```
 
+**Links.** The server can print a `kanade://` link for each user, and the client can take its server from one ([details](docs/manual.md#4-running-the-client)):
+
+```sh
+kanade-server --config server.toml --link proxy.example.org > link.txt
+kanade-client --config client.toml --from-uri < link.txt
+```
+
 ## Documentation
 
 The [technical manual](docs/manual.md) covers every option, the wire protocol with test vectors, what the design does and does not protect against, and the measurements behind the defaults.

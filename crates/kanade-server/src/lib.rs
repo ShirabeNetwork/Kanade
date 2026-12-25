@@ -5,10 +5,12 @@
 //! does not obtain certificates, serve files or listen on TCP.
 //!
 //! - [`config`]: the TOML file;
+//! - [`link`]: `kanade://` links for its users;
 //! - [`Server`]: the running server.
 
 pub mod config;
 mod fallback;
+pub mod link;
 mod serve;
 mod tap;
 mod tunnel;

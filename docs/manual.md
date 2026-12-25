@@ -42,6 +42,7 @@ Downloads depend on the server's congestion control, whatever the client chooses
 ```sh
 kanade-server --config server.toml   # run
 kanade-server --config server.toml --check   # only check the file and certificate
+kanade-server --config server.toml --link proxy.example.org   # print links for the users
 ```
 
 | Key | Default | Meaning |
@@ -54,6 +55,8 @@ kanade-server --config server.toml --check   # only check the file and certifica
 | `fallback.upstream` | none | `host:port` of a plain HTTP/1.1 server. Without it, visitors get an empty 404. |
 
 Unknown keys are errors. `RUST_LOG=debug` shows why individual requests fail; it also shows the targets users connect to.
+
+**Links.** `--link HOST[:PORT]` prints one [`kanade://` link](#56-links) per user, passwords included, and exits. It opens no socket and does not read the certificate. `HOST` is the name that clients connect to; the port is the one in `listen` unless given. `--loss recovery` makes links that ask for `recovery`; otherwise they say `b2on`.
 
 **Certificate.** Any tool that writes PEM files will do. On Unix, send the server `SIGHUP` after a renewal. Existing connections stay, and if the new files are unusable the server keeps the old certificate.
 
@@ -97,6 +100,17 @@ kanade-client --config client.toml
 | `forward[].listen`, `forward[].target` | | Carry every connection to `listen` to the TCP address `target`. |
 
 Relative paths are relative to the configuration file. Unknown keys are errors.
+
+**Links.** With `--from-uri`, the server and the loss strategy come from a [`kanade://` link](#56-links). It replaces the sections `[server]` and `[transport]`, `ip` and `ca` included; the file may leave them out, but still has to say where libcronet is and what to listen on.
+
+```sh
+kanade-client --config client.toml --from-uri < link.txt   # the first line of standard input
+KANADE_URI='kanade://...' kanade-client --from-uri         # the variable, if it is set
+kanade-client --from-uri 'kanade://...'                    # shows the password in the process list
+kanade-client --from-uri --print-config < link.txt         # print the two sections and exit
+```
+
+`KANADE_URI` alone does nothing without `--from-uri`. This client always offers padding, sends no extra headers and has no use for the name: it warns about `padding=0`, `extra-headers` and unknown parameters, and goes on. It cannot use a link with an IP address, since `server.name` must be a domain name.
 
 SOCKS5 supports CONNECT only: no UDP, no BIND. Applications should send names, not addresses (`socks5h` in curl), or their DNS requests leave the tunnel. The SOCKS5 reply is sent after the server has connected to the target, so failures are reported as such, at the cost of one round trip.
 
@@ -208,6 +222,183 @@ delay 50 ms, 80 expected, 72 arrived, 8 missing, 1 late, 6 rebuilt:
 
 The tests in `crates/kanade-proto` check the same bytes.
 
+### 5.6 Links
+
+A link holds what a client needs to know about a server:
+
+```text
+kanade://user:password@host[:port][/][?loss=b2on|recovery][&padding=1|0|true|false][&extra-headers=...][#name]
+```
+
+**Reading.** At most 64 KiB, without spaces and ASCII control characters. Percent-encoding must be valid and decode to UTF-8 everywhere.
+
+- *Scheme:* `kanade`, in any case.
+- *User name and password:* required, neither empty, at most 1024 bytes each, no ASCII control characters, no colon in the user name. The last `@` ends them and the first `:` separates them, both before decoding. `+` is a plus sign.
+- *Host:* a domain name (labels of 1 to 63 letters, digits, `-` and `_`, at most 253 bytes, one dot at the end allowed), an IPv4 address, or an IPv6 address in brackets. Names are read in lower case, addresses in their usual short form. A name whose last label is a number (`127.1`, `0x7f.1`) is an error. With `loss=recovery`, the host must be a name.
+- *Port:* 1 to 65535, at most five digits. A missing or empty port is 443.
+- *Path:* nothing or `/`.
+- *Parameters:* at most 32, form-encoded (`+` is a space). Names and values are case-sensitive. Those in the table may appear once; others are ignored, and the user is told.
+- *Name:* what to call the server. `+` is a plus sign; white space around the name is dropped; at most 256 bytes are left. Without one, the server is called `host:port`.
+
+| Parameter | Default | Values |
+|---|---|---|
+| `loss` | `b2on` | `b2on` or `recovery`; there is no third value |
+| `padding` | `1` | `1` or `true`: offer padding; `0` or `false`: do not |
+| `extra-headers` | none | Headers for every CONNECT request, as NaiveProxy's `--extra-headers`: `Name: value` lines separated by CRLF or LF. Blank lines and white space around values are dropped. Names are HTTP tokens and must not repeat in any case; values have no control characters but tabs. At most 32 headers, 8192 bytes of names and values, and 16384 bytes of text |
+
+A client that cannot turn padding off or send extra headers still checks these parameters, then ignores them and tells the user. It must not refuse the link.
+
+**Writing.** In this order: `kanade://`, user name, `:`, password, `@`, host, the port unless it is 443, `?loss=` with either value, `&padding=0` if padding is off, `&extra-headers=` if there are any (`Name: value`, joined by CRLF), and `#` with the name if there is one. Everything except letters, digits, `-`, `.`, `_` and `~` is percent-encoded with upper-case digits.
+
+A link contains the password in the clear. Treat it like one.
+
+### 5.7 Link test vectors
+
+`uri` is the link as given and `canonical` as written again; `node` is the name or its replacement. Lines with `invalid` are links that must be refused.
+
+```text
+uri       kanade://alice:secret@proxy.example.org
+host      proxy.example.org
+port      443
+username  alice
+password  secret
+loss      b2on
+padding   true
+node      proxy.example.org:443
+canonical kanade://alice:secret@proxy.example.org?loss=b2on
+
+uri       kanade://alice:secret@proxy.example.org?loss=b2on#Tokyo
+host      proxy.example.org
+port      443
+username  alice
+password  secret
+loss      b2on
+padding   true
+node      Tokyo
+canonical kanade://alice:secret@proxy.example.org?loss=b2on#Tokyo
+
+uri       kanade://alice:secret@proxy.example.org:8443/?loss=recovery#HK%2001
+host      proxy.example.org
+port      8443
+username  alice
+password  secret
+loss      recovery
+padding   true
+node      HK 01
+canonical kanade://alice:secret@proxy.example.org:8443?loss=recovery#HK%2001
+
+uri       KANADE://alice:secret@Proxy.Example.ORG:443/?padding=true
+host      proxy.example.org
+port      443
+username  alice
+password  secret
+loss      b2on
+padding   true
+node      proxy.example.org:443
+canonical kanade://alice:secret@proxy.example.org?loss=b2on
+
+uri       kanade://us%40er:p%3Aa%2Fs%2Bs+%25:%22@proxy.example.org:?padding=0
+host      proxy.example.org
+port      443
+username  us@er
+password  p:a/s+s+%:"
+loss      b2on
+padding   false
+node      proxy.example.org:443
+canonical kanade://us%40er:p%3Aa%2Fs%2Bs%2B%25%3A%22@proxy.example.org?loss=b2on&padding=0
+
+uri       kanade://alice:secret@proxy.example.org?padding=false&loss=recovery#%E6%9D%B1%E4%BA%AC+1
+host      proxy.example.org
+port      443
+username  alice
+password  secret
+loss      recovery
+padding   false
+node      東京+1
+canonical kanade://alice:secret@proxy.example.org?loss=recovery&padding=0#%E6%9D%B1%E4%BA%AC%2B1
+
+uri       kanade://alice:secret@proxy.example.org?extra-headers=X-Foo%3A%20bar%0D%0AX-Baz%3A+q%2Bx&padding=1#n
+host      proxy.example.org
+port      443
+username  alice
+password  secret
+loss      b2on
+padding   true
+header    X-Foo: bar
+header    X-Baz: q+x
+node      n
+canonical kanade://alice:secret@proxy.example.org?loss=b2on&extra-headers=X-Foo%3A%20bar%0D%0AX-Baz%3A%20q%2Bx#n
+
+uri       kanade://alice:secret@192.0.2.1:8443?loss=b2on
+host      192.0.2.1
+port      8443
+username  alice
+password  secret
+loss      b2on
+padding   true
+node      192.0.2.1:8443
+canonical kanade://alice:secret@192.0.2.1:8443?loss=b2on
+
+uri       kanade://alice:secret@[2001:DB8:0::1]#%20
+host      2001:db8::1
+port      443
+username  alice
+password  secret
+loss      b2on
+padding   true
+node      [2001:db8::1]:443
+canonical kanade://alice:secret@[2001:db8::1]?loss=b2on
+
+uri       kanade://alice:secret@proxy.example.org?future=1&loss=recovery&Loss=b2on&#n
+host      proxy.example.org
+port      443
+username  alice
+password  secret
+loss      recovery
+padding   true
+ignored   future
+ignored   Loss
+node      n
+canonical kanade://alice:secret@proxy.example.org?loss=recovery#n
+
+invalid   https://alice:secret@proxy.example.org
+invalid   kanade:alice:secret@proxy.example.org
+invalid   kanade://proxy.example.org
+invalid   kanade://alice@proxy.example.org
+invalid   kanade://alice:@proxy.example.org
+invalid   kanade://:secret@proxy.example.org
+invalid   kanade://al%3Aice:secret@proxy.example.org
+invalid   kanade://alice:sec%0Aret@proxy.example.org
+invalid   kanade://alice:sec%zzret@proxy.example.org
+invalid   kanade://alice:%FF@proxy.example.org
+invalid   kanade://alice:secret@
+invalid   kanade://alice:secret@proxy..example.org
+invalid   kanade://alice:secret@proxy%2Eexample.org
+invalid   kanade://alice:secret@127.1
+invalid   kanade://alice:secret@2001:db8::1
+invalid   kanade://alice:secret@[2001:db8::1
+invalid   kanade://alice:secret@proxy.example.org:0
+invalid   kanade://alice:secret@proxy.example.org:65536
+invalid   kanade://alice:secret@proxy.example.org:+443
+invalid   kanade://alice:secret@proxy.example.org/path
+invalid   kanade://alice:secret@proxy.example.org?loss=off
+invalid   kanade://alice:secret@proxy.example.org?loss=
+invalid   kanade://alice:secret@proxy.example.org?loss=RECOVERY
+invalid   kanade://alice:secret@proxy.example.org?loss=b2on&loss=b2on
+invalid   kanade://alice:secret@proxy.example.org?padding=yes
+invalid   kanade://alice:secret@proxy.example.org?padding=1&padding=0
+invalid   kanade://alice:secret@192.0.2.1?loss=recovery
+invalid   kanade://alice:secret@[2001:db8::1]?loss=recovery
+invalid   kanade://alice:secret@proxy.example.org?extra-headers=X-Foo
+invalid   kanade://alice:secret@proxy.example.org?extra-headers=X%20Foo%3A1
+invalid   kanade://alice:secret@proxy.example.org?extra-headers=X-Foo%3A%00
+invalid   kanade://alice:secret@proxy.example.org?extra-headers=X-Foo%3A1%0D%0Ax-foo%3A2
+invalid   kanade://alice:secret@proxy.example.org?extra-headers=A%3A1&extra-headers=B%3A2
+invalid   kanade://alice:secret@proxy.example.org#%zz
+```
+
+The tests in `crates/kanade-proto` read this block.
+
 ## 6. What it protects against, and what not
 
 **Protected.** The content of tunnels, their targets and the credentials are inside TLS 1.3 between Chromium and the server. An observer sees a QUIC connection of Chromium's to the server's name and address. Somebody who probes the server without credentials sees the fallback website.
@@ -251,7 +442,7 @@ So `b2on` is responsible for nearly all of the gain, and it is the default. Not 
 
 | Crate | Contents | I/O |
 |---|---|---|
-| `kanade-proto` | Padding, credentials, targets, SOCKS5, pairing, recovery | none: no sockets, clock, threads or random generator; time and randomness are arguments |
+| `kanade-proto` | Padding, credentials, targets, links, SOCKS5, pairing, recovery | none: no sockets, clock, threads or random generator; time and randomness are arguments |
 | `kanade-link` | A recovery engine behind a lock, with a clock and a wake-up | clock only |
 | `kanade-client` | Cronet binding, relay, supervisor, listeners | all |
 | `kanade-server` | QUIC, HTTP/3, tunnels, fallback | all |

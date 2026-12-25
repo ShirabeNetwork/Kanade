@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use kanade_proto::target::{Host, Target};
+use kanade_proto::uri::KanadeUri;
 use serde::Deserialize;
 
 use crate::relay::Upstream;
@@ -128,11 +129,13 @@ fn default_port() -> u16 {
 }
 
 impl Config {
-    pub fn load(path: &Path) -> Result<Self> {
+    /// Read the file. With a link, the server and the loss strategy come from
+    /// it, and `[server]` and `[transport]` in the file do not matter.
+    pub fn load(path: &Path, link: Option<&KanadeUri>) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("cannot read {}", path.display()))?;
-        let mut config: Self =
-            toml::from_str(&text).with_context(|| format!("in {}", path.display()))?;
+        let mut config =
+            Self::parse(&text, link).with_context(|| format!("in {}", path.display()))?;
         config.check()?;
         // Paths are relative to the file that names them.
         if let Some(directory) = path.parent() {
@@ -142,6 +145,16 @@ impl Config {
             }
         }
         Ok(config)
+    }
+
+    fn parse(text: &str, link: Option<&KanadeUri>) -> Result<Self> {
+        let Some(link) = link else {
+            return Ok(toml::from_str(text)?);
+        };
+        let mut sections: toml::Table = toml::from_str(text)?;
+        let from_link: toml::Table = toml::from_str(&link.to_client_toml_fragment())?;
+        sections.extend(from_link);
+        Ok(sections.try_into()?)
     }
 
     fn check(&self) -> Result<()> {
@@ -223,6 +236,62 @@ mod tests {
     #[test]
     fn the_example_is_valid() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/client.toml");
-        Config::load(&path).unwrap();
+        Config::load(&path, None).unwrap();
+    }
+
+    const NO_SERVER: &str = r#"
+        [cronet]
+        library = "libcronet.so"
+        [[socks5]]
+        listen = "127.0.0.1:1080"
+    "#;
+
+    /// Every link in the manual, read as this client's configuration.
+    #[test]
+    fn links_are_configurations() {
+        let manual = include_str!("../../../docs/manual.md");
+        let links: Vec<KanadeUri> = manual
+            .lines()
+            .filter_map(|line| line.strip_prefix("uri "))
+            .map(|link| link.trim_start().parse().unwrap())
+            .collect();
+        assert_eq!(links.len(), 10);
+        for link in links {
+            // The fragment is a whole file together with the other sections.
+            let text = format!("{}{NO_SERVER}", link.to_client_toml_fragment());
+            let config: Config = toml::from_str(&text).unwrap();
+            assert_eq!(config.server.port, link.port);
+            assert_eq!(config.server.username, link.username);
+            assert_eq!(config.server.password, link.password);
+            assert_eq!(
+                format!("{:?}", config.transport.loss).to_lowercase(),
+                link.loss.as_str()
+            );
+            match &link.host {
+                Host::Name(name) => {
+                    assert_eq!(config.server.name, *name);
+                    config.check().unwrap();
+                }
+                Host::Ip(_) => assert!(config.check().is_err()),
+            }
+        }
+    }
+
+    #[test]
+    fn a_link_replaces_the_server_in_the_file() {
+        let link: KanadeUri = "kanade://bob:p%22w@new.example:8443?loss=recovery"
+            .parse()
+            .unwrap();
+        for file in [MINIMAL, NO_SERVER] {
+            let config = Config::parse(file, Some(&link)).unwrap();
+            config.check().unwrap();
+            assert_eq!(config.server.name, "new.example");
+            assert_eq!(config.server.port, 8443);
+            assert_eq!(config.server.username, "bob");
+            assert_eq!(config.server.password, "p\"w");
+            assert_eq!(config.transport.loss, Loss::Recovery);
+            assert_eq!(config.socks5.len(), 1);
+        }
+        assert!(Config::parse(NO_SERVER, None).is_err());
     }
 }

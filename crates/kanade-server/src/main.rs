@@ -2,7 +2,8 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Parser;
-use kanade_server::{Server, config::Config};
+use kanade_proto::uri::Loss;
+use kanade_server::{Server, config::Config, link};
 use tracing_subscriber::EnvFilter;
 
 /// Minimal kanade server.
@@ -16,6 +17,14 @@ struct Args {
     /// configured address for a moment.
     #[arg(long)]
     check: bool,
+    /// Print a kanade:// link for every user, password included, and exit.
+    /// ADDRESS is what clients connect to, HOST[:PORT]; the port is the one
+    /// in `listen` unless given.
+    #[arg(long, value_name = "ADDRESS", conflicts_with = "check")]
+    link: Option<String>,
+    /// The loss strategy in the links: b2on (the default) or recovery.
+    #[arg(long, requires = "link")]
+    loss: Option<Loss>,
 }
 
 #[tokio::main]
@@ -26,7 +35,14 @@ async fn main() -> Result<()> {
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .init();
-    let server = Server::bind(Config::load(&args.config)?)?;
+    let config = Config::load(&args.config)?;
+    if let Some(address) = &args.link {
+        for link in link::links(&config, address, args.loss.unwrap_or_default())? {
+            println!("{link}");
+        }
+        return Ok(());
+    }
+    let server = Server::bind(config)?;
     if args.check {
         return Ok(());
     }

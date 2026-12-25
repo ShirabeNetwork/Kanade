@@ -5,6 +5,7 @@
 //! system integration.
 //!
 //! - [`config`]: the TOML file;
+//! - [`link`]: `kanade://` links instead of its server;
 //! - [`cronet`]: HTTP/3 as Chromium speaks it;
 //! - [`tunnel`]: CONNECT with padding, over any [`transport`];
 //! - [`relay`] and [`recovery`]: the `recovery` loss strategy;
@@ -13,6 +14,7 @@
 pub mod config;
 pub mod cronet;
 pub mod inbound;
+pub mod link;
 pub mod recovery;
 pub mod relay;
 pub mod transport;
