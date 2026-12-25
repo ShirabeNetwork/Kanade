@@ -1,8 +1,10 @@
 # Kanade Server Deployment with Local Envoy
 
-Production `kanade-server` deployments MUST pair **UDP 443** (`kanade-server`) with a **local Envoy** on the same host serving **TCP 443** (TLS + `Alt-Svc`) and a **loopback-only HTTP/1.1** upstream (`127.0.0.1:8080`) for `fallback.upstream`.
+Production `kanade-server` deployments pair **UDP 443** (`kanade-server`) with an **Envoy** instance serving **TCP 443** (TLS + `Alt-Svc`) and a plain HTTP/1.1 upstream for `fallback.upstream`.
 
-Never point `fallback.upstream` at an external third-party website.
+- **Default (single host):** `fallback.upstream` is restricted to **loopback** (`127.0.0.1:<port>` or `[::1]:<port>`).
+- **Separate Envoy cluster:** If the fallback Envoy runs on another machine or cluster, the machines **MUST be connected over a private mesh / VPC network** (e.g. WireGuard, Tailscale, or internal VPC/K8s network) and you must explicitly set `fallback.allow_private = true`.
+- **Never** point `fallback.upstream` at a public IP or external third-party website (permanently forbidden; plain HTTP/1.1 must never traverse the public internet).
 
 ## 1. `/etc/kanade/server.toml` (`chmod 600`)
 
@@ -24,9 +26,13 @@ key = "/etc/letsencrypt/live/proxy.example.org/privkey.pem"
 name = "alice"
 password = "REPLACE_WITH_LONG_RANDOM_SECRET"
 
-# MUST point to a local loopback Envoy HTTP/1.1 listener (never an external host)
+# Default allows loopback only (127.0.0.1 / [::1]).
+# If fallback Envoy runs on another machine, the machines MUST be mesh/VPC-connected
+# (WireGuard / Tailscale / private VPC) and you must set allow_private = true.
+# Public IPs and external hostnames are always forbidden.
 [fallback]
 upstream = "127.0.0.1:8080"
+# allow_private = false
 ```
 
 Validate before starting:
@@ -166,3 +172,13 @@ WantedBy=multi-user.target
 ```
 
 After ACME certificate renewal, reload both Envoy and `kanade-server` (`systemctl reload kanade-server` sends `SIGHUP`, keeping existing tunnels alive).
+
+## 5. Mandatory Post-Deployment Verification
+
+Run the bundled verifier after starting Envoy and `kanade-server` to verify fallback address policy, Envoy HTTP/1.1 reachability, public TCP 443 SSL/TLS chain & hostname validity, certificate parity with `server.toml`, `Alt-Svc: h3=":443"`, response consistency, and (when `curl` supports HTTP/3) UDP HTTP/3 reachability:
+
+```sh
+python3 scripts/verify-deployment.py \
+  --config /etc/kanade/server.toml \
+  --domain proxy.example.org
+```

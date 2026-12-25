@@ -19,7 +19,8 @@ metadata:
 1. **NEVER point `fallback.upstream` at an external / third-party website or public IP.**
    - `kanade-server` (`v0.2.0` design) aligns its QUIC/HTTP/3 profile with **Envoy** and forwards plain HTTP/1.1 fallback traffic over TCP.
    - An external non-Envoy site causes HTTP/3 vs HTTP fingerprint contradictions, plaintext WAN exposure / unexpected resets, and SSRF risk.
-   - Always run a **local Envoy** on the same host and bind `fallback.upstream` strictly to **loopback** (`127.0.0.1:<port>` or `[::1]:<port>`).
+   - By default, bind `fallback.upstream` strictly to **loopback** (`127.0.0.1:<port>` or `[::1]:<port>`).
+   - If your fallback Envoy runs on **another machine or cluster**, the machines **MUST be connected over a private mesh / VPC network** (WireGuard, Tailscale, VPC/K8s private network) and you must explicitly set `fallback.allow_private = true` (allows RFC1918 `10/8`, `172.16/12`, `192.168/16`, ULA `fc00::/7`, and CGNAT `100.64/10` only — public IPs and hostnames remain permanently forbidden). Never probe third-party public servers to guess whether they run Envoy.
 2. **NEVER pass real passwords or `kanade://` URIs directly on the command line** in shared environments or committed logs (`ps` leaks argv). Pipe via stdin (`--from-uri < link.txt`) or use `KANADE_URI` / a `0600` config file.
 3. **NEVER bind an unauthenticated `[[socks5]]` listener to `0.0.0.0` / `[::]`** without explicit user confirmation (exposes an open proxy to the LAN/internet). Default to `127.0.0.1:1080`.
 4. **NEVER weaken TLS verification (`insecure`) in production.** Use a valid CA-signed certificate (e.g. Let's Encrypt / ACME) matching `server.name`.
@@ -80,17 +81,25 @@ Key steps (full templates in [references/envoy-deployment.md](references/envoy-d
    - `allow_private_targets = false` (blocks loopback, RFC1918, reserved, and the server's own addresses)
    - `[tls]` pointing to `fullchain.pem` and `privkey.pem`
    - `[[users]]` with strong random passwords (names must not contain `:`)
-   - `[fallback] upstream = "127.0.0.1:8080"` (**loopback only — never an external site**)
+   - `[fallback] upstream = "127.0.0.1:8080"` (**loopback by default; for a separate Envoy cluster over a private mesh/VPC, set `allow_private = true` — public IPs and external sites are always forbidden**)
 4. Validate config & cert before starting:
    ```sh
    kanade-server --config /etc/kanade/server.toml --check
    ```
 5. Run under systemd with non-root user + `CAP_NET_BIND_SERVICE`, raised `LimitNOFILE=65536`, and Linux UDP buffer sysctls (`net.core.rmem_max` / `wmem_max >= 8388608`).
-6. Reload renewed TLS certificates without dropping active tunnels:
+6. **Mandatory post-deployment verification (Envoy reachability, SSL/TLS validity, cert parity, `Alt-Svc`, and optional HTTP/3):**
+   Run the bundled verification script after starting Envoy and `kanade-server`, and resolve every `FAIL` before finishing:
+   ```sh
+   python3 scripts/verify-deployment.py \
+     --config /etc/kanade/server.toml \
+     --domain proxy.example.org
+   ```
+   (Supports `--json`, `--connect-ip <IP>`, `--tcp-port 443`, `--udp-port 443`, and `--kanade-bin /path/to/kanade-server`; stdlib-only Python 3.8+, never prints passwords or private keys.)
+7. Reload renewed TLS certificates without dropping active tunnels:
    ```sh
    kill -HUP "$(pidof kanade-server)"
    ```
-7. Print `kanade://` share links for users (pipe directly to a `0600` file, not shared logs):
+8. Print `kanade://` share links for users (pipe directly to a `0600` file, not shared logs):
    ```sh
    kanade-server --config /etc/kanade/server.toml --link proxy.example.org > link.txt
    # Experimental recovery mode link:
