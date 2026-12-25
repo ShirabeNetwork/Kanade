@@ -16,6 +16,7 @@ envoy=$(realpath "$3")
 config=$(realpath "$(dirname "$0")/../examples/envoy-front.yaml")
 loss_rate=${LOSS:-0.03}
 udp=$(realpath "$(dirname "$0")/udp.py")
+ends=$(realpath "$(dirname "$0")/ends.py")
 name=proxy.example.org
 address=192.0.2.6
 ns=kanade-front-$$
@@ -135,6 +136,7 @@ EOF
         got=$(fetch --proxy socks5h://127.0.0.1:1080 --data-binary @data http://127.0.0.1:8080/)
         [ "$got" = "$want" ] || fail "$loss: upload $round"
     done
+    python3 "$ends" 1080 "$ns" || fail "$loss: ends of tunnels"
     # Without recovery, 6 % of the packets get lost there and back, and 11.5 %
     # of those that are cut.
     share=${UDP_SHARE_WITHOUT:-0.88}

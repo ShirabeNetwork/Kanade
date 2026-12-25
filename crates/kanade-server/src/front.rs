@@ -288,7 +288,10 @@ impl Front {
                 let len = messages[i].msg_len as usize;
                 if len > LARGEST {
                     if self.counters.batches.fetch_add(1, Ordering::Relaxed) == 0 {
-                        tracing::warn!("the front batches packets ({len} bytes): no recovery");
+                        tracing::warn!(
+                            "packets come in batches ({len} bytes), so recovery misses them: \
+                             see `prefer_gro` and `tx-udp-segmentation` in examples/envoy-front.yaml"
+                        );
                     }
                     continue;
                 }
