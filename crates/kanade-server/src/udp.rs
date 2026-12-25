@@ -135,6 +135,7 @@ impl Flow {
         quic: &quinn::Connection,
         id: u64,
         parts: bool,
+        largest: usize,
     ) -> Result<()> {
         let mut splitter = Splitter::default();
         let mut context = None;
@@ -171,6 +172,7 @@ impl Flow {
             }
             *lock(&self.active) = Instant::now();
             let max = quic.max_datagram_size().context("no datagrams")?;
+            let max = max.min(largest);
             let mut payloads = Payloads::default();
             let packets = packets.iter().map(|p| &p[..]);
             splitter.split(packets, max - prefix.len(), parts, &mut payloads);
@@ -405,12 +407,14 @@ impl Flows {
 
 impl Open<'_> {
     /// Run until the client ends the stream or nothing has happened for long.
+    /// No datagram gets larger than `largest`.
     pub async fn run(
         self,
         quic: &quinn::Connection,
         send: &mut SendStream,
         recv: &mut RecvStream,
         parts: bool,
+        largest: usize,
     ) -> Result<()> {
         let flow = &self.flow;
         let body = async {
@@ -430,7 +434,7 @@ impl Open<'_> {
         };
         tokio::select! {
             r = body => r,
-            r = flow.packets_to_client(quic, self.registered.id, parts) => r,
+            r = flow.packets_to_client(quic, self.registered.id, parts, largest) => r,
         }
     }
 }

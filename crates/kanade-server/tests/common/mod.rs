@@ -63,6 +63,7 @@ pub fn server(fallback: Option<SocketAddr>, allow_private_targets: bool) -> Runn
         },
         congestion: Congestion::Bbr,
         allow_private_targets,
+        front: None,
     })
     .unwrap();
     server.reload_certificate().unwrap();
@@ -139,25 +140,31 @@ pub struct H3 {
     pub datagrams: Arc<AtomicUsize>,
 }
 
+/// A QUIC client that trusts `server`. It offers HTTP/3 and `protocols`.
+pub fn quic(server: &Running, protocols: impl IntoIterator<Item = Vec<u8>>) -> quinn::Endpoint {
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_file(&server.certificate).unwrap())
+        .unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    tls.alpn_protocols.extend(protocols);
+    let crypto = Arc::new(QuicClientConfig::try_from(tls).unwrap());
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(quinn::ClientConfig::new(crypto));
+    endpoint
+}
+
 impl H3 {
     /// Trust `server` and reach it at `address`.
     pub fn new(server: &Running, address: SocketAddr) -> Self {
-        let mut roots = rustls::RootCertStore::empty();
-        roots
-            .add(CertificateDer::from_pem_file(&server.certificate).unwrap())
-            .unwrap();
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let mut tls = rustls::ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        tls.alpn_protocols = vec![b"h3".to_vec()];
-        let crypto = Arc::new(QuicClientConfig::try_from(tls).unwrap());
-        let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-        endpoint.set_default_client_config(quinn::ClientConfig::new(crypto));
         Self {
-            endpoint,
+            endpoint: quic(server, []),
             address,
             connection: Mutex::new(None),
             bind: true,
@@ -367,6 +374,37 @@ pub async fn lossy(server: SocketAddr, delay: Duration, one_in: u32) -> SocketAd
             }
             if !lost(one_in) {
                 let _ = paths[&client].send(buf[..len].to_vec());
+            }
+        }
+    });
+    address
+}
+
+/// A path to `server` for one client whose second packet takes `delay` longer
+/// than all others.
+pub async fn slow_second(server: SocketAddr, delay: Duration) -> SocketAddr {
+    let near = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let far = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let address = near.local_addr().unwrap();
+    let late = later(Arc::clone(&far), server, delay);
+    tokio::spawn(async move {
+        let mut client = None;
+        let mut packets = 0;
+        let (mut up, mut down) = ([0; 2048], [0; 2048]);
+        loop {
+            tokio::select! {
+                Ok((len, from)) = near.recv_from(&mut up) => {
+                    client = Some(from);
+                    packets += 1;
+                    if packets == 2 {
+                        let _ = late.send(up[..len].to_vec());
+                    } else {
+                        let _ = far.send_to(&up[..len], server).await;
+                    }
+                }
+                Ok((len, _)) = far.recv_from(&mut down) => {
+                    let _ = near.send_to(&down[..len], client.unwrap()).await;
+                }
             }
         }
     });

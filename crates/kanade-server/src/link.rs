@@ -6,10 +6,12 @@ use kanade_proto::uri::{KanadeUri, Loss, parse_host};
 use crate::config::Config;
 
 /// One link per user, in the order of the file. `address` is what clients
-/// connect to, `host[:port]`; without a port it is the one in `listen`.
+/// connect to, `host[:port]`; without a port it is the front's or the one in
+/// `listen`.
 pub fn links(config: &Config, address: &str, loss: Loss) -> Result<Vec<String>> {
     let (host, port) = parse_host(address).with_context(|| format!("address {address:?}"))?;
-    let port = port.unwrap_or(config.listen.port());
+    let listen = config.front.map_or(config.listen.port(), |f| f.port);
+    let port = port.unwrap_or(listen);
     config
         .users
         .iter()
@@ -24,6 +26,7 @@ pub fn links(config: &Config, address: &str, loss: Loss) -> Result<Vec<String>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Front;
 
     fn config(listen: &str) -> Config {
         toml::from_str(&format!(
@@ -58,6 +61,14 @@ mod tests {
     fn the_port_comes_from_listen() {
         let links = links(&config("0.0.0.0:4433"), "h.example", Loss::B2on).unwrap();
         assert_eq!(links[0], "kanade://a:b@h.example:4433?loss=b2on");
+    }
+
+    #[test]
+    fn clients_connect_to_the_front() {
+        let mut config = config("127.0.0.1:8443");
+        config.front = Some(Front { port: 443 });
+        let links = links(&config, "h.example", Loss::B2on).unwrap();
+        assert_eq!(links[0], "kanade://a:b@h.example?loss=b2on");
     }
 
     #[test]

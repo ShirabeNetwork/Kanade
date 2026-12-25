@@ -1,10 +1,10 @@
-//! One CONNECT tunnel between an HTTP/3 stream and a TCP connection.
+//! One CONNECT tunnel between a stream of HTTP and a TCP connection.
 
 use std::net::SocketAddr;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use bytes::{Buf, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use kanade_link::random;
 use kanade_proto::padding::{Padder, Unpadder, Writer};
 use kanade_proto::target::{Host, Target};
@@ -16,6 +16,35 @@ use tokio::time::timeout;
 
 use crate::http3::{RecvStream, SendStream};
 use crate::reach::{Access, access};
+
+/// What the client sends in a stream.
+pub trait Source: Send {
+    /// The next piece, or `None` at a proper end. Can be cancelled.
+    fn next(&mut self) -> impl Future<Output = Result<Option<Bytes>>> + Send;
+}
+
+/// The other direction. Whoever drops it without an [`end`](Self::end) has to
+/// reset the stream.
+pub trait Sink: Send {
+    fn data(&mut self, data: Bytes) -> impl Future<Output = Result<()>> + Send;
+    fn end(&mut self) -> Result<()>;
+}
+
+impl Source for RecvStream {
+    async fn next(&mut self) -> Result<Option<Bytes>> {
+        self.recv_data().await
+    }
+}
+
+impl Sink for SendStream {
+    async fn data(&mut self, data: Bytes) -> Result<()> {
+        self.send_data(data).await
+    }
+
+    fn end(&mut self) -> Result<()> {
+        self.finish()
+    }
+}
 
 /// For all addresses of a target together.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -51,8 +80,8 @@ pub async fn connect(target: &Target, allow_private: bool) -> Result<TcpStream> 
 
 /// Copy both ways until both directions have ended or one has failed.
 pub async fn run(
-    send: &mut SendStream,
-    recv: &mut RecvStream,
+    send: &mut impl Sink,
+    recv: &mut impl Source,
     tcp: TcpStream,
     padded: bool,
 ) -> Result<()> {
@@ -74,11 +103,11 @@ pub async fn run(
 }
 
 async fn upload(
-    recv: &mut RecvStream,
+    recv: &mut impl Source,
     target: &mut WriteHalf<'_>,
     mut unpadder: Option<Unpadder>,
 ) -> Result<()> {
-    while let Some(data) = recv.recv_data().await? {
+    while let Some(data) = recv.next().await? {
         match unpadder.as_mut().filter(|u| !u.is_done()) {
             Some(unpadder) => {
                 let mut data = data.to_vec();
@@ -99,7 +128,7 @@ async fn upload(
 
 async fn download(
     target: &mut ReadHalf<'_>,
-    send: &mut SendStream,
+    send: &mut impl Sink,
     mut padder: Option<Padder>,
 ) -> Result<()> {
     let mut buf = BytesMut::new();
@@ -122,7 +151,7 @@ async fn download(
             }
             None => buf.split().freeze(),
         };
-        send.send_data(data).await?;
+        send.data(data).await?;
     }
-    send.finish()
+    send.end()
 }

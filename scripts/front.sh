@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+# As interop.sh, but with a real Envoy between the network and kanade-server.
+#
+#   scripts/front.sh <libcronet.so> <directory of the programs> <envoy>
+#
+# LOSS (0.03) is the share of packets lost each way, UDP_SHARE (0.96) what has
+# to come back with recovery.
+#
+# Linux only. Needs root for a network namespace, and curl, ethtool,
+# iptables, openssl and python3. Leaves nothing behind.
+set -euo pipefail
+
+library=$(realpath "$1")
+programs=$(realpath "$2")
+envoy=$(realpath "$3")
+config=$(realpath "$(dirname "$0")/../examples/envoy-front.yaml")
+loss_rate=${LOSS:-0.03}
+udp=$(realpath "$(dirname "$0")/udp.py")
+ends=$(realpath "$(dirname "$0")/ends.py")
+name=proxy.example.org
+address=192.0.2.6
+ns=kanade-front-$$
+net=kanade-net-$$
+work=$(mktemp -d)
+
+cleanup() {
+    kill $(jobs -p) 2>/dev/null || true
+    ip netns pids "$ns" 2>/dev/null | xargs -r kill 2>/dev/null || true
+    ip netns del "$ns" 2>/dev/null || true
+    ip netns del "$net" 2>/dev/null || true
+    rm -rf "$work"
+}
+trap cleanup EXIT
+fail() {
+    echo "FAILED: $*" >&2
+    tail -n 40 "$work"/*.log >&2
+    exit 1
+}
+cd "$work"
+
+# The server and its target live behind a router that loses packets. They must
+# not get lost on arrival, as in interop.sh: kanade-server would still see them.
+ip netns add "$ns"
+ip netns add "$net"
+ip link add kan0 type veth peer name net0 netns "$net"
+ip -n "$net" link add net1 type veth peer name kan1 netns "$ns"
+ip addr add 192.0.2.1/30 dev kan0
+ip -n "$net" addr add 192.0.2.2/30 dev net0
+ip -n "$net" addr add 192.0.2.5/30 dev net1
+ip -n "$ns" addr add $address/30 dev kan1
+ip link set kan0 up
+ip -n "$net" link set net0 up
+ip -n "$net" link set net1 up
+ip -n "$ns" link set kan1 up
+ip -n "$ns" link set lo up
+ip route add $address via 192.0.2.2
+ip -n "$ns" route add default via 192.0.2.5
+tc qdisc add dev kan0 root netem delay 10ms limit 10000
+tc -n "$ns" qdisc add dev kan1 root netem delay 10ms limit 10000
+# Lose single packets, not whole batches.
+ethtool -K kan0 tx-udp-segmentation off gro off
+ip netns exec "$ns" ethtool -K kan1 tx-udp-segmentation off gro off
+ip netns exec "$net" ethtool -K net0 gro off
+ip netns exec "$net" ethtool -K net1 gro off
+ip netns exec "$net" sh -c "echo 1 >/proc/sys/net/ipv4/ip_forward"
+ip netns exec "$net" iptables -I FORWARD -p udp -m statistic --mode random --probability "$loss_rate" -j DROP
+
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 \
+    -subj "/CN=kanade interop root" -keyout ca.key -out ca.pem 2>/dev/null
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+    -subj "/CN=$name" -keyout privkey.pem -out leaf.csr 2>/dev/null
+openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 \
+    -extfile <(echo "subjectAltName=DNS:$name") -out fullchain.pem 2>/dev/null
+
+# GET returns the test file, POST the digest of what it got.
+head -c 4000000 /dev/urandom >data
+cat >target.py <<'PY'
+import hashlib, http.server
+class Handler(http.server.BaseHTTPRequestHandler):
+    def reply(self, body):
+        self.send_response(200)
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self):
+        self.reply(open("data", "rb").read())
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["content-length"]))
+        self.reply(hashlib.sha256(body).hexdigest().encode())
+http.server.ThreadingHTTPServer(("127.0.0.1", 8081), Handler).serve_forever()
+PY
+ip netns exec "$ns" python3 target.py >target.log 2>&1 &
+ip netns exec "$ns" python3 "$udp" serve 9000 >udp.log 2>&1 &
+
+password=$(openssl rand -hex 16)
+cat >server.toml <<EOF
+listen = "127.0.0.1:8443"
+front = { port = 443 }
+allow_private_targets = true
+tls = { certificate = "fullchain.pem", key = "privkey.pem" }
+users = [{ name = "alice", password = "$password" }]
+EOF
+RUST_LOG=debug ip netns exec "$ns" "$programs/kanade-server" --config server.toml >server.log 2>&1 &
+
+login=$(printf 'alice:%s' "$password" | base64 -w0)
+sed "s|Basic [A-Za-z0-9+/=]*|Basic $login|; s|/etc/.*crt|ca.pem|" "$config" >envoy.yaml
+ip netns exec "$ns" "$envoy" -c envoy.yaml --concurrency "${WORKERS:-2}" --disable-hot-restart >envoy.log 2>&1 &
+for _ in $(seq 100); do
+    grep -qs 'starting main dispatch loop' envoy.log && break
+    sleep 0.1
+done
+
+# TCP is only for the website.
+for version in --http1.1 --http2; do
+    curl -sS --fail --max-time 20 $version --cacert ca.pem --resolve "$name:443:$address" "https://$name/" | cmp - data ||
+        fail "the website over TCP, $version"
+done
+
+for loss in b2on recovery; do
+    cat >client.toml <<EOF
+server = { name = "$name", ip = "$address", username = "alice", password = "$password", ca = "ca.pem" }
+transport = { loss = "$loss" }
+cronet = { library = "$library" }
+socks5 = [{ listen = "127.0.0.1:1080" }]
+forward = [{ listen = "127.0.0.1:1081", target = "127.0.0.1:8081" }]
+EOF
+    RUST_LOG=kanade_client=debug "$programs/kanade-client" --config client.toml >"client-$loss.log" 2>&1 &
+    client=$!
+    want=$(sha256sum <data | cut -d' ' -f1)
+    fetch() { curl -sS --fail --max-time 60 "$@"; }
+    fetch --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:1081/ | cmp - data ||
+        fail "$loss: download through the forward"
+    for round in 1 2 3; do
+        fetch --proxy socks5h://127.0.0.1:1080 http://127.0.0.1:8081/ | cmp - data ||
+            fail "$loss: download $round"
+        got=$(fetch --proxy socks5h://127.0.0.1:1080 --data-binary @data http://127.0.0.1:8081/)
+        [ "$got" = "$want" ] || fail "$loss: upload $round"
+    done
+    python3 "$ends" 1080 "$ns" || fail "$loss: ends of tunnels"
+    # Without recovery, 6 % of the packets get lost there and back, and 11.5 %
+    # of those that are cut.
+    share=${UDP_SHARE_WITHOUT:-0.88}
+    [ "$loss" = recovery ] && share=${UDP_SHARE:-0.96}
+    python3 "$udp" 1080 9000 "$share" || fail "$loss: UDP"
+    if [ "$loss" = recovery ]; then
+        # The channel closes 30 s after the last tunnel and logs its counters.
+        for _ in $(seq 45); do
+            grep -q 'recovery: Stats' client-recovery.log && break
+            sleep 1
+        done
+        grep 'recovery: Stats' client-recovery.log || fail "the recovery channel never ended"
+        grep -Eq 'rebuilt: [1-9]' client-recovery.log || fail "nothing was rebuilt for the client"
+        sleep 1
+        grep -aE 'Stats|Counters' server.log || fail "the server's channel never ended"
+        grep -a 'Stats' server.log | grep -Eq 'rebuilt: [1-9]' || fail "nothing was rebuilt for Envoy"
+    fi
+    kill "$client"
+    wait "$client" || true
+    echo "$loss: ok"
+done

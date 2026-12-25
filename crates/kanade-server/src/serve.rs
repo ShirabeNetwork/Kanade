@@ -5,6 +5,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+#[cfg(target_os = "linux")]
+use bytes::Bytes;
 use http::header::{self, HeaderMap, HeaderName, HeaderValue, PROXY_AUTHORIZATION};
 use http::{Method, StatusCode};
 use kanade_link::{Link, random};
@@ -25,11 +27,16 @@ use tokio::time::timeout;
 use crate::config::{Config, Congestion, Tls};
 use crate::envoy::request::Request;
 use crate::envoy::{self, code, endpoint, tls};
+use crate::fallback;
+#[cfg(target_os = "linux")]
+use crate::front::{Front, PEER_HEADER};
 use crate::http3::{self, RecvStream, SendStream, WrongLength, dated};
 use crate::known::Known;
+#[cfg(target_os = "linux")]
+use crate::plain::{self, FromFront, ToFront};
 use crate::tap::Tap;
+use crate::tunnel::{self, Sink, Source};
 use crate::udp::{self, Bound, Flows, Sockets};
-use crate::{fallback, tunnel};
 
 /// Data on its way to the client, on all streams: 200 ms at 1.3 Gbit/s.
 const SEND_WINDOW: u32 = 32 << 20;
@@ -41,22 +48,44 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 /// How often a recovery channel checks that its connection's client has not
 /// moved to another address.
 const ADDRESS_CHECK: Duration = Duration::from_secs(1);
+/// A front sends its clients packets of 1200 bytes and drops datagrams that
+/// do not fit. This leaves room for the headers.
+const LARGEST_BEHIND_FRONT: usize = 1170;
+/// A front's client that says nothing for so long has gone. Envoy gives up
+/// earlier.
+#[cfg(target_os = "linux")]
+const GONE: Duration = Duration::from_secs(360);
+
+/// The proxy connection that a recovery channel belongs to.
+#[derive(Debug, Clone)]
+enum Proxy {
+    Ours(quinn::Connection),
+    /// One that ends in the front, by its client.
+    #[cfg(target_os = "linux")]
+    Front(SocketAddr),
+}
 
 struct Shared {
     users: Vec<Credentials>,
     fallback: Option<SocketAddr>,
     allow_private: bool,
     tap: Arc<Tap>,
-    tokens: Mutex<Tokens<quinn::Connection>>,
+    tokens: Mutex<Tokens<Proxy>>,
     known: Known,
     /// For connections from known addresses.
     known_config: Mutex<Arc<quinn::ServerConfig>>,
+    /// All clients come through an Envoy on this machine.
+    has_front: bool,
+    #[cfg(target_os = "linux")]
+    front: Option<Arc<Front>>,
 }
 
 /// A bound server.
 pub struct Server {
     endpoint: Endpoint,
     shared: Arc<Shared>,
+    #[cfg(target_os = "linux")]
+    plain: Option<tokio::net::TcpListener>,
     tls: Tls,
     congestion: Congestion,
 }
@@ -76,8 +105,9 @@ impl Server {
         server_configs(&config.tls, config.congestion).map(drop)
     }
 
-    /// Load the certificate and bind the socket. Needs a tokio runtime.
+    /// Load the certificate and bind the sockets. Needs a tokio runtime.
     pub fn bind(config: Config) -> Result<Self> {
+        let front = config.front()?;
         let [server_config, known_config] = server_configs(&config.tls, config.congestion)?;
         let runtime = Arc::new(TokioRuntime);
         let socket = udp_socket(config.listen)
@@ -89,6 +119,11 @@ impl Server {
             Arc::clone(&tap) as _,
             runtime,
         )?;
+        #[cfg(target_os = "linux")]
+        let plain = front
+            .map(|_| plain::listen(config.listen))
+            .transpose()
+            .with_context(|| format!("cannot listen on {}, TCP", config.listen))?;
         let shared = Shared {
             users: config.credentials()?,
             fallback: config.fallback.address()?,
@@ -97,10 +132,18 @@ impl Server {
             tokens: Mutex::default(),
             known: Known::default(),
             known_config: Mutex::new(Arc::new(known_config)),
+            has_front: front.is_some(),
+            #[cfg(target_os = "linux")]
+            front: match front {
+                Some(front) => watch(front.port)?,
+                None => None,
+            },
         };
         Ok(Self {
             endpoint,
             shared: Arc::new(shared),
+            #[cfg(target_os = "linux")]
+            plain,
             tls: config.tls,
             congestion: config.congestion,
         })
@@ -120,6 +163,36 @@ impl Server {
 
     /// Serve until [`close`](Self::close).
     pub async fn run(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some(plain) = &self.plain {
+            tokio::select! {
+                () = self.http3() => {}
+                () = self.http2(plain) => {}
+            }
+            return;
+        }
+        self.http3().await;
+    }
+
+    /// Tunnels from the front.
+    #[cfg(target_os = "linux")]
+    async fn http2(&self, listener: &tokio::net::TcpListener) {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                // Too many open files, for example. That can pass.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            };
+            let shared = Arc::clone(&self.shared);
+            tokio::spawn(async move {
+                if let Err(e) = front_connection(shared, tcp).await {
+                    tracing::debug!("connection from the front: {e:#}");
+                }
+            });
+        }
+    }
+
+    async fn http3(&self) {
         while let Some(incoming) = self.endpoint.accept().await {
             let shared = Arc::clone(&self.shared);
             tokio::spawn(async move {
@@ -206,10 +279,9 @@ fn transport(congestion: Congestion, discovery: Option<MtuDiscoveryConfig>) -> T
 }
 
 async fn connection(shared: Arc<Shared>, incoming: quinn::Incoming) -> Result<()> {
-    let config = shared
-        .known
-        .contains(Instant::now(), incoming.remote_address().ip())
-        .then(|| Arc::clone(&shared.known_config()));
+    let client = incoming.remote_address().ip();
+    let is_known = shared.has_front || shared.known.contains(Instant::now(), client);
+    let config = is_known.then(|| Arc::clone(&shared.known_config()));
     let mut connecting = endpoint::accept(incoming, config)?;
     // Only then is it known that the client allows streams.
     let id = {
@@ -256,6 +328,33 @@ async fn connection(shared: Arc<Shared>, incoming: quinn::Incoming) -> Result<()
             }
         });
     }
+}
+
+/// Recovery for the front's clients, if this process may have it.
+#[cfg(target_os = "linux")]
+fn watch(port: u16) -> Result<Option<Arc<Front>>> {
+    match Front::open(port) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            tracing::warn!("clients cannot have `recovery`: that needs CAP_NET_RAW");
+            Ok(None)
+        }
+        front => front.map(Some).context("cannot watch the front's packets"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn front_connection(shared: Arc<Shared>, tcp: tokio::net::TcpStream) -> Result<()> {
+    let mut http = plain::handshake(tcp).await?;
+    while let Some(request) = http.accept().await {
+        let (request, respond) = request?;
+        let shared = Arc::clone(&shared);
+        tokio::spawn(async move {
+            if let Err(e) = shared.front_request(request, respond).await {
+                tracing::debug!("request from the front: {e:#}");
+            }
+        });
+    }
+    Ok(())
 }
 
 fn value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -411,17 +510,7 @@ impl Shared {
                 return send.answer(StatusCode::BAD_GATEWAY).await;
             }
         };
-        let padded = padding::choose(
-            value(headers, padding::REQUEST_HEADER),
-            headers.contains_key(padding::PADDING_HEADER),
-        );
-        let mut answer = HeaderMap::new();
-        if padded {
-            let padding = padding::header_value(random()).try_into()?;
-            answer.insert(HeaderName::from_static(padding::PADDING_HEADER), padding);
-            let chosen = HeaderValue::from_static("1");
-            answer.insert(HeaderName::from_static(padding::REPLY_HEADER), chosen);
-        }
+        let (answer, padded) = accept(headers)?;
         send.send_head(StatusCode::OK, &answer).await?;
         let result = tunnel::run(send, recv, tcp, padded).await;
         if result.is_err() {
@@ -480,7 +569,12 @@ impl Shared {
         }
         let flow = flows.open(send.index(), sockets);
         send.send_head(StatusCode::OK, &answer).await?;
-        flow.run(quic, send, recv, parts).await?;
+        let largest = if self.has_front {
+            LARGEST_BEHIND_FRONT
+        } else {
+            usize::MAX
+        };
+        flow.run(quic, send, recv, parts, largest).await?;
         send.finish()
     }
 
@@ -492,16 +586,35 @@ impl Shared {
         headers: &HeaderMap,
         send: &mut SendStream,
     ) -> Result<()> {
+        // Not for the front's own connection: that loses nothing.
         let flow = self.tap.flow(quic.remote_address());
+        let flow = flow.filter(|_| !self.has_front);
+        let proxy = Proxy::Ours(quic.clone());
+        let Some(answer) = self.offer(proxy, flow, user, headers)? else {
+            return send.answer(StatusCode::NOT_IMPLEMENTED).await;
+        };
+        send.send_head(StatusCode::OK, &answer).await?;
+        send.finish()
+    }
+
+    /// The answer to a client that wants recovery for `proxy`, whose packets
+    /// have the connection ID `flow`.
+    fn offer(
+        &self,
+        proxy: Proxy,
+        flow: Option<Flow>,
+        user: usize,
+        headers: &HeaderMap,
+    ) -> Result<Option<HeaderMap>> {
         let (Some(pairing::VERSION), Some(flow)) = (value(headers, pairing::VERSION_HEADER), flow)
         else {
-            return send.answer(StatusCode::NOT_IMPLEMENTED).await;
+            return Ok(None);
         };
         let token = Token::new(random());
         self.tokens
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .issue(token, user, quic.clone(), Instant::now());
+            .issue(token, user, proxy, Instant::now());
         let mut secret = HeaderValue::try_from(token.to_hex())?;
         secret.set_sensitive(true);
         let mut answer = HeaderMap::new();
@@ -515,8 +628,14 @@ impl Shared {
         ] {
             answer.insert(HeaderName::from_static(name), value);
         }
-        send.send_head(StatusCode::OK, &answer).await?;
-        send.finish()
+        Ok(Some(answer))
+    }
+
+    /// What a client's token is for.
+    fn redeem(&self, user: usize, headers: &HeaderMap) -> Option<(Token, Proxy)> {
+        let token = value(headers, pairing::TOKEN_HEADER).and_then(Token::parse)?;
+        let mut tokens = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
+        Some((token, tokens.redeem(&token, user, Instant::now())?))
     }
 
     /// Turn this stream into the recovery channel of another connection.
@@ -527,49 +646,158 @@ impl Shared {
         send: &mut SendStream,
         recv: &mut RecvStream,
     ) -> Result<()> {
-        let token = value(headers, pairing::TOKEN_HEADER).and_then(Token::parse);
-        let proxy = token.and_then(|token| {
-            let mut tokens = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
-            Some((token, tokens.redeem(&token, user, Instant::now())?))
-        });
-        let Some((token, proxy)) = proxy else {
+        let Some((token, proxy)) = self.redeem(user, headers) else {
             return send.answer(StatusCode::FORBIDDEN).await;
         };
-        let client = proxy.remote_address();
-        let link = Arc::new(Link::new(Role::Server));
-        let attached = self.tap.attach(client, Arc::clone(&link));
-        link.start(token.epoch());
         send.send_head(StatusCode::OK, &HeaderMap::new()).await?;
-        tracing::debug!("recovery for {client} is up");
-        let result = tokio::select! {
-            r = self.read_channel(&link, client, recv) => r,
-            r = write_channel(&link, send) => r,
-            () = until(|| proxy.close_reason().is_some()) => Ok(()),
-            () = until(|| proxy.remote_address() != client) => Ok(()),
-        };
-        tracing::debug!("recovery for {client} is down: {:?}", link.stats());
-        drop(attached);
-        result?;
+        self.channel(&token, proxy, send, recv).await?;
         send.finish()
     }
 
-    async fn read_channel(
+    /// Recovery for `proxy`, until that or the channel ends.
+    async fn channel(
         &self,
-        link: &Link,
-        client: SocketAddr,
-        recv: &mut RecvStream,
+        token: &Token,
+        proxy: Proxy,
+        send: &mut impl Sink,
+        recv: &mut impl Source,
     ) -> Result<()> {
-        while let Some(data) = recv.recv_data().await? {
-            self.tap.inject(client, link.read(&data)?);
+        let link = Arc::new(Link::new(Role::Server));
+        match proxy {
+            Proxy::Ours(proxy) => {
+                let client = proxy.remote_address();
+                let _attached = self.tap.attach(client, Arc::clone(&link));
+                link.start(token.epoch());
+                tracing::debug!("recovery for {client} is up");
+                let inject = |packets| self.tap.inject(client, packets);
+                let result = tokio::select! {
+                    r = read_channel(&link, inject, recv) => r,
+                    r = write_channel(&link, send) => r,
+                    () = until(|| proxy.close_reason().is_some()) => Ok(()),
+                    () = until(|| proxy.remote_address() != client) => Ok(()),
+                };
+                tracing::debug!("recovery for {client} is down: {:?}", link.stats());
+                result
+            }
+            #[cfg(target_os = "linux")]
+            Proxy::Front(client) => {
+                let front = self.front.as_ref().context("no front")?;
+                let _attached = front.attach(client, Arc::clone(&link));
+                link.start(token.epoch());
+                tracing::debug!("recovery for {client} behind the front is up");
+                let inject = |packets| front.inject(client, packets);
+                let result = tokio::select! {
+                    r = read_channel(&link, inject, recv) => r,
+                    r = write_channel(&link, send) => r,
+                    () = until(|| front.is_quiet(client, GONE)) => Ok(()),
+                };
+                tracing::debug!("recovery for {client} is down: {:?}", link.stats());
+                result
+            }
         }
-        Ok(())
     }
 }
 
-async fn write_channel(link: &Link, send: &mut SendStream) -> Result<()> {
+#[cfg(target_os = "linux")]
+impl Shared {
+    /// A request for a TCP tunnel or for recovery, passed on by the front.
+    async fn front_request(
+        &self,
+        request: http::Request<h2::RecvStream>,
+        mut respond: h2::server::SendResponse<Bytes>,
+    ) -> Result<()> {
+        let (head, body) = request.into_parts();
+        let headers = &head.headers;
+        let mut refuse = |status| -> Result<()> {
+            respond.send_response(plain::response(status, HeaderMap::new()), true)?;
+            Ok(())
+        };
+        if head.method != Method::CONNECT || head.extensions.get::<h2::ext::Protocol>().is_some() {
+            return refuse(StatusCode::NOT_IMPLEMENTED);
+        }
+        let Some(user) = self.authenticate(headers) else {
+            return refuse(StatusCode::NOT_FOUND);
+        };
+        let authority = head.uri.authority().map_or("", |a| a.as_str());
+        let mut recv = FromFront::new(body);
+        let mut send;
+        let result = match authority {
+            pairing::PAIR_AUTHORITY => {
+                let client = value(headers, PEER_HEADER).and_then(|a| a.parse().ok());
+                let (Some(front), Some(client)) = (&self.front, client) else {
+                    return refuse(StatusCode::NOT_IMPLEMENTED);
+                };
+                let proxy = Proxy::Front(client);
+                let Some(answer) = self.offer(proxy, front.flow(client), user, headers)? else {
+                    return refuse(StatusCode::NOT_IMPLEMENTED);
+                };
+                respond.send_response(plain::response(StatusCode::OK, answer), true)?;
+                return Ok(());
+            }
+            pairing::JOIN_AUTHORITY => {
+                let Some((token, proxy)) = self.redeem(user, headers) else {
+                    return refuse(StatusCode::FORBIDDEN);
+                };
+                let answer = plain::response(StatusCode::OK, HeaderMap::new());
+                send = ToFront(respond.send_response(answer, false)?);
+                let result = self.channel(&token, proxy, &mut send, &mut recv).await;
+                result.and_then(|()| send.end())
+            }
+            _ => {
+                let Ok(target) = authority.parse::<Target>() else {
+                    return refuse(StatusCode::BAD_REQUEST);
+                };
+                let tcp = match tunnel::connect(&target, self.allow_private).await {
+                    Ok(tcp) => tcp,
+                    Err(e) => {
+                        tracing::debug!("{target}: {e:#}");
+                        return refuse(StatusCode::BAD_GATEWAY);
+                    }
+                };
+                let (answer, padded) = accept(headers)?;
+                send =
+                    ToFront(respond.send_response(plain::response(StatusCode::OK, answer), false)?);
+                tunnel::run(&mut send, &mut recv, tcp, padded).await
+            }
+        };
+        if result.is_err() {
+            send.abort();
+        }
+        result
+    }
+}
+
+/// The answer to a client that gets its tunnel, and whether that is padded.
+fn accept(headers: &HeaderMap) -> Result<(HeaderMap, bool)> {
+    let padded = padding::choose(
+        value(headers, padding::REQUEST_HEADER),
+        headers.contains_key(padding::PADDING_HEADER),
+    );
+    let mut answer = HeaderMap::new();
+    if padded {
+        let padding = padding::header_value(random()).try_into()?;
+        answer.insert(HeaderName::from_static(padding::PADDING_HEADER), padding);
+        let chosen = HeaderValue::from_static("1");
+        answer.insert(HeaderName::from_static(padding::REPLY_HEADER), chosen);
+    }
+    Ok((answer, padded))
+}
+
+async fn read_channel(
+    link: &Link,
+    inject: impl Fn(Vec<Vec<u8>>),
+    recv: &mut impl Source,
+) -> Result<()> {
+    while let Some(data) = recv.next().await? {
+        inject(link.read(&data)?);
+    }
+    Ok(())
+}
+
+async fn write_channel(link: &Link, send: &mut impl Sink) -> Result<()> {
     loop {
         let records = link.next_write().await;
-        send.send_data(records.into()).await?;
+        send.data(records.into()).await?;
     }
 }
 

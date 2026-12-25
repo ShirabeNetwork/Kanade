@@ -17,6 +17,7 @@ aws-lc-rs = { version = "1", default-features = false }
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 getrandom = "0.3"
+h2 = "0.4"
 h3 = "0.0.9"
 h3-quinn = "0.0.12"
 http = "1"
@@ -24,6 +25,7 @@ http-body = "1"
 http-body-util = { version = "0.1", features = ["channel"] }
 hyper = { version = "1", default-features = false, features = ["client", "http1"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+libc = "0.2"
 libloading = "0.8"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 quinn-proto = { version = "0.11", default-features = false }

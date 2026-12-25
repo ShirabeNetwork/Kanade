@@ -23,6 +23,16 @@ pub struct Config {
     /// Let users reach loopback, private and otherwise reserved addresses.
     #[serde(default)]
     pub allow_private_targets: bool,
+    /// An Envoy on this machine that hands the users' requests to this
+    /// server. Linux only.
+    pub front: Option<Front>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Front {
+    /// The UDP port it listens on.
+    pub port: u16,
 }
 
 /// PEM files, read at start and again on SIGHUP.
@@ -130,7 +140,21 @@ impl Config {
         }
         config.credentials()?;
         config.fallback.address()?;
+        config.front()?;
         Ok(config)
+    }
+
+    /// [`front`](Self::front), if there can be one. It reaches this server
+    /// without encryption, so only on this machine.
+    pub(crate) fn front(&self) -> Result<Option<Front>> {
+        if self.front.is_some() {
+            ensure!(cfg!(target_os = "linux"), "`front` works only on Linux");
+            ensure!(
+                self.listen.ip().is_loopback(),
+                "with `front`, `listen` has to be a loopback address, such as \"127.0.0.1:8443\""
+            );
+        }
+        Ok(self.front)
     }
 
     /// What each user sends, in the order of [`users`](Self::users).
@@ -262,6 +286,17 @@ mod tests {
             let error = address(no_address, true).unwrap_err();
             assert!(error.contains("is not an IP address"), "{error}");
         }
+    }
+
+    #[test]
+    fn the_front_is_on_this_machine() {
+        let front = |listen: &str| {
+            let text = format!("listen = \"{listen}\"\nfront = {{ port = 443 }}\n{MINIMAL}");
+            toml::from_str::<Config>(&text).unwrap().front()
+        };
+        let here = front("127.0.0.1:8443");
+        assert_eq!(here.is_ok(), cfg!(target_os = "linux"));
+        assert!(front("[::]:443").is_err());
     }
 
     #[test]

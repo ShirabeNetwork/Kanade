@@ -89,7 +89,8 @@ def main(program, triple, target):
         example = example.replace("libcronet.so", LIBRARY[system])
     (out / config).write_text(example, "utf-8")
     if program == "kanade-server":
-        shutil.copy(ROOT / "examples" / "envoy.yaml", out)
+        for file in ("envoy.yaml", "envoy-front.yaml"):
+            shutil.copy(ROOT / "examples" / file, out)
     print(shutil.make_archive(str(out), "zip" if windows else "gztar", out.parent, name))
 
 

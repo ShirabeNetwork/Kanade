@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use common::{H3, Running, USER, echo, lossy, server};
+use common::{H3, NAME, Running, USER, echo, lossy, quic, server, slow_second};
 use h3::error::{Code, StreamError};
 use http::{Method, StatusCode};
 use kanade_client::inbound::{self, Kind};
@@ -135,6 +135,24 @@ async fn a_reset_is_no_normal_end() {
             assert_eq!(heard.unwrap(), b"half of it");
         }
     }
+}
+
+/// A browser's ClientHello takes two packets, which need not come together.
+/// Without the server's settings, a client does not ask for UDP.
+#[tokio::test(flavor = "multi_thread")]
+async fn half_a_client_hello_does_not_cost_the_settings() {
+    let server = server(None, true);
+    let address = slow_second(server.address, Duration::from_millis(300)).await;
+    // Too many protocols for one packet.
+    let client = quic(&server, (0..8).map(|n| vec![b'0' + n; 200]));
+    let settings = async {
+        let connection = client.connect(address, NAME).unwrap().await.unwrap();
+        let mut control = connection.accept_uni().await.unwrap();
+        let mut start = [0; 2];
+        control.read_exact(&mut start).await.unwrap();
+        assert_eq!(start, [0, 4], "a control stream and its settings");
+    };
+    timeout(Duration::from_secs(5), settings).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

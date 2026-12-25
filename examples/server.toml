@@ -1,6 +1,7 @@
 # kanade-server --config server.toml
 
 # UDP address to accept HTTP/3 on. "[::]" covers IPv4 and IPv6.
+# With `front` it is a loopback address, such as "127.0.0.1:8443".
 listen = "[::]:443"
 
 # Congestion control for what the server sends: "bbr" or "cubic".
@@ -8,6 +9,11 @@ congestion = "bbr"
 
 # Let users reach loopback, private and reserved addresses through the server.
 allow_private_targets = false
+
+# On Linux: an Envoy on this machine has UDP 443 and passes the users' requests
+# on, see envoy-front.yaml. Then nobody else reaches this server, and
+# [fallback] is not needed.
+# front = { port = 443 }
 
 # PEM files, relative to this file. Obtain and renew them with another tool
 # and send the server SIGHUP afterwards.
