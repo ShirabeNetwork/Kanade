@@ -14,7 +14,7 @@ use kanade_link::{Link, random};
 use kanade_proto::basic::Credentials;
 use kanade_proto::pairing::{self, Token, Tokens};
 use kanade_proto::recovery::Role;
-use kanade_proto::{datagram, padding, target::Target};
+use kanade_proto::{bound, datagram, padding, target::Target};
 use quinn::congestion::{BbrConfig, ControllerFactory, CubicConfig};
 use quinn::crypto::rustls::QuicServerConfig;
 use quinn::{
@@ -29,7 +29,7 @@ use crate::config::{Config, Congestion, Tls};
 use crate::fallback;
 use crate::tap::{ConnectionIds, Tap};
 use crate::tunnel::{self, RecvStream, SendStream};
-use crate::udp::{self, Flows};
+use crate::udp::{self, Bound, Flows, Sockets};
 
 /// Tunnels per connection. A client opens one connection for all of them.
 const MAX_STREAMS: u32 = 512;
@@ -261,13 +261,21 @@ impl Shared {
             return fallback::refuse(send, StatusCode::METHOD_NOT_ALLOWED).await;
         };
         if let Some(protocol) = request.extensions().get::<Extended>() {
-            let target = datagram::parse_path(request.uri().path());
-            return match target {
-                Some(target) if *protocol == Extended::CONNECT_UDP => {
-                    self.udp(quic, flows, &target, headers, send, recv).await
-                }
-                _ => fallback::refuse(send, StatusCode::BAD_REQUEST).await,
+            let path = request.uri().path();
+            let bind = header(headers, bound::BIND_HEADER) == Some(bound::BIND_VALUE);
+            let target = match datagram::parse_path(path) {
+                // Asking to bind as well is fine; this is the answer to
+                // those who take less.
+                Some(target) => Some(target),
+                None if bind && path == bound::PATH => None,
+                None => return fallback::refuse(send, StatusCode::BAD_REQUEST).await,
             };
+            if *protocol != Extended::CONNECT_UDP {
+                return fallback::refuse(send, StatusCode::BAD_REQUEST).await;
+            }
+            return self
+                .udp(quic, flows, target.as_ref(), headers, send, recv)
+                .await;
         }
         let authority = request.uri().authority().map_or("", |a| a.as_str());
         match authority {
@@ -312,21 +320,29 @@ impl Shared {
         result
     }
 
-    /// A UDP flow. Its packets are datagrams of the connection.
+    /// A UDP flow, bound if there is no target. Its packets are datagrams of
+    /// the connection.
     async fn udp(
         &self,
         quic: &quinn::Connection,
         flows: &Flows,
-        target: &Target,
+        target: Option<&Target>,
         headers: &HeaderMap,
         send: &mut SendStream,
         mut recv: RecvStream,
     ) -> Result<()> {
         udp::check(quic)?;
-        let socket = match udp::connect(target, self.allow_private).await {
-            Ok(socket) => socket,
+        let sockets = match target {
+            Some(target) => udp::connect(target, self.allow_private)
+                .await
+                .with_context(|| target.to_string())
+                .map(Sockets::One),
+            None => Bound::new(self.allow_private).map(Sockets::Any),
+        };
+        let sockets = match sockets {
+            Ok(sockets) => sockets,
             Err(e) => {
-                tracing::debug!("{target} over UDP: {e:#}");
+                tracing::debug!("UDP: {e:#}");
                 return fallback::refuse(send, StatusCode::BAD_GATEWAY).await;
             }
         };
@@ -336,9 +352,14 @@ impl Shared {
         if parts {
             response = response.header(datagram::PARTS_HEADER, datagram::PARTS_VERSION);
         }
-        let flow = flows.open(send.send_id().index(), socket);
+        if let Sockets::Any(any) = &sockets {
+            response = response
+                .header(bound::BIND_HEADER, bound::BIND_VALUE)
+                .header(bound::ADDRESS_HEADER, any.addresses());
+        }
+        let flow = flows.open(send.send_id().index(), sockets);
         send.send_response(response.body(())?).await?;
-        flow.run(quic, &mut recv, parts).await?;
+        flow.run(quic, send, &mut recv, parts).await?;
         recv.stop_sending(Code::H3_NO_ERROR);
         send.finish().await?;
         Ok(())
