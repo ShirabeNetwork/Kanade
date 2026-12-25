@@ -31,7 +31,8 @@ pub enum Refusal {
     Close(Fault),
     /// The stream is reset with this code.
     Reset(u64),
-    /// The stream is reset, but its end is still waited for.
+    /// The stream is reset too. If it has already ended, that is an error
+    /// that ends the connection.
     TooLarge,
     /// It is answered without looking further.
     Answer(StatusCode),

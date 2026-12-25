@@ -245,7 +245,7 @@ async def ids(client):
     return origin(quic._peer_cid.cid, quic.original_destination_connection_id)
 
 
-async def streams(client):
+async def start(client):
     answer = await client.ask(request())
     await asyncio.sleep(0.3)
     return [answer, len(client.streams)]
@@ -429,6 +429,7 @@ REQUESTS = {
     "headers of 60 KiB": large(60 << 10),
     "headers of 60 KiB and a byte": large((60 << 10) + 1),
     "headers of 90 kB": large(90_000),
+    "101 fields and no end": (many(101), None, False),
     "headers of 90 kB and no end": (large(90_000), None, False),
     "headers of 90 kB and a body": (large(90_000), b"a=b"),
     "method with other signs": request("!#$%&'*+.^`|~-"),
@@ -766,7 +767,7 @@ async def main(port):
     out["framing"] = await with_client(port, framing, raw=True)
     out["tickets"] = await with_client(port, tickets)
     # The first message of the handshake does not fit into one packet.
-    out["second packet comes late"] = await with_client(port, streams, late=True)
+    out["second packet comes late"] = await with_client(port, start, late=True)
 
     limit = asyncio.Semaphore(24)
 

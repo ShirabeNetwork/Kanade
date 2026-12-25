@@ -117,7 +117,7 @@ pub fn dated(mut headers: HeaderMap) -> HeaderMap {
 /// The client's half of a request stream.
 #[derive(Debug)]
 pub struct RecvStream {
-    /// Always there until this is dropped.
+    /// There until this is dropped or stopped.
     stream: Option<quinn::RecvStream>,
     /// Its number.
     id: u64,
@@ -129,7 +129,7 @@ pub struct RecvStream {
     peeked: Option<Option<Bytes>>,
     /// What is missing of a body whose length the client has announced.
     missing: Option<u64>,
-    /// There is nothing more to read, or nobody who does.
+    /// The client has ended the stream.
     done: bool,
 }
 
@@ -176,18 +176,35 @@ impl RecvStream {
                 return Ok(Some(request));
             }
             Err(Refusal::Close(fault)) => return Err(close(&self.quic, fault)),
-            Err(Refusal::Reset(code)) => {
-                send.reset(code);
-                self.stop(code);
-            }
+            Err(Refusal::Reset(code)) => self.refuse(send, code).await,
             Err(Refusal::TooLarge) => {
-                send.reset(code::EXCESSIVE_LOAD);
-                self.drain().await?;
-                return Err(close(&self.quic, Fault::no_headers()));
+                self.refuse(send, code::EXCESSIVE_LOAD).await;
+                if self.done {
+                    send.flush().await;
+                    return Err(close(&self.quic, Fault::no_headers()));
+                }
             }
             Err(Refusal::Answer(status)) => send.answer(status).await?,
         }
         Ok(None)
+    }
+
+    /// Break off both directions, unless the client's has ended.
+    async fn refuse(&mut self, send: &mut SendStream, code: u64) {
+        if let Some(stream) = &mut self.stream
+            && self.unread.is_empty()
+        {
+            self.done = tokio::select! {
+                biased;
+                chunk = stream.read_chunk(1, true) => matches!(chunk, Ok(None)),
+                () = std::future::ready(()) => false,
+            };
+        }
+        if !self.done {
+            self.stop(code);
+            send.flush().await;
+        }
+        send.reset(code);
     }
 
     fn decode(&self, block: &[u8]) -> Result<Vec<h3::qpack::HeaderField>> {
@@ -239,8 +256,7 @@ impl RecvStream {
 
     /// Tell the client that nobody reads what it sends.
     pub fn stop(&mut self, code: u64) {
-        self.done = true;
-        if let Some(stream) = &mut self.stream {
+        if let Some(mut stream) = self.stream.take() {
             let _ = stream.stop(varint(code));
         }
     }
