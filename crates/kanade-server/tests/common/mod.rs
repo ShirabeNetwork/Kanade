@@ -93,6 +93,7 @@ impl Connection {
 }
 
 /// The datagrams of one flow.
+#[derive(Debug)]
 pub struct FlowDatagrams {
     quic: quinn::Connection,
     id: u64,
