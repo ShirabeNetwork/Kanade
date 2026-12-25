@@ -17,15 +17,16 @@ config=$(realpath "$(dirname "$0")/../examples/envoy-front.yaml")
 loss_rate=${LOSS:-0.03}
 udp=$(realpath "$(dirname "$0")/udp.py")
 name=proxy.example.org
+address=192.0.2.6
 ns=kanade-front-$$
+net=kanade-net-$$
 work=$(mktemp -d)
-loses=(-i kan0 -p udp -m statistic --mode random --probability $loss_rate -j DROP)
 
 cleanup() {
     kill $(jobs -p) 2>/dev/null || true
     ip netns pids "$ns" 2>/dev/null | xargs -r kill 2>/dev/null || true
     ip netns del "$ns" 2>/dev/null || true
-    iptables -D INPUT "${loses[@]}" 2>/dev/null || true
+    ip netns del "$net" 2>/dev/null || true
     rm -rf "$work"
 }
 trap cleanup EXIT
@@ -36,22 +37,32 @@ fail() {
 }
 cd "$work"
 
-# The server and its target live behind a lossy link.
+# The server and its target live behind a router that loses packets. They must
+# not get lost on arrival, as in interop.sh: kanade-server would still see them.
 ip netns add "$ns"
-ip link add kan0 type veth peer name kan1 netns "$ns"
+ip netns add "$net"
+ip link add kan0 type veth peer name net0 netns "$net"
+ip -n "$net" link add net1 type veth peer name kan1 netns "$ns"
 ip addr add 192.0.2.1/30 dev kan0
+ip -n "$net" addr add 192.0.2.2/30 dev net0
+ip -n "$net" addr add 192.0.2.5/30 dev net1
+ip -n "$ns" addr add $address/30 dev kan1
 ip link set kan0 up
-ip -n "$ns" addr add 192.0.2.2/30 dev kan1
+ip -n "$net" link set net0 up
+ip -n "$net" link set net1 up
 ip -n "$ns" link set kan1 up
 ip -n "$ns" link set lo up
+ip route add $address via 192.0.2.2
+ip -n "$ns" route add default via 192.0.2.5
 tc qdisc add dev kan0 root netem delay 10ms limit 10000
 tc -n "$ns" qdisc add dev kan1 root netem delay 10ms limit 10000
-# Lose single packets on arrival. In the queue above, a batch that the sender
-# passed to the kernel at once would get lost as a whole.
+# Lose single packets, not whole batches.
 ethtool -K kan0 tx-udp-segmentation off gro off
 ip netns exec "$ns" ethtool -K kan1 tx-udp-segmentation off gro off
-iptables -I INPUT "${loses[@]}"
-ip netns exec "$ns" iptables -I INPUT -i kan1 "${loses[@]:2}"
+ip netns exec "$net" ethtool -K net0 gro off
+ip netns exec "$net" ethtool -K net1 gro off
+ip netns exec "$net" sh -c "echo 1 >/proc/sys/net/ipv4/ip_forward"
+ip netns exec "$net" iptables -I FORWARD -p udp -m statistic --mode random --probability "$loss_rate" -j DROP
 
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 \
     -subj "/CN=kanade interop root" -keyout ca.key -out ca.pem 2>/dev/null
@@ -100,13 +111,13 @@ done
 
 # TCP is only for the website.
 for version in --http1.1 --http2; do
-    curl -sS --fail --max-time 20 $version --cacert ca.pem --resolve "$name:443:192.0.2.2" "https://$name/" | cmp - data ||
+    curl -sS --fail --max-time 20 $version --cacert ca.pem --resolve "$name:443:$address" "https://$name/" | cmp - data ||
         fail "the website over TCP, $version"
 done
 
 for loss in b2on recovery; do
     cat >client.toml <<EOF
-server = { name = "$name", ip = "192.0.2.2", username = "alice", password = "$password", ca = "ca.pem" }
+server = { name = "$name", ip = "$address", username = "alice", password = "$password", ca = "ca.pem" }
 transport = { loss = "$loss" }
 cronet = { library = "$library" }
 socks5 = [{ listen = "127.0.0.1:1080" }]

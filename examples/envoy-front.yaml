@@ -19,6 +19,9 @@ static_resources:
     # HTTP/3.
     - address:
         socket_address: { protocol: UDP, address: 0.0.0.0, port_value: 443 }
+      # SO_RCVBUF. What Envoy drops for lack of space, `recovery` cannot replace.
+      # The kernel allows up to net.core.rmem_max.
+      socket_options: [{ level: 1, name: 8, int_value: 4194304, state: STATE_PREBIND }]
       udp_listener_config:
         quic_options:
           quic_protocol_options: { max_concurrent_streams: 512 }
@@ -123,6 +126,10 @@ static_resources:
         endpoints:
           - lb_endpoints:
               - endpoint: { address: { socket_address: { address: 127.0.0.1, port_value: 8443 } } }
+      # SO_RCVBUF here, too.
+      upstream_bind_config:
+        source_address: { address: 127.0.0.1, port_value: 0 }
+        socket_options: [{ level: 1, name: 8, int_value: 4194304, state: STATE_PREBIND }]
       typed_extension_protocol_options:
         envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
           "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
