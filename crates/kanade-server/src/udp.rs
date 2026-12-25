@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 use kanade_proto::bound::{self, Capsule, Capsules};
 use kanade_proto::datagram::{Joiner, PART, Payloads, Splitter, put_varint, take_varint};
 use kanade_proto::target::Target;
@@ -18,8 +18,9 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::time::{Instant as Deadline, timeout_at};
 
+use crate::http3::{RecvStream, SendStream};
 use crate::reach::{Access, access, source};
-use crate::tunnel::{RecvStream, SendStream, addresses};
+use crate::tunnel::addresses;
 
 /// RFC 4787 wants at least two minutes for a mapping without traffic.
 const IDLE: Duration = Duration::from_secs(180);
@@ -414,17 +415,15 @@ impl Open<'_> {
         let flow = &self.flow;
         let body = async {
             let mut capsules = Capsules::default();
-            while let Some(mut data) = recv.recv_data().await? {
+            while let Some(data) = recv.recv_data().await? {
                 // RFC 9297 lets a plain flow ignore them.
-                while data.has_remaining() && matches!(flow.socket, Sockets::Any(_)) {
-                    let chunk = data.chunk();
-                    let len = chunk.len();
-                    for capsule in capsules.read(chunk)? {
-                        if let Some(answer) = flow.capsule(capsule, parts)? {
-                            send.send_data(answer.to_bytes().into()).await?;
-                        }
+                if matches!(flow.socket, Sockets::One(_)) {
+                    continue;
+                }
+                for capsule in capsules.read(&data)? {
+                    if let Some(answer) = flow.capsule(capsule, parts)? {
+                        send.send_data(answer.to_bytes().into()).await?;
                     }
-                    data.advance(len);
                 }
             }
             anyhow::Ok(())

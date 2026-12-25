@@ -7,38 +7,20 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::task::{Context, Poll, Waker};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use kanade_link::{Link, random};
+use kanade_link::Link;
 use kanade_proto::aged::AgedMap;
 use kanade_proto::pairing::Flow;
 use quinn::udp::{RecvMeta, Transmit};
-use quinn::{AsyncUdpSocket, ConnectionId, ConnectionIdGenerator, UdpPoller};
+use quinn::{AsyncUdpSocket, UdpPoller};
 
-/// Length of the connection IDs this server issues.
-const CID_LEN: usize = 8;
+use crate::envoy::endpoint::{self, CID_LEN};
+
 /// Clients whose current connection ID is remembered.
 const MAX_FLOWS: usize = 16 * 1024;
 /// Rebuilt datagrams waiting for the QUIC stack.
 const MAX_INJECTED: usize = 4096;
-
-/// Issues the connection IDs that [`Tap`] looks for.
-#[derive(Debug)]
-pub struct ConnectionIds;
-
-impl ConnectionIdGenerator for ConnectionIds {
-    fn generate_cid(&mut self) -> ConnectionId {
-        ConnectionId::new(&random::<CID_LEN>())
-    }
-
-    fn cid_len(&self) -> usize {
-        CID_LEN
-    }
-
-    fn cid_lifetime(&self) -> Option<Duration> {
-        None
-    }
-}
 
 /// A connection is identified by its client's address: clients open one
 /// socket per connection, and only the QUIC stack could follow a change.
@@ -139,6 +121,7 @@ impl Tap {
 
     fn observe(&self, client: SocketAddr, received: &[u8], stride: usize) {
         let datagrams = || received.chunks(stride.max(1));
+        endpoint::received(datagrams());
         if let Some(flow) = datagrams().find_map(|d| Flow::of_packet(d, CID_LEN)) {
             let mut flows = lock(&self.flows);
             if flows.get(&client) != Some(&flow) {
@@ -157,6 +140,14 @@ impl AsyncUdpSocket for Tap {
     }
 
     fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
+        if transmit.segment_size.is_none()
+            && let Some(contents) = endpoint::rewrite(transmit.contents)
+        {
+            return self.inner.try_send(&Transmit {
+                contents: &contents,
+                ..transmit.clone()
+            });
+        }
         self.inner.try_send(transmit)?;
         if let Some(link) = self.link(transmit.destination) {
             let size = transmit.segment_size.unwrap_or(transmit.contents.len());

@@ -147,7 +147,7 @@ async fn refusals() {
     let wrong = Credentials::new(USER.0, "wrong").unwrap();
     let stranger = Client::new(H3::new(&strict, strict.address), wrong);
     let error = stranger.open(&target.to_string().parse().unwrap()).await;
-    assert!(error.unwrap_err().to_string().contains("405"));
+    assert!(error.unwrap_err().to_string().contains("404"));
 
     let visitor = H3::new(&strict, strict.address);
     let (status, _, body) = visitor.fetch(Method::GET, "/", None).await;
@@ -453,7 +453,7 @@ async fn udp_refusals() {
     let wrong = Credentials::new(USER.0, "wrong").unwrap();
     let stranger = Client::new(H3::new(&strict, strict.address), wrong);
     let error = stranger.open_udp(&target).await.unwrap_err();
-    assert!(error.to_string().contains("405"), "{error}");
+    assert!(error.to_string().contains("404"), "{error}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

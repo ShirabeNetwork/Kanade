@@ -89,7 +89,7 @@ impl std::fmt::Display for Refused {
         let why = match self.0 {
             // Web servers answer CONNECT like this, and so does ours unless
             // it knows the user.
-            404 | 405 => "wrong user name or password, or not a proxy",
+            403 | 404 | 405 => "wrong user name or password, or not a proxy",
             407 => "wrong user name or password",
             502 | 504 => "the server cannot reach the target",
             _ => "refused",

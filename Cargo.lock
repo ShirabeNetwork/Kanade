@@ -572,7 +572,7 @@ dependencies = [
 
 [[package]]
 name = "kanade-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -590,7 +590,7 @@ dependencies = [
 
 [[package]]
 name = "kanade-link"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.3.4",
  "kanade-proto",
@@ -599,13 +599,14 @@ dependencies = [
 
 [[package]]
 name = "kanade-proto"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "kanade-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "bytes",
  "clap",
  "h3",
@@ -619,6 +620,7 @@ dependencies = [
  "kanade-link",
  "kanade-proto",
  "quinn",
+ "quinn-proto",
  "rcgen",
  "rustls",
  "serde",

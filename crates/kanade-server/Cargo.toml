@@ -11,16 +11,18 @@ publish.workspace = true
 kanade-link.workspace = true
 kanade-proto.workspace = true
 anyhow.workspace = true
+aws-lc-rs.workspace = true
 bytes.workspace = true
 clap.workspace = true
-h3.workspace = true
-h3-quinn.workspace = true
+# Only its QPACK decoder, which this feature makes public.
+h3 = { workspace = true, features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
 http.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 quinn.workspace = true
+quinn-proto.workspace = true
 rustls.workspace = true
 serde.workspace = true
 socket2.workspace = true
@@ -31,6 +33,7 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 kanade-client = { path = "../kanade-client" }
+h3-quinn.workspace = true
 rcgen.workspace = true
 
 [lints]

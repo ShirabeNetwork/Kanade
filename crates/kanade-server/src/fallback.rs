@@ -1,13 +1,14 @@
 //! Everything that is not an authenticated tunnel: a plain reverse proxy.
 
-use std::fmt;
+use std::convert::Infallible;
+use std::future::pending;
 use std::net::IpAddr;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
-use bytes::{Buf, Bytes};
+use anyhow::Result;
+use bytes::Bytes;
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
-use http::{Request, Response, StatusCode, Uri};
+use http::{Method, Response, StatusCode, Uri};
 use http_body_util::{BodyExt, Channel, Either, Empty};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
@@ -15,9 +16,10 @@ use tokio::net::TcpStream;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
-use crate::tunnel::{RecvStream, SendStream};
+use crate::envoy::request::Request;
+use crate::http3::{RecvStream, SendStream, dated};
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Headers that belong to one connection (RFC 9110, section 7.6.1).
 const HOP_BY_HOP: [HeaderName; 8] = [
@@ -31,126 +33,137 @@ const HOP_BY_HOP: [HeaderName; 8] = [
     header::UPGRADE,
 ];
 
-#[derive(Debug)]
-struct Aborted;
-
-impl fmt::Display for Aborted {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("the client aborted its request")
-    }
-}
-
-impl std::error::Error for Aborted {}
-
-/// Send a response without a body.
-pub async fn refuse(send: &mut SendStream, status: StatusCode) -> Result<()> {
-    let mut response = Response::new(());
-    *response.status_mut() = status;
-    let headers = response.headers_mut();
-    headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
-    if status == StatusCode::METHOD_NOT_ALLOWED {
-        headers.insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
-    }
-    send.send_response(response).await?;
-    send.finish().await?;
-    Ok(())
-}
-
 /// Let `upstream` answer `request`.
 pub async fn forward(
     upstream: &str,
     client: IpAddr,
-    request: Request<()>,
+    request: Request,
     send: &mut SendStream,
     mut recv: RecvStream,
 ) -> Result<()> {
     // Aborted when this function returns.
     let mut tasks = JoinSet::new();
-    // HTTP/1.1 announces a body in the headers, so find out if there is one.
-    let first = recv.recv_data().await?;
-    let body = match first {
-        None => Either::Left(Empty::<Bytes>::new()),
-        Some(first) => {
-            let (mut sender, body) = Channel::<Bytes, Aborted>::new(1);
-            let mut data = to_bytes(first);
-            tasks.spawn(async move {
-                while sender.send_data(data).await.is_ok() {
-                    data = match recv.recv_data().await {
-                        Ok(Some(more)) => to_bytes(more),
-                        Ok(None) => return,
-                        Err(_) => return sender.abort(Aborted),
-                    };
-                }
-            });
-            Either::Right(body)
+    // HTTP/1.1 announces a body in the headers.
+    let has_body = !recv.has_ended().await?;
+    let is_head = request.method == Method::HEAD;
+    let request = to_http1(client, request, has_body)?;
+    let (mut sender, body) = Channel::<Bytes>::new(1);
+    let body = if has_body {
+        Either::Right(body)
+    } else {
+        Either::Left(Empty::new())
+    };
+    let upload = async move {
+        while let Some(data) = recv.recv_data().await? {
+            if sender.send_data(data).await.is_err() {
+                break;
+            }
+        }
+        drop(sender);
+        // The answer decides when this is over.
+        pending().await
+    };
+    let answer = async {
+        match exchange(upstream, request.map(|()| body), &mut tasks).await {
+            Ok(response) => pass_on(response, send).await,
+            Err(e) => {
+                tracing::warn!("fallback {upstream}: {e:#}");
+                unavailable(&e, is_head, send).await
+            }
         }
     };
-    let mut response = match exchange(upstream, client, request, body, &mut tasks).await {
-        Ok(response) => response,
-        Err(e) => {
-            tracing::warn!("fallback {upstream}: {e:#}");
-            return refuse(send, StatusCode::BAD_GATEWAY).await;
-        }
-    };
-    let mut head = Response::new(());
-    *head.status_mut() = response.status();
-    *head.headers_mut() = std::mem::take(response.headers_mut());
-    end_to_end(head.headers_mut());
-    send.send_response(head).await?;
-    while let Some(frame) = response.body_mut().frame().await {
-        if let Ok(data) = frame?.into_data() {
-            send.send_data(data).await?;
-        }
+    tokio::select! {
+        r = upload => r,
+        r = answer => r,
     }
-    send.finish().await?;
-    Ok(())
 }
 
-async fn exchange<B>(
+type Body = Either<Empty<Bytes>, Channel<Bytes, Infallible>>;
+
+async fn exchange(
     upstream: &str,
-    client: IpAddr,
-    request: Request<()>,
-    body: B,
+    request: http::Request<Body>,
     tasks: &mut JoinSet<()>,
-) -> Result<Response<Incoming>>
-where
-    B: http_body::Body<Data = Bytes> + Send + 'static,
-    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
-{
-    let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(upstream))
-        .await
-        .context("timed out")??;
+) -> Result<Response<Incoming>> {
+    let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(upstream)).await??;
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await?;
     tasks.spawn(async {
         // The exchange reports the same error.
         let _ = connection.await;
     });
-    Ok(sender
-        .send_request(to_http1(client, request)?.map(|()| body))
-        .await?)
+    Ok(sender.send_request(request).await?)
 }
 
-fn to_http1(client: IpAddr, request: Request<()>) -> Result<Request<()>> {
-    let (mut head, ()) = request.into_parts();
-    let host = head.uri.authority().map(|a| a.as_str().to_owned());
-    let path = head.uri.path_and_query().map_or("/", |p| p.as_str());
-    head.uri = path.parse::<Uri>()?;
-    head.version = http::Version::HTTP_11;
-    end_to_end(&mut head.headers);
-    if let Some(host) = host {
-        head.headers.insert(header::HOST, host.try_into()?);
+async fn pass_on(mut response: Response<Incoming>, send: &mut SendStream) -> Result<()> {
+    let mut headers = std::mem::take(response.headers_mut());
+    end_to_end(&mut headers);
+    send.send_head(response.status(), &dated(headers)).await?;
+    while let Some(frame) = response.body_mut().frame().await {
+        if let Ok(data) = frame?.into_data() {
+            send.send_data(data).await?;
+        }
+    }
+    send.finish()
+}
+
+/// Say that the site cannot be reached, in Envoy's words.
+async fn unavailable(error: &anyhow::Error, is_head: bool, send: &mut SendStream) -> Result<()> {
+    let (status, reason) = match error.downcast_ref::<hyper::Error>() {
+        Some(e) if e.is_parse() => (StatusCode::BAD_GATEWAY, "protocol error"),
+        Some(_) => (StatusCode::SERVICE_UNAVAILABLE, "connection termination"),
+        None if error.is::<tokio::time::error::Elapsed>() => {
+            (StatusCode::SERVICE_UNAVAILABLE, "connection timeout")
+        }
+        None => (StatusCode::SERVICE_UNAVAILABLE, "remote connection failure"),
+    };
+    let text = format!(
+        "upstream connect error or disconnect/reset before headers. reset reason: {reason}"
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_LENGTH, text.len().into());
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+    send.send_head(status, &dated(headers)).await?;
+    if !is_head {
+        send.send_data(text.into()).await?;
+    }
+    send.finish()
+}
+
+fn to_http1(client: IpAddr, request: Request, has_body: bool) -> Result<http::Request<()>> {
+    let mut headers = request.headers;
+    end_to_end(&mut headers);
+    headers.insert(header::HOST, request.authority.try_into()?);
+    if has_body && request.content_length.is_none() {
+        let chunked = HeaderValue::from_static("chunked");
+        headers.insert(header::TRANSFER_ENCODING, chunked);
     }
     let client = client.to_canonical().to_string().try_into()?;
-    head.headers
-        .insert(HeaderName::from_static("x-forwarded-for"), client);
-    head.headers.insert(
+    headers.insert(HeaderName::from_static("x-forwarded-for"), client);
+    headers.insert(
         HeaderName::from_static("x-forwarded-proto"),
         HeaderValue::from_static("https"),
     );
-    Ok(Request::from_parts(head, ()))
+    let mut http1 = http::Request::new(());
+    *http1.method_mut() = request.method;
+    *http1.uri_mut() = uri(&request.path)?;
+    *http1.headers_mut() = headers;
+    Ok(http1)
 }
 
-/// Remove the headers that must not travel past this hop.
+/// `path` with what [`Uri`] does not allow in escaped form.
+fn uri(path: &str) -> Result<Uri> {
+    let mut escaped = String::with_capacity(path.len());
+    for c in path.chars() {
+        match c {
+            '"' | '<' | '>' | '`' => escaped.push_str(&format!("%{:02X}", u32::from(c))),
+            _ => escaped.push(c),
+        }
+    }
+    Ok(escaped.parse()?)
+}
+
+/// Remove the headers that must not travel past this hop. The others keep
+/// their order, which `HeaderMap::remove` would change.
 fn end_to_end(headers: &mut HeaderMap) {
     let named: Vec<HeaderName> = headers
         .get_all(header::CONNECTION)
@@ -159,13 +172,13 @@ fn end_to_end(headers: &mut HeaderMap) {
         .flat_map(|v| v.split(','))
         .filter_map(|name| name.trim().parse().ok())
         .collect();
-    for name in HOP_BY_HOP.iter().chain(&named) {
-        headers.remove(name);
+    let mut kept = HeaderMap::with_capacity(headers.len());
+    for (name, value) in &*headers {
+        if !HOP_BY_HOP.contains(name) && !named.contains(name) {
+            kept.append(name, value.clone());
+        }
     }
-}
-
-fn to_bytes(mut data: impl Buf) -> Bytes {
-    data.copy_to_bytes(data.remaining())
+    *headers = kept;
 }
 
 #[cfg(test)]
@@ -174,25 +187,48 @@ mod tests {
 
     #[test]
     fn requests_become_http1() {
-        let request = Request::get("https://example.org/a?b")
-            .header("connection", "x-private, close")
-            .header("x-private", "1")
-            .header("proxy-authorization", "secret")
-            .header("x-forwarded-for", "spoofed")
-            .header("accept", "*/*")
-            .body(())
-            .unwrap();
+        let mut headers = HeaderMap::new();
+        for (name, value) in [
+            ("te", "trailers"),
+            ("proxy-authorization", "secret"),
+            ("x-forwarded-for", "spoofed"),
+            ("accept", "*/*"),
+        ] {
+            headers.insert(name, value.parse().unwrap());
+        }
+        let request = Request {
+            method: Method::GET,
+            protocol: None,
+            authority: "example.org".into(),
+            path: "/a?b=<\"{^}\">".into(),
+            headers,
+            content_length: None,
+        };
         let client = "::ffff:192.0.2.1".parse().unwrap();
-        let request = to_http1(client, request).unwrap();
-        assert_eq!(request.uri(), "/a?b");
-        assert_eq!(request.version(), http::Version::HTTP_11);
+        let request = to_http1(client, request, true).unwrap();
+        assert_eq!(request.uri(), "/a?b=%3C%22{^}%22%3E");
         let mut names: Vec<_> = request.headers().keys().map(|k| k.as_str()).collect();
         names.sort_unstable();
-        assert_eq!(
-            names,
-            ["accept", "host", "x-forwarded-for", "x-forwarded-proto"]
-        );
+        let expected = [
+            "accept",
+            "host",
+            "transfer-encoding",
+            "x-forwarded-for",
+            "x-forwarded-proto",
+        ];
+        assert_eq!(names, expected);
         assert_eq!(request.headers()["host"], "example.org");
         assert_eq!(request.headers()["x-forwarded-for"], "192.0.2.1");
+    }
+
+    #[test]
+    fn headers_keep_their_order() {
+        let mut headers = HeaderMap::new();
+        for name in ["connection", "a", "x-hop", "b", "keep-alive", "c", "d"] {
+            headers.insert(name, HeaderValue::from_static("x-hop"));
+        }
+        end_to_end(&mut headers);
+        let names: Vec<_> = headers.keys().map(|k| k.as_str()).collect();
+        assert_eq!(names, ["a", "b", "c", "d"]);
     }
 }

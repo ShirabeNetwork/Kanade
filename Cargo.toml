@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license-file = "LICENSE"
@@ -13,6 +13,7 @@ publish = false
 kanade-link = { path = "crates/kanade-link" }
 kanade-proto = { path = "crates/kanade-proto" }
 anyhow = "1"
+aws-lc-rs = { version = "1", default-features = false }
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 getrandom = "0.3"
@@ -25,6 +26,7 @@ hyper = { version = "1", default-features = false, features = ["client", "http1"
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 libloading = "0.8"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+quinn-proto = { version = "0.11", default-features = false }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
 quinn-udp = { version = "0.5", default-features = false }

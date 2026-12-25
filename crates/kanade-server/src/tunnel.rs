@@ -4,8 +4,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use bytes::{Buf, Bytes, BytesMut};
-use h3::server::RequestStream;
+use bytes::{Buf, BytesMut};
 use kanade_link::random;
 use kanade_proto::padding::{Padder, Unpadder, Writer};
 use kanade_proto::target::{Host, Target};
@@ -15,10 +14,8 @@ use tokio::net::TcpStream;
 use tokio::net::tcp::{ReadHalf, WriteHalf};
 use tokio::time::timeout;
 
+use crate::http3::{RecvStream, SendStream};
 use crate::reach::{Access, access};
-
-pub type SendStream = RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
-pub type RecvStream = RequestStream<h3_quinn::RecvStream, Bytes>;
 
 /// For all addresses of a target together.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -81,19 +78,14 @@ async fn upload(
     target: &mut WriteHalf<'_>,
     mut unpadder: Option<Unpadder>,
 ) -> Result<()> {
-    while let Some(mut data) = recv.recv_data().await? {
-        while data.has_remaining() {
-            let chunk = data.chunk();
-            let len = chunk.len();
-            match unpadder.as_mut().filter(|u| !u.is_done()) {
-                Some(unpadder) => {
-                    let mut chunk = chunk.to_vec();
-                    let kept = unpadder.strip(&mut chunk);
-                    target.write_all(&chunk[..kept]).await?;
-                }
-                None => target.write_all(chunk).await?,
+    while let Some(data) = recv.recv_data().await? {
+        match unpadder.as_mut().filter(|u| !u.is_done()) {
+            Some(unpadder) => {
+                let mut data = data.to_vec();
+                let kept = unpadder.strip(&mut data);
+                target.write_all(&data[..kept]).await?;
             }
-            data.advance(len);
+            None => target.write_all(&data).await?,
         }
     }
     ensure!(
@@ -132,6 +124,5 @@ async fn download(
         };
         send.send_data(data).await?;
     }
-    send.finish().await?;
-    Ok(())
+    send.finish()
 }

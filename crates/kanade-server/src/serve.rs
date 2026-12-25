@@ -5,42 +5,33 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use bytes::{Buf, Bytes};
-use h3::error::Code;
-use h3::ext::Protocol as Extended;
-use http::header::{HeaderMap, HeaderValue, PROXY_AUTHORIZATION};
-use http::{Method, Request, Response, StatusCode};
+use http::header::{self, HeaderMap, HeaderName, HeaderValue, PROXY_AUTHORIZATION};
+use http::{Method, StatusCode};
 use kanade_link::{Link, random};
 use kanade_proto::basic::Credentials;
 use kanade_proto::pairing::{self, Token, Tokens};
 use kanade_proto::recovery::Role;
 use kanade_proto::{bound, datagram, padding, target::Target};
 use quinn::congestion::{BbrConfig, ControllerFactory, CubicConfig};
-use quinn::crypto::rustls::QuicServerConfig;
-use quinn::{
-    Endpoint, EndpointConfig, IdleTimeout, Runtime, TokioRuntime, TransportConfig, VarInt,
-};
+use quinn::{Endpoint, IdleTimeout, Runtime, TokioRuntime, TransportConfig, VarInt};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::task::JoinSet;
 
 use crate::config::{Config, Congestion, Tls};
-use crate::fallback;
-use crate::tap::{ConnectionIds, Tap};
-use crate::tunnel::{self, RecvStream, SendStream};
+use crate::envoy::request::Request;
+use crate::envoy::{self, code, endpoint, tls};
+use crate::http3::{self, RecvStream, SendStream, WrongLength, dated};
+use crate::tap::Tap;
 use crate::udp::{self, Bound, Flows, Sockets};
+use crate::{fallback, tunnel};
 
-/// Tunnels per connection. A client opens one connection for all of them.
-const MAX_STREAMS: u32 = 512;
-/// Data in flight per tunnel and per connection: 200 ms at 320 Mbit/s and
-/// 1.3 Gbit/s.
-const STREAM_WINDOW: u32 = 8 << 20;
-const CONNECTION_WINDOW: u32 = 32 << 20;
+/// Data on its way to the client, on all streams: 200 ms at 1.3 Gbit/s.
+const SEND_WINDOW: u32 = 32 << 20;
 /// Datagrams that congestion control holds back. When there are more, the
 /// oldest are dropped: what is late is worth less than what is not.
 const DATAGRAM_BUFFER: usize = 256 << 10;
-const IDLE_TIMEOUT_MS: u32 = 60_000;
 const SOCKET_BUFFER: usize = 4 << 20;
 /// How often a recovery channel checks that its connection's client has not
 /// moved to another address.
@@ -78,10 +69,8 @@ impl Server {
         let socket = udp_socket(config.listen)
             .with_context(|| format!("cannot listen on {}", config.listen))?;
         let tap = Arc::new(Tap::new(runtime.wrap_udp_socket(socket)?));
-        let mut endpoint_config = EndpointConfig::default();
-        endpoint_config.cid_generator(|| Box::new(ConnectionIds));
         let endpoint = Endpoint::new_with_abstract_socket(
-            endpoint_config,
+            endpoint::config()?,
             Some(server_config),
             Arc::clone(&tap) as _,
             runtime,
@@ -127,7 +116,7 @@ impl Server {
 
     /// Close every connection and wait for the clients to be told.
     pub async fn close(&self) {
-        let code = VarInt::try_from(Code::H3_NO_ERROR.value()).unwrap_or_default();
+        let code = VarInt::from_u64(code::NO_ERROR).unwrap_or_default();
         self.endpoint.close(code, b"");
         self.endpoint.wait_idle().await;
     }
@@ -163,66 +152,69 @@ fn server_config(tls: &Tls, congestion: Congestion) -> Result<quinn::ServerConfi
         .with_single_cert(certificates, key)
         .context("certificate and key do not fit")?;
     tls.alpn_protocols = vec![b"h3".to_vec()];
+    tls::issue_tickets(&mut tls)?;
 
     let mut transport = TransportConfig::default();
     transport
-        .max_concurrent_bidi_streams(MAX_STREAMS.into())
-        .stream_receive_window(STREAM_WINDOW.into())
-        .receive_window(CONNECTION_WINDOW.into())
-        .send_window(CONNECTION_WINDOW.into())
+        .max_concurrent_bidi_streams(envoy::MAX_STREAMS.into())
+        .max_concurrent_uni_streams(envoy::MAX_UNIDIRECTIONAL_STREAMS.into())
+        .stream_receive_window(envoy::STREAM_WINDOW.into())
+        .receive_window(envoy::CONNECTION_WINDOW.into())
+        .send_window(SEND_WINDOW.into())
         .datagram_send_buffer_size(DATAGRAM_BUFFER)
-        .max_idle_timeout(Some(IdleTimeout::from(VarInt::from_u32(IDLE_TIMEOUT_MS))))
+        .mtu_discovery_config(None)
+        .max_idle_timeout(Some(IdleTimeout::from(VarInt::from_u32(
+            envoy::IDLE_TIMEOUT_MS,
+        ))))
         .congestion_controller_factory(match congestion {
             Congestion::Bbr => {
                 Arc::new(BbrConfig::default()) as Arc<dyn ControllerFactory + Send + Sync>
             }
             Congestion::Cubic => Arc::new(CubicConfig::default()),
         });
-    let mut config = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
+    let crypto = Arc::new(tls::Config::new(tls)?);
+    let mut config = quinn::ServerConfig::new(crypto, endpoint::token_key());
     config.transport_config(Arc::new(transport));
+    endpoint::issue_tokens(&mut config);
     Ok(config)
 }
 
 async fn connection(shared: Arc<Shared>, incoming: quinn::Incoming) -> Result<()> {
-    let quic = incoming.await?;
-    let mut http = h3::server::builder()
-        .enable_extended_connect(true)
-        .enable_datagram(true)
-        .build::<_, Bytes>(h3_quinn::Connection::new(quic.clone()))
-        .await?;
+    // What the server says first goes out with its part of the handshake.
+    let (quic, _) = endpoint::accept(incoming)?
+        .into_0rtt()
+        .map_err(|_| anyhow::anyhow!("no connection"))?;
     let flows = Arc::new(Flows::default());
-    // Ends with this function: it would keep the connection open.
-    let mut datagrams = JoinSet::new();
-    datagrams.spawn({
+    // End with this function: they would keep the connection open.
+    let mut tasks = JoinSet::new();
+    tasks.spawn({
         let (flows, quic) = (Arc::clone(&flows), quic.clone());
         async move { flows.forward(&quic).await }
     });
-    while let Some(resolver) = http.accept().await? {
+    tasks.spawn({
+        let quic = quic.clone();
+        async move {
+            if let Err(e) = http3::control(quic.clone()).await {
+                tracing::debug!("connection from {}: {e:#}", quic.remote_address());
+            }
+        }
+    });
+    loop {
+        let (send, recv) = quic.accept_bi().await?;
         let shared = Arc::clone(&shared);
         let flows = Arc::clone(&flows);
         let quic = quic.clone();
         tokio::spawn(async move {
-            let done = async {
-                let (request, stream) = resolver.resolve_request().await?;
-                let (mut send, recv) = stream.split();
-                let result = shared
-                    .request(&quic, &flows, request, &mut send, recv)
-                    .await;
-                if result.is_err() {
-                    // Dropping the stream would look like a normal end.
-                    send.stop_stream(Code::H3_CONNECT_ERROR);
-                }
-                result
-            };
-            if let Err(e) = done.await {
+            let send = SendStream::new(send);
+            let recv = RecvStream::new(recv, quic.clone());
+            if let Err(e) = shared.stream(&quic, &flows, send, recv).await {
                 tracing::debug!("request from {}: {e:#}", quic.remote_address());
             }
         });
     }
-    Ok(())
 }
 
-fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+fn value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name)?.to_str().ok()
 }
 
@@ -240,49 +232,97 @@ impl Shared {
         )
     }
 
+    async fn stream(
+        &self,
+        quic: &quinn::Connection,
+        flows: &Flows,
+        mut send: SendStream,
+        mut recv: RecvStream,
+    ) -> Result<()> {
+        let Some(mut request) = recv.request(&mut send).await? else {
+            return Ok(());
+        };
+        let failure = match request.method {
+            Method::CONNECT => code::CONNECT_ERROR,
+            _ => code::INTERNAL_ERROR,
+        };
+        let result = async {
+            if request.content_length.is_some() {
+                // Fails if there is no body.
+                recv.has_ended().await?;
+            }
+            if request.expects_continue() {
+                let status = StatusCode::CONTINUE;
+                send.send_head(status, &HeaderMap::new()).await?;
+            }
+            self.request(quic, flows, request, &mut send, recv).await
+        };
+        let result = result.await;
+        if let Err(e) = &result {
+            // Dropping the stream would look like a normal end.
+            send.reset(if e.is::<WrongLength>() {
+                code::GENERAL_PROTOCOL_ERROR
+            } else {
+                failure
+            });
+        }
+        result
+    }
+
     async fn request(
         &self,
         quic: &quinn::Connection,
         flows: &Flows,
-        request: Request<()>,
+        request: Request,
         send: &mut SendStream,
         recv: RecvStream,
     ) -> Result<()> {
-        if request.method() != Method::CONNECT {
+        if request.method != Method::CONNECT {
             let client = quic.remote_address().ip();
             return match &self.fallback {
                 Some(upstream) => fallback::forward(upstream, client, request, send, recv).await,
-                None => fallback::refuse(send, StatusCode::NOT_FOUND).await,
+                None => send.answer(StatusCode::NOT_FOUND).await,
             };
         }
-        let headers = request.headers();
+        if request.is_misplaced_udp() {
+            // Envoy announces a body and then forgets to send it.
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("37"));
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+            send.send_head(StatusCode::NOT_FOUND, &dated(headers))
+                .await?;
+            return Err(quic.closed().await.into());
+        }
+        let headers = &request.headers;
         let Some(user) = self.authenticate(headers) else {
-            // What a web server that knows no CONNECT says.
-            return fallback::refuse(send, StatusCode::METHOD_NOT_ALLOWED).await;
+            // Envoy refuses to proxy only where it has something to serve.
+            let status = match (&request.protocol, &self.fallback) {
+                (Some(_), Some(_)) => StatusCode::FORBIDDEN,
+                _ => StatusCode::NOT_FOUND,
+            };
+            return send.answer(status).await;
         };
-        if let Some(protocol) = request.extensions().get::<Extended>() {
-            let path = request.uri().path();
-            let bind = header(headers, bound::BIND_HEADER) == Some(bound::BIND_VALUE);
-            let target = match datagram::parse_path(path) {
+        if let Some(protocol) = &request.protocol {
+            let bind = value(headers, bound::BIND_HEADER) == Some(bound::BIND_VALUE);
+            let target = match datagram::parse_path(&request.path) {
                 // Also if it asks to bind: the answer says that it is not.
                 Some(target) => Some(target),
-                None if bind && path == bound::PATH => None,
-                None => return fallback::refuse(send, StatusCode::BAD_REQUEST).await,
+                None if bind && request.path == bound::PATH => None,
+                None => return send.answer(StatusCode::BAD_REQUEST).await,
             };
-            if *protocol != Extended::CONNECT_UDP {
-                return fallback::refuse(send, StatusCode::BAD_REQUEST).await;
+            if protocol != datagram::PROTOCOL {
+                return send.answer(StatusCode::BAD_REQUEST).await;
             }
             return self
                 .udp(quic, flows, target.as_ref(), headers, send, recv)
                 .await;
         }
-        let authority = request.uri().authority().map_or("", |a| a.as_str());
-        match authority {
+        match request.authority.as_str() {
             pairing::PAIR_AUTHORITY => self.pair(quic, user, headers, send).await,
             pairing::JOIN_AUTHORITY => self.join(user, headers, send, recv).await,
-            _ => match authority.parse() {
+            authority => match authority.parse() {
                 Ok(target) => self.tunnel(&target, headers, send, recv).await,
-                Err(_) => fallback::refuse(send, StatusCode::BAD_REQUEST).await,
+                Err(_) => send.answer(StatusCode::BAD_REQUEST).await,
             },
         }
     }
@@ -298,23 +338,24 @@ impl Shared {
             Ok(tcp) => tcp,
             Err(e) => {
                 tracing::debug!("{target}: {e:#}");
-                return fallback::refuse(send, StatusCode::BAD_GATEWAY).await;
+                return send.answer(StatusCode::BAD_GATEWAY).await;
             }
         };
         let padded = padding::choose(
-            header(headers, padding::REQUEST_HEADER),
+            value(headers, padding::REQUEST_HEADER),
             headers.contains_key(padding::PADDING_HEADER),
         );
-        let mut response = Response::builder();
+        let mut answer = HeaderMap::new();
         if padded {
-            response = response
-                .header(padding::PADDING_HEADER, padding::header_value(random()))
-                .header(padding::REPLY_HEADER, "1");
+            let padding = padding::header_value(random()).try_into()?;
+            answer.insert(HeaderName::from_static(padding::PADDING_HEADER), padding);
+            let chosen = HeaderValue::from_static("1");
+            answer.insert(HeaderName::from_static(padding::REPLY_HEADER), chosen);
         }
-        send.send_response(response.body(())?).await?;
+        send.send_head(StatusCode::OK, &answer).await?;
         let result = tunnel::run(send, &mut recv, tcp, padded).await;
         if result.is_err() {
-            recv.stop_sending(Code::H3_CONNECT_ERROR);
+            recv.stop(code::CONNECT_ERROR);
         }
         result
     }
@@ -342,26 +383,35 @@ impl Shared {
             Ok(sockets) => sockets,
             Err(e) => {
                 tracing::debug!("UDP: {e:#}");
-                return fallback::refuse(send, StatusCode::BAD_GATEWAY).await;
+                return send.answer(StatusCode::BAD_GATEWAY).await;
             }
         };
-        let parts = header(headers, datagram::PARTS_HEADER) == Some(datagram::PARTS_VERSION);
-        let mut response =
-            Response::builder().header(datagram::CAPSULE_HEADER, datagram::CAPSULE_VALUE);
+        let parts = value(headers, datagram::PARTS_HEADER) == Some(datagram::PARTS_VERSION);
+        let mut answer = HeaderMap::new();
+        let mut add = |name, value| {
+            answer.insert(HeaderName::from_static(name), value);
+        };
+        add(
+            datagram::CAPSULE_HEADER,
+            HeaderValue::from_static(datagram::CAPSULE_VALUE),
+        );
         if parts {
-            response = response.header(datagram::PARTS_HEADER, datagram::PARTS_VERSION);
+            add(
+                datagram::PARTS_HEADER,
+                HeaderValue::from_static(datagram::PARTS_VERSION),
+            );
         }
         if let Sockets::Any(any) = &sockets {
-            response = response
-                .header(bound::BIND_HEADER, bound::BIND_VALUE)
-                .header(bound::ADDRESS_HEADER, any.addresses());
+            add(
+                bound::BIND_HEADER,
+                HeaderValue::from_static(bound::BIND_VALUE),
+            );
+            add(bound::ADDRESS_HEADER, any.addresses().try_into()?);
         }
-        let flow = flows.open(send.send_id().index(), sockets);
-        send.send_response(response.body(())?).await?;
+        let flow = flows.open(send.index(), sockets);
+        send.send_head(StatusCode::OK, &answer).await?;
         flow.run(quic, send, &mut recv, parts).await?;
-        recv.stop_sending(Code::H3_NO_ERROR);
-        send.finish().await?;
-        Ok(())
+        send.finish()
     }
 
     /// Offer recovery for the connection this request came on.
@@ -373,9 +423,9 @@ impl Shared {
         send: &mut SendStream,
     ) -> Result<()> {
         let flow = self.tap.flow(quic.remote_address());
-        let (Some(pairing::VERSION), Some(flow)) = (header(headers, pairing::VERSION_HEADER), flow)
+        let (Some(pairing::VERSION), Some(flow)) = (value(headers, pairing::VERSION_HEADER), flow)
         else {
-            return fallback::refuse(send, StatusCode::NOT_IMPLEMENTED).await;
+            return send.answer(StatusCode::NOT_IMPLEMENTED).await;
         };
         let token = Token::new(random());
         self.tokens
@@ -384,14 +434,19 @@ impl Shared {
             .issue(token, user, quic.clone(), Instant::now());
         let mut secret = HeaderValue::try_from(token.to_hex())?;
         secret.set_sensitive(true);
-        let response = Response::builder()
-            .header(pairing::VERSION_HEADER, pairing::VERSION)
-            .header(pairing::TOKEN_HEADER, secret)
-            .header(pairing::FLOW_HEADER, flow.to_hex())
-            .body(())?;
-        send.send_response(response).await?;
-        send.finish().await?;
-        Ok(())
+        let mut answer = HeaderMap::new();
+        for (name, value) in [
+            (
+                pairing::VERSION_HEADER,
+                HeaderValue::from_static(pairing::VERSION),
+            ),
+            (pairing::TOKEN_HEADER, secret),
+            (pairing::FLOW_HEADER, flow.to_hex().try_into()?),
+        ] {
+            answer.insert(HeaderName::from_static(name), value);
+        }
+        send.send_head(StatusCode::OK, &answer).await?;
+        send.finish()
     }
 
     /// Turn this stream into the recovery channel of another connection.
@@ -402,19 +457,19 @@ impl Shared {
         send: &mut SendStream,
         mut recv: RecvStream,
     ) -> Result<()> {
-        let token = header(headers, pairing::TOKEN_HEADER).and_then(Token::parse);
+        let token = value(headers, pairing::TOKEN_HEADER).and_then(Token::parse);
         let proxy = token.and_then(|token| {
             let mut tokens = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
             Some((token, tokens.redeem(&token, user, Instant::now())?))
         });
         let Some((token, proxy)) = proxy else {
-            return fallback::refuse(send, StatusCode::FORBIDDEN).await;
+            return send.answer(StatusCode::FORBIDDEN).await;
         };
         let client = proxy.remote_address();
         let link = Arc::new(Link::new(Role::Server));
         let attached = self.tap.attach(client, Arc::clone(&link));
         link.start(token.epoch());
-        send.send_response(Response::new(())).await?;
+        send.send_head(StatusCode::OK, &HeaderMap::new()).await?;
         tracing::debug!("recovery for {client} is up");
         let result = tokio::select! {
             r = self.read_channel(&link, client, &mut recv) => r,
@@ -424,10 +479,8 @@ impl Shared {
         };
         tracing::debug!("recovery for {client} is down: {:?}", link.stats());
         drop(attached);
-        recv.stop_sending(Code::H3_NO_ERROR);
         result?;
-        send.finish().await?;
-        Ok(())
+        send.finish()
     }
 
     async fn read_channel(
@@ -436,13 +489,8 @@ impl Shared {
         client: SocketAddr,
         recv: &mut RecvStream,
     ) -> Result<()> {
-        while let Some(mut data) = recv.recv_data().await? {
-            while data.has_remaining() {
-                let chunk = data.chunk();
-                let len = chunk.len();
-                self.tap.inject(client, link.read(chunk)?);
-                data.advance(len);
-            }
+        while let Some(data) = recv.recv_data().await? {
+            self.tap.inject(client, link.read(&data)?);
         }
         Ok(())
     }
