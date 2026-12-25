@@ -157,7 +157,7 @@ impl Sender {
         );
         push_bounded(&mut self.generations, now, record, stats);
 
-        for _ in 0..self.rate.repairs_for(sources) {
+        for _ in 0..self.rate.repairs_for(sources, now) {
             let mut coefficients = [0; MAX_SOURCES];
             entropy(&mut coefficients[..sources]);
             if coefficients == [0; MAX_SOURCES] {

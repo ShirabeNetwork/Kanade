@@ -53,6 +53,8 @@ impl<'a> Batch<'a> {
         }
     }
 
+    /// Without empty ones: QUIC has none, and Chromium takes one for the end
+    /// of the connection.
     pub(crate) fn datagrams(self) -> impl Iterator<Item = &'a [u8]> {
         self.data.chunks(self.size.max(1))
     }

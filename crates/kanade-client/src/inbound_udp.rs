@@ -1,0 +1,361 @@
+//! UDP that arrives on this machine: for one target, or with a SOCKS5 header
+//! that names one.
+
+use std::collections::HashMap;
+use std::io;
+use std::net::{SocketAddr, SocketAddrV4};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use kanade_proto::datagram::{Joiner, Payloads, Splitter};
+use kanade_proto::socks5::{self, Reply};
+use kanade_proto::target::Target;
+use socket2::SockRef;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpStream, UdpSocket};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio::time::sleep;
+
+use crate::transport::{Datagrams, Transport};
+use crate::tunnel::{Client, Flow};
+
+/// Flows at once. Each is a stream of the proxy connection, of which the
+/// server allows 512, and TCP needs some too.
+const MAX_FLOWS: usize = 256;
+/// When there are so many, one without a packet for this long makes room for
+/// a new one. The others may be waiting for an answer.
+const QUIET: Duration = Duration::from_secs(2);
+/// Packets that wait for their flow to open or for a busy moment to pass.
+const MAX_WAITING: usize = 256;
+/// Packets handed over at once.
+const BATCH: usize = 64;
+/// Room for a burst while this process is busy.
+const SOCKET_BUFFER: usize = 1 << 20;
+/// The largest UDP payload there is.
+const MAX_PACKET: usize = 65_535;
+/// RFC 4787 wants at least two minutes for a mapping without traffic.
+const IDLE: Duration = Duration::from_secs(150);
+
+/// The flows of all UDP sockets on this machine.
+#[derive(Debug)]
+pub struct Flows<T> {
+    client: Arc<Client<T>>,
+    open: Mutex<HashMap<Key, Entry>>,
+    next_port: AtomicU64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Key {
+    /// The number of the [`Port`].
+    port: u64,
+    sender: SocketAddr,
+    /// The SOCKS5 header, which is in front of answers too. Empty without
+    /// SOCKS5.
+    header: Vec<u8>,
+}
+
+#[derive(Debug)]
+struct Entry {
+    packets: mpsc::Sender<Vec<u8>>,
+    active: Active,
+    task: JoinHandle<()>,
+}
+
+impl Drop for Entry {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// When a packet last went either way.
+#[derive(Debug, Clone)]
+struct Active(Arc<Mutex<Instant>>);
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Active {
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(Instant::now())))
+    }
+
+    fn touch(&self) {
+        *lock(&self.0) = Instant::now();
+    }
+
+    fn quiet_for(&self) -> Duration {
+        lock(&self.0).elapsed()
+    }
+}
+
+impl<T: Transport> Flows<T> {
+    pub fn new(client: Arc<Client<T>>) -> Self {
+        Self {
+            client,
+            open: Mutex::default(),
+            next_port: AtomicU64::new(0),
+        }
+    }
+
+    fn port(&self, socket: UdpSocket) -> Port<'_, T> {
+        Port {
+            flows: self,
+            number: self.next_port.fetch_add(1, Ordering::Relaxed),
+            socket: Arc::new(socket),
+        }
+    }
+}
+
+/// A local socket. Its flows end when it is dropped.
+struct Port<'a, T> {
+    flows: &'a Flows<T>,
+    number: u64,
+    socket: Arc<UdpSocket>,
+}
+
+impl<T> Drop for Port<'_, T> {
+    fn drop(&mut self) {
+        lock(&self.flows.open).retain(|key, _| key.port != self.number);
+    }
+}
+
+impl<T: Transport> Port<'_, T> {
+    fn key(&self) -> Key {
+        Key {
+            port: self.number,
+            sender: ([0; 4], 0).into(),
+            header: Vec::new(),
+        }
+    }
+
+    /// Send a packet through the flow for `key`, which opens if there is
+    /// none. Packets are lost when that is not possible, as on any path.
+    fn send(&self, key: &Key, packet: &[u8], target: impl FnOnce() -> Option<Target>) {
+        let mut open = lock(&self.flows.open);
+        if let Some(entry) = open.get(key).filter(|e| !e.packets.is_closed()) {
+            let _ = entry.packets.try_send(packet.to_vec());
+            return;
+        }
+        let Some(target) = target() else {
+            return;
+        };
+        open.remove(key);
+        if open.len() >= MAX_FLOWS && !make_room(&mut open) {
+            tracing::debug!("too many UDP flows for one to {target}");
+            return;
+        }
+        let (packets, waiting) = mpsc::channel(MAX_WAITING);
+        let _ = packets.try_send(packet.to_vec());
+        let active = Active::new();
+        let near = Near {
+            packets: waiting,
+            socket: Arc::clone(&self.socket),
+            key: key.clone(),
+            active: active.clone(),
+        };
+        let client = Arc::clone(&self.flows.client);
+        let task = tokio::spawn(async move {
+            let done = async {
+                let flow = client.open_udp(&target).await?;
+                let max = flow.datagrams.max_size();
+                tracing::debug!("{target} over UDP: {max} bytes fit into a datagram");
+                near.run(flow).await
+            };
+            if let Err(e) = done.await {
+                tracing::warn!("{target} over UDP: {e:#}");
+            }
+        });
+        let entry = Entry {
+            packets,
+            active,
+            task,
+        };
+        open.insert(key.clone(), entry);
+    }
+}
+
+/// Close the flow that has been quiet the longest.
+fn make_room(open: &mut HashMap<Key, Entry>) -> bool {
+    open.retain(|_, entry| !entry.packets.is_closed());
+    if open.len() < MAX_FLOWS {
+        return true;
+    }
+    let quietest = open.iter().map(|(key, e)| (e.active.quiet_for(), key));
+    let quietest = quietest.max_by_key(|(quiet, _)| *quiet);
+    let Some((_, key)) = quietest.filter(|(quiet, _)| *quiet >= QUIET) else {
+        return false;
+    };
+    let key = key.clone();
+    open.remove(&key).is_some()
+}
+
+/// The local end of a flow.
+struct Near {
+    packets: mpsc::Receiver<Vec<u8>>,
+    socket: Arc<UdpSocket>,
+    key: Key,
+    active: Active,
+}
+
+impl Near {
+    /// Carry packets until the server ends the flow or it is quiet for long.
+    async fn run<S: tokio::io::AsyncRead + Unpin, D: Datagrams>(
+        mut self,
+        mut flow: Flow<S, D>,
+    ) -> Result<()> {
+        let max = flow.datagrams.max_size();
+        let mut splitter = Splitter::default();
+        let mut joiner = Joiner::default();
+        let mut batch = Vec::with_capacity(BATCH);
+        let mut answer = self.key.header.clone();
+        let mut capsules = [0; 256];
+        loop {
+            let left = IDLE.saturating_sub(self.active.quiet_for());
+            tokio::select! {
+                count = self.packets.recv_many(&mut batch, BATCH) => {
+                    if count == 0 {
+                        return Ok(());
+                    }
+                    let mut payloads = Payloads::default();
+                    let whole = batch.iter().map(|p| &p[..]);
+                    let dropped = splitter.split(whole, max, flow.parts, &mut payloads);
+                    if dropped > 0 {
+                        tracing::debug!("{dropped} packets are too large");
+                    }
+                    batch.clear();
+                    flow.datagrams.send(payloads);
+                    self.active.touch();
+                }
+                received = flow.datagrams.receive() => {
+                    let Some(received) = received else {
+                        return Ok(());
+                    };
+                    let now = Instant::now();
+                    for payload in received.iter() {
+                        let Some(packet) = joiner.join(now, payload) else {
+                            continue;
+                        };
+                        answer.truncate(self.key.header.len());
+                        answer.extend_from_slice(&packet);
+                        // The sender may have gone.
+                        let _ = self.socket.send_to(&answer, self.key.sender).await;
+                    }
+                    self.active.touch();
+                }
+                // Capsules, which RFC 9297 lets us ignore.
+                read = flow.stream.read(&mut capsules) => {
+                    if read? == 0 {
+                        return Ok(());
+                    }
+                }
+                () = sleep(left) => {
+                    if self.active.quiet_for() >= IDLE {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A bound socket.
+#[derive(Debug)]
+pub struct Listener(UdpSocket);
+
+impl Listener {
+    pub fn bind(address: SocketAddr) -> io::Result<Self> {
+        let socket = std::net::UdpSocket::bind(address)?;
+        // Best effort: the system may allow less.
+        let _ = SockRef::from(&socket).set_recv_buffer_size(SOCKET_BUFFER);
+        socket.set_nonblocking(true)?;
+        UdpSocket::from_std(socket).map(Self)
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.0.local_addr()
+    }
+}
+
+/// Hand over every packet that arrives, for ever.
+async fn receive(socket: &UdpSocket, mut packet: impl FnMut(SocketAddr, &[u8])) {
+    let mut buffer = vec![0; MAX_PACKET];
+    loop {
+        // An error is about a packet that was sent before, if anything.
+        if let Ok((len, sender)) = socket.recv_from(&mut buffer).await {
+            packet(sender, &buffer[..len]);
+        }
+    }
+}
+
+/// Carry packets to `target` and back for ever.
+pub async fn forward<T: Transport>(listener: Listener, target: Target, flows: Arc<Flows<T>>) {
+    let port = flows.port(listener.0);
+    let mut key = port.key();
+    receive(&port.socket, |sender, packet| {
+        key.sender = sender;
+        port.send(&key, packet, || Some(target.clone()));
+    })
+    .await;
+}
+
+/// Serve a SOCKS5 UDP association on a socket of its own until its connection
+/// ends. Only the host at the other end of `tcp` may use it, from
+/// `announced` unless that is 0.
+pub async fn associate<T: Transport>(
+    tcp: &mut TcpStream,
+    announced: u16,
+    flows: &Flows<T>,
+) -> Result<()> {
+    let mut near = canonical(tcp.local_addr()?);
+    near.set_port(0);
+    let peer = canonical(tcp.peer_addr()?).ip();
+    let socket = match Listener::bind(near) {
+        Ok(listener) => listener.0,
+        Err(e) => {
+            tcp.write_all(&Reply::GeneralFailure.message()).await?;
+            return Err(e.into());
+        }
+    };
+    tcp.write_all(&socks5::associated(socket.local_addr()?))
+        .await?;
+
+    let port = flows.port(socket);
+    let mut key = port.key();
+    let packets = receive(&port.socket, |sender, packet| {
+        if sender.ip() != peer || ![0, sender.port()].contains(&announced) {
+            return;
+        }
+        let Some((header, packet)) = socks5::split_packet(packet) else {
+            return;
+        };
+        key.sender = sender;
+        key.header.clear();
+        key.header.extend_from_slice(header);
+        port.send(&key, packet, || socks5::packet_target(header).ok());
+    });
+    let mut ignored = [0; 256];
+    let ended = async {
+        while tcp.read(&mut ignored).await? > 0 {}
+        Ok(())
+    };
+    tokio::select! {
+        r = ended => r,
+        () = packets => Ok(()),
+    }
+}
+
+/// An IPv4 address that a socket for both families shows as IPv6, as what it
+/// is.
+fn canonical(address: SocketAddr) -> SocketAddr {
+    match address {
+        SocketAddr::V6(v6) => v6
+            .ip()
+            .to_ipv4_mapped()
+            .map_or(address, |v4| SocketAddrV4::new(v4, v6.port()).into()),
+        SocketAddr::V4(_) => address,
+    }
+}

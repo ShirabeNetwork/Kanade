@@ -15,7 +15,7 @@
 ```text
  application          kanade-client                         kanade-server          target
  ───────────          ─────────────                         ─────────────          ──────
-   SOCKS5   ───────►  libcronet  ═══ HTTP/3 CONNECT ═════►  tunnel   ───── TCP ───►
+   SOCKS5   ───────►  libcronet  ═══ HTTP/3 CONNECT ═════►  tunnel   ─ TCP, UDP ──►
    or a forward       (Chromium's                           fallback ───── HTTP ──► website
                        network stack)
 ```
@@ -33,9 +33,19 @@ A QUIC client in the style of a browser uploads slowly when packets get lost for
 - **`b2on`** (default). The client asks its own QUIC stack for the `B2ON` connection option: BBRv2, which does not take every loss for congestion. Nothing about it is visible to the server or needs its support, and it adds no traffic.
 - **`recovery`**. Each side describes the packets it sends to the other over a second HTTP/3 connection. When packets are reported lost, the sender adds repairs, and the receiver rebuilds the missing packets and hands them to its QUIC stack as if they had arrived. The proxy connection is untouched: if the second connection fails, tunnels continue without it. In this mode the client does not ask for `B2ON`.
 
-**Use `b2on` unless you want to experiment.** [Section 7](#7-measurements) shows why.
+**Use `b2on` unless you want to experiment**, or mainly play or talk on a network that loses packets. [Section 7](#7-measurements) shows why.
 
 Downloads depend on the server's congestion control, whatever the client chooses.
+
+### UDP
+
+A UDP flow, that is a local port and a target, is an HTTP/3 request too, but its packets travel in QUIC datagrams next to the streams. QUIC neither sends a lost datagram again nor puts datagrams in order, and neither does kanade: a packet is handed over the moment it arrives, and no packet waits for another. In a stream, every packet behind a lost one would.
+
+- *Loss.* With `b2on`, UDP loses what the network loses; congestion control only decides when packets leave. With `recovery`, most lost packets are rebuilt a few milliseconds later, but anything above a few Mbit/s is slowed down as uploads are.
+- *Size.* Chromium's QUIC packets have 1250 bytes and stay like that, so 1210 bytes of UDP payload fit into one, or 1190 if the server's address is IPv6. A larger packet, up to four times that, is cut into parts and put together at the other end. Only that packet waits for its parts, half a second at most; if one of them is lost, the packet is. So cut packets get lost about twice as often.
+- *Congestion.* When the connection cannot keep up, packets are dropped after about one round trip, not queued.
+
+**Browsers.** The HTTP/3 of a website fits through, but every full packet a browser sends is cut in two, and a second congestion control runs inside the first. In [the measurements](#udp-1) TCP through the same tunnel was faster in every case. Whatever sends a browser's traffic here should therefore block UDP port 443, so that the browser uses TCP. Browsers that use this client as their SOCKS5 proxy do that by themselves: none of them sends UDP over SOCKS5 today.
 
 ## 2. Running the server
 
@@ -62,6 +72,8 @@ Unknown keys are errors. `RUST_LOG=debug` shows why individual requests fail; it
 
 **TCP 443.** The server only speaks HTTP/3, over UDP. A site that answers on UDP 443 and not on TCP 443 is unusual. Run a normal web server for the same name on TCP 443, let it send `Alt-Svc: h3=":443"; ma=86400`, and use the same content as the fallback.
 
+**UDP.** Every flow has a socket of its own, connected to its target, which receives nothing from anybody else. A flow ends with its request or after three minutes without a packet. Raise the limit on open files (`LimitNOFILE` in systemd) for many users.
+
 **Fallback.** Requests go to `fallback.upstream` with the original path, headers and body, plus `X-Forwarded-For` and `X-Forwarded-Proto: https`. Connection-specific headers are removed. A CONNECT request without valid credentials gets a 405, as from a web server that does not know the method.
 
 **Privileges.** Port 443 needs root or `CAP_NET_BIND_SERVICE`. Nothing else does; prefer the capability.
@@ -70,7 +82,7 @@ Unknown keys are errors. `RUST_LOG=debug` shows why individual requests fail; it
 
 ## 3. libcronet
 
-The client needs a shared library with Cronet's C API **and** two extensions of the naiveproxy forks: the request headers `-connect-authority` and `-force-quic`. A libcronet from the Chromium project itself does not have them.
+The client needs a shared library with Cronet's C API **and** two extensions of the naiveproxy forks: the request headers `-connect-authority` and `-force-quic`. A libcronet from the Chromium project itself does not have them. UDP needs a third, the datagram functions that Kanade-Cronet adds with [a patch](https://github.com/ShirabeNetwork/Kanade-Cronet/tree/main/patches); with other libraries the client works without UDP.
 
 [ShirabeNetwork/Kanade-Cronet](https://github.com/ShirabeNetwork/Kanade-Cronet/releases) has builds for Linux and macOS (x64 and arm64) and Windows (x64), made from public source by that repository's workflow. Unpack the archive for your system and set `cronet.library` to the library in it.
 
@@ -98,6 +110,7 @@ kanade-client --config client.toml
 | `socks5[].listen` | | Address for a SOCKS5 listener. |
 | `socks5[].username`, `socks5[].password` | none | Demand this login. |
 | `forward[].listen`, `forward[].target` | | Carry every connection to `listen` to the TCP address `target`. |
+| `forward_udp[].listen`, `forward_udp[].target` | | The same for UDP packets. |
 
 Relative paths are relative to the configuration file. Unknown keys are errors.
 
@@ -112,13 +125,17 @@ kanade-client --from-uri --print-config < link.txt         # print the two secti
 
 `KANADE_URI` alone does nothing without `--from-uri`. This client always offers padding, sends no extra headers and has no use for the name: it warns about `padding=0`, `extra-headers` and unknown parameters, and goes on. It cannot use a link with an IP address, since `server.name` must be a domain name.
 
-SOCKS5 supports CONNECT only: no UDP, no BIND. Applications should send names, not addresses (`socks5h` in curl), or their DNS requests leave the tunnel. The SOCKS5 reply is sent after the server has connected to the target, so failures are reported as such, at the cost of one round trip.
+SOCKS5 supports CONNECT and UDP ASSOCIATE, not BIND. Applications should send names, not addresses (`socks5h` in curl), or their DNS requests leave the tunnel. The SOCKS5 reply is sent after the server has connected to the target, so failures are reported as such, at the cost of one round trip.
+
+**UDP over SOCKS5.** An association has a port of its own on the address that the application connected to, and takes packets only from the application's address, and only from the port it announced if it did. It ends with its TCP connection. Fragments (`FRAG` other than 0) are dropped. An answer has the target as the application wrote it, also if that is a name. Answers come only from targets that the application has sent something to, address and port: to peers, this is a symmetric NAT.
+
+At most 256 flows are open at once, of all applications together, because the server allows 512 requests per connection and TCP needs some of them. When there are more, the one that has been quiet for the longest makes room if that is at least two seconds. A flow without packets ends after two and a half minutes.
 
 A listener without a login on an address other than loopback lets the whole network use your server. The client warns about it.
 
 ## 5. Protocol
 
-Version 1. `kanade-proto` implements all of it without I/O.
+Version 1. `kanade-proto` implements all of it without I/O. [UDP](#57-udp) is optional.
 
 ### 5.1 Tunnels
 
@@ -195,7 +212,7 @@ The channel carries records in both directions. All integers are big-endian.
 
 **Reports.** 50 ms after a generation was described, the receiver counts which of its datagrams arrived. It reports every 200 ms while there is something to report. Datagrams that arrive after having been counted as missing are `late`. `expected` = `arrived` + `missing`.
 
-**Redundancy.** Repairs are only sent while the peer reports loss. With loss *p* over the last second, the sender adds 1.25 · *p* / (1 − *p*) repairs per datagram, at most 0.75. Three reports in a row without loss, or one second without reports, end it.
+**Redundancy.** Repairs are only sent while the peer reports loss. With loss *p* over the last second, the sender adds 1.25 · *p* / (1 − *p*) repairs per datagram, at most 0.75. That average leaves most generations of slow traffic without a repair, so a generation gets at least one if the last one that had any is 4 ms old. When the last second had fewer than 200 datagrams, the sender looks back further, up to ten seconds. Three reports in a row without loss that cover 200 datagrams, or one second without reports, end it.
 
 **Queues.** Reports go first, then generations, then repairs. A repair that could not be sent for 20 ms is dropped: by then QUIC has probably retransmitted. The values in the last three paragraphs are choices of this implementation; a peer must not rely on them.
 
@@ -399,6 +416,42 @@ invalid   kanade://alice:secret@proxy.example.org#%zz
 
 The tests in `crates/kanade-proto` read this block.
 
+### 5.7 UDP
+
+A flow is an extended CONNECT request (RFC 9220) as in RFC 9298, "Proxying UDP in HTTP":
+
+| Request header | Value |
+|---|---|
+| `:method`, `:protocol` | `CONNECT`, `connect-udp` |
+| `:scheme`, `:authority` | `https`, the server |
+| `:path` | `/.well-known/masque/udp/{host}/{port}/`, with `%3A` for the colons of an IPv6 address |
+| `proxy-authorization` | as for tunnels |
+| `capsule-protocol` | `?1` |
+| `kanade-udp-parts` | `1`: the client can put packets together |
+
+A 200 response opens the flow. `kanade-udp-parts: 1` in it says that the server can put packets together too; only then may either end send parts. Without the header this is plain RFC 9298, and either end works with other software that uses this path. Both ends ignore the capsules in the body. The end of the body is the end of the flow.
+
+The server announces `SETTINGS_ENABLE_CONNECT_PROTOCOL` and `SETTINGS_H3_DATAGRAM`; a server that does not has no UDP. A request without valid credentials gets the same 405 as any other CONNECT, one with another protocol or path a 400, and one for a target that is not allowed or cannot be resolved a 502.
+
+An HTTP datagram (RFC 9297) of a flow starts with a context ID:
+
+```text
+ whole packet:  00 | UDP payload
+ part:          02 | packet number (u16) | position (u8) | bytes
+```
+
+- The low seven bits of the position count from 0. The highest bit marks the last part.
+- Packet numbers go up by one per cut packet and wrap around. Each direction has its own.
+- A packet is complete when all parts up to the last are there, in whatever order they came. This implementation cuts into at most 4 parts and remembers at most 64 incomplete packets for at most 500 ms. A new part of an old number does not extend that.
+- Datagrams with another context ID are dropped.
+
+*Example.* The packet number 5 with the payload `aa bb cc dd ee`, cut after three bytes:
+
+```text
+ 02 0005 00 aa bb cc
+ 02 0005 81 dd ee
+```
+
 ## 6. What it protects against, and what not
 
 **Protected.** The content of tunnels, their targets and the credentials are inside TLS 1.3 between Chromium and the server. An observer sees a QUIC connection of Chromium's to the server's name and address. Somebody who probes the server without credentials sees the fallback website.
@@ -407,7 +460,8 @@ The tests in `crates/kanade-proto` read this block.
 
 - *The server's name.* It is in the TLS handshake in the clear unless the domain uses Encrypted Client Hello.
 - *Traffic analysis.* Padding covers the first eight frames, not the volume or timing of a whole connection.
-- *The server's own fingerprint.* The server's QUIC and HTTP/3 are quinn's and h3's, not those of a common web server, and the 405 for CONNECT may differ from that of the website behind it. Somebody who looks for this server in particular can find signs of it.
+- *The sizes of UDP packets.* They are not padded. A call looks like a call from outside.
+- *The server's own fingerprint.* The server's QUIC and HTTP/3 are quinn's and h3's, not those of a common web server, and the 405 for CONNECT may differ from that of the website behind it. It announces extended CONNECT and HTTP datagrams to everybody, which few websites do. Somebody who looks for this server in particular can find signs of it.
 - *`recovery` mode.* Two connections with correlated traffic to the same server are not what a browser does. The mode also relays QUIC over the loopback interface, where any local process can send packets to the server from your address. It cannot read or forge the connection.
 - *Repairs as an attack.* A peer that lies on the channel can only make the other side's QUIC stack receive packets that fail authentication. It can waste traffic and time, but it is an authenticated user or your own server.
 - *You against the server's operator.* They see every target and all traffic that is not encrypted by itself.
@@ -438,18 +492,55 @@ Downloads were between 9.92 and 10.00 Mbit/s in every column, as the server's co
 
 So `b2on` is responsible for nearly all of the gain, and it is the default. Not measured: fairness of `B2ON` towards other traffic, higher rates, bursts of loss, and reordering.
 
+### UDP
+
+These numbers do come from the programs in this repository, on December 25, 2026, with a real libcronet on Linux. The path was simulated, with independent random loss in both directions, and each number is from one run.
+
+*Voice-like traffic: 10 flows with 50 packets of 160 bytes per second each, uploads.* "Late" is more than 60 ms later than the path takes.
+
+| Path | | Lost | Late | 99th percentile |
+|---|---|---:|---:|---:|
+| 40 ms round trip, 3 % loss | no proxy | 2.98 % | 0 | 20.5 ms |
+| | `b2on` | 2.91 % | 0 | 21.3 ms |
+| | `recovery` | 0.40 % | 0.05 % | 29.3 ms |
+| 150 ms round trip, 3 % loss | no proxy | 3.09 % | 0 | 75.7 ms |
+| | `b2on` | 2.81 % | 0 | 76.4 ms |
+| | `recovery` | 0.38 % | 1.14 % | 141.2 ms |
+| | in a TCP tunnel, `b2on` | 0 | 15.24 % | 243.7 ms |
+| 40 ms round trip, 10 % loss | no proxy | 10.05 % | 0 | 20.4 ms |
+| | `b2on` | 10.34 % | 0 | 21.8 ms |
+| | `recovery` | 3.88 % | 0.87 % | 76.7 ms |
+
+*A single flow* with 60 packets of 120 bytes per second at 40 ms and 3 % loss: 3.06 % lost with `b2on`, 0.11 % with `recovery`.
+
+*What that costs:* the ten flows took 0.97 Mbit/s on the wire with `b2on` and 1.36 Mbit/s with `recovery`, each way; the single flow 100 and 251 kbit/s.
+
+*Packets of 1350 bytes*, which are cut, 200 per second under the same conditions: 6.00 % lost with `b2on`, 0.95 % with `recovery`. At 400 per second, 4 Mbit/s, `recovery` lost a third of them, since its congestion control allows less than that.
+
+*HTTP/3 like a browser's inside the tunnel, against TCP and TLS inside the tunnel*, with `b2on` at 100 Mbit/s. The first number is for QUIC packets of 1250 bytes, which are cut on the way up.
+
+| Round trip, loss | 8 MB down | 8 MB up |
+|---|---:|---:|
+| 40 ms, 0 % | 59 against 80 Mbit/s | 48 against 79 Mbit/s |
+| 40 ms, 1 % | 62 against 77 Mbit/s | 24 against 43 Mbit/s |
+| 40 ms, 3 % | 63 against 70 Mbit/s | 11 against 30 Mbit/s |
+| 150 ms, 0 % | 34 against 57 Mbit/s | 29 against 56 Mbit/s |
+| 150 ms, 1 % | 30 against 47 Mbit/s | 7 against 33 Mbit/s |
+
+Fetching 100 kB, handshakes included, was also faster over TCP every time. The QUIC stack at both ends was quinn, not a browser's.
+
 ## 8. Source code
 
 | Crate | Contents | I/O |
 |---|---|---|
-| `kanade-proto` | Padding, credentials, targets, links, SOCKS5, pairing, recovery | none: no sockets, clock, threads or random generator; time and randomness are arguments |
+| `kanade-proto` | Padding, credentials, targets, links, SOCKS5, UDP datagrams, pairing, recovery | none: no sockets, clock, threads or random generator; time and randomness are arguments |
 | `kanade-link` | A recovery engine behind a lock, with a clock and a wake-up | clock only |
 | `kanade-client` | Cronet binding, relay, supervisor, listeners | all |
 | `kanade-server` | QUIC, HTTP/3, tunnels, fallback | all |
 
 An implementation of your own needs `kanade-proto` and, for recovery, a way to see the UDP datagrams of a QUIC connection and to add some. The server does it with a socket wrapper for quinn (`crates/kanade-server/src/tap.rs`). Chromium has no such hook, so the client puts a UDP relay on the loopback interface in between (`crates/kanade-client/src/relay.rs`) and points Chromium at it with a host resolver rule. TLS still runs from Chromium to the server; the relay handles only encrypted packets.
 
-`cargo test --workspace` needs neither libcronet nor a network: the end-to-end tests replace Chromium with quinn and drop packets on purpose. `scripts/loopback.py` runs both programs with a real libcronet on any system, `scripts/interop.sh` on Linux across a link that loses packets.
+`cargo test --workspace` needs neither libcronet nor a network: the end-to-end tests replace Chromium with quinn and drop packets on purpose. `scripts/loopback.py` runs both programs with a real libcronet on any system, `scripts/interop.sh` on Linux across a link that loses packets. Both include UDP if the libcronet can carry it.
 
 ## 9. Inspiration and licences
 

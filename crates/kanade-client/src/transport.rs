@@ -3,6 +3,8 @@
 use std::future::Future;
 use std::io;
 
+use kanade_proto::datagram::Payloads;
+
 use tokio::io::{AsyncRead, AsyncWrite};
 
 /// A response before its body.
@@ -28,6 +30,7 @@ pub type Headers = Vec<(&'static str, String)>;
 /// the server has been told.
 pub trait Transport: Send + Sync + 'static {
     type Stream: AsyncRead + AsyncWrite + Send + Unpin + 'static;
+    type Datagrams: Datagrams;
 
     /// Resolves when the response head has arrived, whatever it says.
     fn connect(
@@ -35,4 +38,26 @@ pub trait Transport: Send + Sync + 'static {
         authority: &str,
         headers: Headers,
     ) -> impl Future<Output = io::Result<(Head, Self::Stream)>> + Send;
+
+    /// An extended CONNECT request for `protocol`. Dropping the stream ends
+    /// the datagrams too.
+    fn connect_datagrams(
+        &self,
+        protocol: &'static str,
+        path: &str,
+        headers: Headers,
+    ) -> impl Future<Output = io::Result<(Head, Self::Stream, Self::Datagrams)>> + Send;
+}
+
+/// The HTTP datagrams (RFC 9297) of one request.
+pub trait Datagrams: Send + Sync + 'static {
+    /// The largest payload that fits.
+    fn max_size(&self) -> usize;
+
+    /// Send now, or drop what there is no room for. Never waits.
+    fn send(&self, payloads: Payloads);
+
+    /// What has arrived, at least one payload; `None` once the stream is
+    /// closed. Payloads that nobody picks up in time are dropped.
+    fn receive(&self) -> impl Future<Output = Option<Payloads>> + Send;
 }

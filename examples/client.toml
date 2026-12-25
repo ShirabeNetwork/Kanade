@@ -22,7 +22,7 @@ loss = "b2on"
 # The libcronet shared library; see the manual for where to get it.
 library = "libcronet.so"
 
-# SOCKS5, CONNECT only. Any number of these sections.
+# SOCKS5 for TCP and UDP. Any number of these sections.
 [[socks5]]
 listen = "127.0.0.1:1080"
 # username = "local"
@@ -33,3 +33,8 @@ listen = "127.0.0.1:1080"
 [[forward]]
 listen = "127.0.0.1:2222"
 target = "ssh.example.net:22"
+
+# The same for UDP.
+# [[forward_udp]]
+# listen = "127.0.0.1:5353"
+# target = "192.0.2.53:53"

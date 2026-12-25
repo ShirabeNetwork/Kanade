@@ -7,6 +7,7 @@
 //!   lost packets from a second connection;
 //! - [`pairing`]: how a client ties that second connection to the first;
 //! - [`padding`]: the NaiveProxy tunnel padding and its negotiation;
+//! - [`datagram`]: UDP in HTTP datagrams;
 //! - [`basic`]: HTTP Basic credentials;
 //! - [`target`]: `host:port` authorities;
 //! - [`uri`]: `kanade://` links;
@@ -21,6 +22,7 @@
 
 pub mod aged;
 pub mod basic;
+pub mod datagram;
 mod gf256;
 pub mod padding;
 pub mod pairing;

@@ -1,4 +1,4 @@
-//! CONNECT tunnels with padding.
+//! CONNECT tunnels with padding, and UDP flows.
 
 use std::io;
 use std::time::Duration;
@@ -6,6 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use kanade_link::random;
 use kanade_proto::basic::Credentials;
+use kanade_proto::datagram;
 use kanade_proto::padding::{self, Padder, Unpadder, Writer};
 use kanade_proto::target::Target;
 use socket2::SockRef;
@@ -14,10 +15,11 @@ use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::time::timeout;
 
-use crate::transport::{Head, Headers, Transport};
+use crate::transport::{Datagrams, Head, Headers, Transport};
 
 /// Longer than the server's own limit, so that its answer arrives.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(20);
+const NO_ANSWER: &str = "the server does not answer";
 const BUFFER: usize = 64 * 1024;
 
 /// One user on one server.
@@ -33,6 +35,17 @@ pub struct Client<T> {
 pub struct Tunnel<S> {
     stream: S,
     padded: bool,
+    _open: Open,
+}
+
+/// An accepted request for UDP. Counts as open until dropped.
+#[derive(Debug)]
+pub struct Flow<S, D> {
+    /// The end of its body is the end of the flow.
+    pub(crate) stream: S,
+    pub(crate) datagrams: D,
+    /// Whether the server can put packets together.
+    pub(crate) parts: bool,
     _open: Open,
 }
 
@@ -102,14 +115,44 @@ impl<T: Transport> Client<T> {
         authority: &str,
         mut headers: Headers,
     ) -> Result<(Head, T::Stream)> {
-        let credentials = self.credentials.as_header().to_owned();
-        headers.insert(0, ("proxy-authorization", credentials));
+        headers.insert(0, self.authorization());
         let answer = timeout(OPEN_TIMEOUT, transport.connect(authority, headers));
-        let (head, stream) = answer.await.context("the server does not answer")??;
+        let (head, stream) = answer.await.context(NO_ANSWER)??;
         if head.status != 200 {
             bail!(Refused(head.status));
         }
         Ok((head, stream))
+    }
+
+    fn authorization(&self) -> (&'static str, String) {
+        let credentials = self.credentials.as_header().to_owned();
+        ("proxy-authorization", credentials)
+    }
+
+    /// A UDP flow to `target`.
+    pub async fn open_udp(&self, target: &Target) -> Result<Flow<T::Stream, T::Datagrams>> {
+        let open = Open::new(&self.open);
+        let headers = vec![
+            self.authorization(),
+            (datagram::CAPSULE_HEADER, datagram::CAPSULE_VALUE.to_owned()),
+            (datagram::PARTS_HEADER, datagram::PARTS_VERSION.to_owned()),
+        ];
+        let path = datagram::path(target);
+        let answer = self
+            .transport
+            .connect_datagrams(datagram::PROTOCOL, &path, headers);
+        let answer = timeout(OPEN_TIMEOUT, answer).await;
+        let (head, stream, datagrams) = answer.context(NO_ANSWER)??;
+        if head.status != 200 {
+            bail!(Refused(head.status));
+        }
+        ensure!(datagrams.max_size() > 0, "the server takes no datagrams");
+        Ok(Flow {
+            stream,
+            datagrams,
+            parts: head.header(datagram::PARTS_HEADER) == Some(datagram::PARTS_VERSION),
+            _open: open,
+        })
     }
 
     pub async fn open(&self, target: &Target) -> Result<Tunnel<T::Stream>> {

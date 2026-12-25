@@ -10,6 +10,7 @@ set -euo pipefail
 
 library=$(realpath "$1")
 programs=$(realpath "${2:-target/debug}")
+udp=$(realpath "$(dirname "$0")/udp.py")
 name=proxy.example.org
 ns=kanade-interop-$$
 work=$(mktemp -d)
@@ -72,6 +73,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 http.server.ThreadingHTTPServer(("127.0.0.1", 8080), Handler).serve_forever()
 PY
 ip netns exec "$ns" python3 target.py >target.log 2>&1 &
+ip netns exec "$ns" python3 "$udp" serve 9000 >udp.log 2>&1 &
 
 password=$(openssl rand -hex 16)
 cat >server.toml <<EOF
@@ -103,6 +105,15 @@ EOF
         got=$(fetch --proxy socks5h://127.0.0.1:1080 --data-binary @data http://127.0.0.1:8080/)
         [ "$got" = "$want" ] || fail "$loss: upload $round"
     done
+    # Without recovery, 6 % of the packets get lost there and back, and 11.5 %
+    # of those that are cut.
+    share=0.88
+    [ "$loss" = recovery ] && share=0.96
+    if grep -q bidirectional_stream_send_datagrams "$library"; then
+        python3 "$udp" 1080 9000 "$share" || fail "$loss: UDP"
+    else
+        echo "no datagrams in this libcronet: UDP not tested"
+    fi
     if [ "$loss" = recovery ]; then
         # The channel closes 30 s after the last tunnel and logs its counters.
         for _ in $(seq 45); do

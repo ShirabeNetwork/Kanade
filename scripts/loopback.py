@@ -19,6 +19,8 @@ import tempfile
 import threading
 import time
 
+import udp
+
 NAME = "proxy.example.org"
 DATA = secrets.token_bytes(4_000_000)
 
@@ -102,6 +104,8 @@ def run(library, programs, work):
     target = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Target)
     threading.Thread(target=target.serve_forever, daemon=True).start()
     website = f"127.0.0.1:{target.server_port}"
+    echo = udp.serve(0)
+    has_udp = b"bidirectional_stream_send_datagrams" in library.read_bytes()
     port, password = free_port(socket.SOCK_DGRAM), secrets.token_hex(16)
     running = []
 
@@ -140,6 +144,10 @@ forward = [{{ listen = "127.0.0.1:{forward}", target = "{website}" }}]
                 assert curl(*proxy) == DATA, f"{loss}: download"
                 digest = curl(*proxy, "--data-binary", f"@{work / 'data'}").decode()
                 assert digest == hashlib.sha256(DATA).hexdigest(), f"{loss}: upload"
+            if has_udp:
+                udp.check(socks, echo, 0.95)
+            else:
+                print("no datagrams in this libcronet: UDP not tested")
             if loss == "recovery":
                 # The channel closes 30 s after the last tunnel and logs its counters.
                 wait_for("recovery channel", 60, lambda: b"recovery: Stats" in log.read_bytes())

@@ -11,8 +11,10 @@ use std::time::Duration;
 
 use bytes::{Buf, Bytes};
 use h3::client::SendRequest;
+use h3::ext::Protocol;
 use http::{HeaderMap, Method, Request, StatusCode};
-use kanade_client::transport::{Head, Headers, Transport};
+use kanade_client::transport::{self, Head, Headers, Transport};
+use kanade_proto::datagram::{Payloads, put_varint, take_varint};
 use kanade_server::Server;
 use kanade_server::config::{Config, Congestion, Fallback, Tls, User};
 use quinn::crypto::rustls::QuicClientConfig;
@@ -69,12 +71,62 @@ pub fn server(fallback: Option<SocketAddr>, allow_private_targets: bool) -> Runn
 }
 
 type Requests = SendRequest<h3_quinn::OpenStreams, Bytes>;
+type Received = mpsc::UnboundedSender<Bytes>;
+
+#[derive(Clone)]
+struct Connection {
+    requests: Requests,
+    quic: quinn::Connection,
+    flows: Arc<std::sync::Mutex<HashMap<u64, Received>>>,
+}
+
+impl Connection {
+    /// Hand every datagram to its flow.
+    async fn read_datagrams(self) {
+        while let Ok(datagram) = self.quic.read_datagram().await {
+            let (id, payload) = take_varint(&datagram).unwrap();
+            if let Some(flow) = self.flows.lock().unwrap().get(&id) {
+                let _ = flow.send(datagram.slice_ref(payload));
+            }
+        }
+    }
+}
+
+/// The datagrams of one flow.
+#[derive(Debug)]
+pub struct FlowDatagrams {
+    quic: quinn::Connection,
+    id: u64,
+    received: Mutex<mpsc::UnboundedReceiver<Bytes>>,
+}
+
+impl transport::Datagrams for FlowDatagrams {
+    fn max_size(&self) -> usize {
+        self.quic.max_datagram_size().unwrap() - 8
+    }
+
+    fn send(&self, payloads: Payloads) {
+        for payload in payloads.iter() {
+            let mut datagram = Vec::new();
+            put_varint(self.id, &mut datagram);
+            datagram.extend_from_slice(payload);
+            self.quic.send_datagram(datagram.into()).unwrap();
+        }
+    }
+
+    async fn receive(&self) -> Option<Payloads> {
+        let payload = self.received.lock().await.recv().await?;
+        let mut payloads = Payloads::default();
+        payloads.push(&[&payload]);
+        Some(payloads)
+    }
+}
 
 /// HTTP/3 with quinn, over one connection that opens on first use.
 pub struct H3 {
     endpoint: quinn::Endpoint,
     address: SocketAddr,
-    requests: Mutex<Option<Requests>>,
+    connection: Mutex<Option<Connection>>,
 }
 
 impl H3 {
@@ -97,20 +149,35 @@ impl H3 {
         Self {
             endpoint,
             address,
-            requests: Mutex::new(None),
+            connection: Mutex::new(None),
         }
     }
 
     async fn requests(&self) -> Requests {
-        let mut requests = self.requests.lock().await;
-        if let Some(requests) = &*requests {
-            return requests.clone();
+        self.connection().await.requests
+    }
+
+    async fn connection(&self) -> Connection {
+        let mut connection = self.connection.lock().await;
+        if let Some(connection) = &*connection {
+            return connection.clone();
         }
         let connecting = self.endpoint.connect(self.address, NAME).unwrap();
-        let connection = h3_quinn::Connection::new(connecting.await.unwrap());
-        let (mut driver, new) = h3::client::new(connection).await.unwrap();
+        let quic = connecting.await.unwrap();
+        let (mut driver, requests) = h3::client::builder()
+            .enable_extended_connect(true)
+            .enable_datagram(true)
+            .build(h3_quinn::Connection::new(quic.clone()))
+            .await
+            .unwrap();
         tokio::spawn(async move { driver.wait_idle().await });
-        requests.insert(new).clone()
+        let new = Connection {
+            requests,
+            quic,
+            flows: Arc::default(),
+        };
+        tokio::spawn(new.clone().read_datagrams());
+        connection.insert(new).clone()
     }
 
     /// A request with an optional body, answered in full.
@@ -145,9 +212,41 @@ impl H3 {
 
 impl Transport for H3 {
     type Stream = DuplexStream;
+    type Datagrams = FlowDatagrams;
 
     async fn connect(&self, authority: &str, headers: Headers) -> io::Result<(Head, DuplexStream)> {
-        let mut request = Request::connect(authority);
+        let (head, stream, _) = self.open(Request::connect(authority), headers).await?;
+        Ok((head, stream))
+    }
+
+    async fn connect_datagrams(
+        &self,
+        protocol: &'static str,
+        path: &str,
+        headers: Headers,
+    ) -> io::Result<(Head, DuplexStream, FlowDatagrams)> {
+        let request = Request::connect(format!("https://{NAME}{path}"))
+            .extension(protocol.parse::<Protocol>().ok().unwrap());
+        let (head, stream, id) = self.open(request, headers).await?;
+        let Connection { quic, flows, .. } = self.connection().await;
+        let (sender, received) = mpsc::unbounded_channel();
+        flows.lock().unwrap().insert(id, sender);
+        let datagrams = FlowDatagrams {
+            quic,
+            id,
+            received: Mutex::new(received),
+        };
+        Ok((head, stream, datagrams))
+    }
+}
+
+impl H3 {
+    /// Also returns the quarter stream ID.
+    async fn open(
+        &self,
+        mut request: http::request::Builder,
+        headers: Headers,
+    ) -> io::Result<(Head, DuplexStream, u64)> {
         for (name, value) in headers {
             request = request.header(name, value);
         }
@@ -166,6 +265,7 @@ impl Transport for H3 {
                 .map(|(k, v)| (k.to_string(), v.to_str().unwrap().to_owned()))
                 .collect(),
         };
+        let id = stream.id().index();
         let (near, far) = tokio::io::duplex(64 * 1024);
         let (mut from_app, mut to_app) = tokio::io::split(far);
         let (mut send, mut recv) = stream.split();
@@ -191,7 +291,7 @@ impl Transport for H3 {
             }
             let _ = to_app.shutdown().await;
         });
-        Ok((head, near))
+        Ok((head, near, id))
     }
 }
 

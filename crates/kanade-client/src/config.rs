@@ -22,6 +22,9 @@ pub struct Config {
     pub socks5: Vec<Socks5>,
     #[serde(default)]
     pub forward: Vec<Forward>,
+    /// The same for UDP.
+    #[serde(default)]
+    pub forward_udp: Vec<Forward>,
 }
 
 #[derive(Deserialize)]
@@ -164,8 +167,8 @@ impl Config {
         );
         ensure!(self.server.port != 0, "server.port must not be 0");
         ensure!(
-            !self.socks5.is_empty() || !self.forward.is_empty(),
-            "nothing to listen on: add a [[socks5]] or [[forward]] section"
+            !(self.socks5.is_empty() && self.forward.is_empty() && self.forward_udp.is_empty()),
+            "nothing to listen on: add a [[socks5]], [[forward]] or [[forward_udp]] section"
         );
         for socks5 in &self.socks5 {
             ensure!(
@@ -177,7 +180,8 @@ impl Config {
                 tracing::warn!("socks5 on {} is open to the network", socks5.listen);
             }
         }
-        self.forward.iter().try_for_each(|f| f.target().map(drop))
+        let mut forwards = self.forward.iter().chain(&self.forward_udp);
+        forwards.try_for_each(|f| f.target().map(drop))
     }
 }
 
@@ -226,6 +230,7 @@ mod tests {
             ("[[socks5]]\n        listen = \"127.0.0.1:1080\"", ""),
             ("\"127.0.0.1:1080\"", "\"127.0.0.1:1080\"\nusername = \"x\""),
             ("[[socks5]]", "[[forward]]\ntarget = \"nowhere\""),
+            ("[[socks5]]", "[[forward_udp]]\ntarget = \"nowhere\""),
             ("library", "libary"),
         ] {
             assert!(MINIMAL.contains(from));

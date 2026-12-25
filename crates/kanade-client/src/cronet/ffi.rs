@@ -104,6 +104,36 @@ api! {
     stream_cancel = b"bidirectional_stream_cancel\0": fn(*mut Stream);
 }
 
+/// `bidirectional_stream_datagram_callback`.
+#[repr(C)]
+#[derive(Debug)]
+pub struct DatagramCallbacks {
+    pub on_datagrams_ready: unsafe extern "C" fn(*mut Stream, c_int),
+    pub on_datagram_received: unsafe extern "C" fn(*mut Stream, *const c_char, c_int),
+    pub on_datagrams_sent: unsafe extern "C" fn(*mut Stream, *const c_char, c_int),
+}
+
+/// Only libraries built from Kanade-Cronet have these.
+#[derive(Debug, Clone, Copy)]
+pub struct Datagrams {
+    pub set_callbacks: unsafe extern "C" fn(*mut Stream, *const DatagramCallbacks),
+    pub send: unsafe extern "C" fn(*mut Stream, *const c_char, *const c_int, c_int) -> c_int,
+}
+
+impl Datagrams {
+    /// # Safety
+    /// As for [`Api::load`].
+    pub unsafe fn load(library: &Library) -> Result<Self, libloading::Error> {
+        // SAFETY: the caller vouches for the types.
+        unsafe {
+            Ok(Self {
+                set_callbacks: *library.get(b"bidirectional_stream_set_datagram_callback\0")?,
+                send: *library.get(b"bidirectional_stream_send_datagrams\0")?,
+            })
+        }
+    }
+}
+
 /// Only libraries built from the forks have these.
 #[derive(Debug, Clone, Copy)]
 pub struct Roots {
