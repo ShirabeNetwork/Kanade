@@ -15,7 +15,7 @@ use tokio::time::{Instant as Deadline, sleep_until};
 
 use crate::transport::{Datagrams, Transport};
 use crate::tunnel::{Client, Flow};
-use crate::udp::{Batch, Buffers, Udp};
+use crate::udp::{Buffers, Udp};
 
 /// Senders with a flow of their own. More are ignored until one goes quiet.
 const MAX_FLOWS: usize = 1024;
@@ -77,7 +77,7 @@ pub async fn serve<T: Transport>(listener: Listener, target: Target, client: Arc
                     flow
                 }
             };
-            for packet in batch.datagrams() {
+            for packet in batch.packets() {
                 // Full: the packet is lost, as it would be on any path.
                 let _ = flow.try_send(packet.to_vec());
             }
@@ -123,7 +123,7 @@ async fn run<S: tokio::io::AsyncRead + Unpin, D: Datagrams>(
                 for payload in received.iter() {
                     if let Some(packet) = joiner.join(now, payload) {
                         // The sender may have gone.
-                        let _ = socket.send(sender, Batch::one(&packet)).await;
+                        let _ = socket.send_packet(sender, &packet).await;
                     }
                 }
                 active = Deadline::now();

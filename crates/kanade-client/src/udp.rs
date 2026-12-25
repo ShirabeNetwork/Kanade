@@ -53,8 +53,16 @@ impl<'a> Batch<'a> {
         }
     }
 
+    /// Without empty ones: QUIC has none, and Chromium takes one for the end
+    /// of the connection.
     pub(crate) fn datagrams(self) -> impl Iterator<Item = &'a [u8]> {
         self.data.chunks(self.size.max(1))
+    }
+
+    /// With empty ones, which are valid UDP.
+    pub(crate) fn packets(self) -> impl Iterator<Item = &'a [u8]> {
+        let empty = self.data.is_empty().then_some(self.data);
+        self.datagrams().chain(empty)
     }
 }
 
@@ -104,6 +112,11 @@ impl Udp {
             };
             (meta.addr, batch)
         }))
+    }
+
+    /// Send one packet, which may be empty.
+    pub(crate) async fn send_packet(&self, to: SocketAddr, packet: &[u8]) -> io::Result<()> {
+        self.io.send_to(packet, to).await.map(drop)
     }
 
     /// Send a batch. Datagrams that do not fit the path are lost, as on any
