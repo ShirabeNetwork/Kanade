@@ -264,8 +264,7 @@ impl Shared {
             let path = request.uri().path();
             let bind = header(headers, bound::BIND_HEADER) == Some(bound::BIND_VALUE);
             let target = match datagram::parse_path(path) {
-                // Asking to bind as well is fine; this is the answer to
-                // those who take less.
+                // Also if it asks to bind: the answer says that it is not.
                 Some(target) => Some(target),
                 None if bind && path == bound::PATH => None,
                 None => return fallback::refuse(send, StatusCode::BAD_REQUEST).await,
@@ -337,7 +336,7 @@ impl Shared {
                 .await
                 .with_context(|| target.to_string())
                 .map(Sockets::One),
-            None => Bound::new(self.allow_private).map(Sockets::Any),
+            None => Bound::new(self.allow_private).await.map(Sockets::Any),
         };
         let sockets = match sockets {
             Ok(sockets) => sockets,

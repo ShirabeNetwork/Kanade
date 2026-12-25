@@ -264,7 +264,7 @@ impl Sockets {
 }
 
 impl Bound {
-    pub fn new(allow_private: bool) -> Result<Self> {
+    pub async fn new(allow_private: bool) -> Result<Self> {
         // Addresses for documentation. Nothing is sent to them.
         let v4 = route(Ipv4Addr::new(192, 0, 2, 1).into());
         let v6 = route(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).into());
@@ -277,7 +277,7 @@ impl Bound {
             allow_private,
         };
         for ip in [v4, v6].into_iter().flatten() {
-            let socket = bind(ip.is_ipv6())?;
+            let socket = bind(ip.is_ipv6()).await?;
             let address = SocketAddr::new(ip, socket.local_addr()?.port());
             bound.addresses.push(address);
             let place = if ip.is_ipv4() {
@@ -315,7 +315,7 @@ fn route(to: IpAddr) -> Option<IpAddr> {
 }
 
 /// A socket on any free port, for one address family only.
-fn bind(v6: bool) -> io::Result<UdpSocket> {
+async fn bind(v6: bool) -> io::Result<UdpSocket> {
     let (domain, any): (_, SocketAddr) = if v6 {
         (Domain::IPV6, (Ipv6Addr::UNSPECIFIED, 0).into())
     } else {
@@ -327,16 +327,17 @@ fn bind(v6: bool) -> io::Result<UdpSocket> {
     }
     socket.bind(&any.into())?;
     socket.set_nonblocking(true)?;
-    UdpSocket::from_std(socket.into())
+    let socket = UdpSocket::from_std(socket.into())?;
+    // Until the runtime has seen this, `try_send` loses packets.
+    socket.writable().await?;
+    Ok(socket)
 }
 
 /// A socket that talks to `target` only.
 pub async fn connect(target: &Target, allow_private: bool) -> Result<UdpSocket> {
     let address = addresses(target, allow_private).await?[0];
-    let socket = bind(address.is_ipv6())?;
+    let socket = bind(address.is_ipv6()).await?;
     socket.connect(address).await?;
-    // Until the runtime has seen this, `try_send` loses packets.
-    socket.writable().await?;
     Ok(socket)
 }
 
@@ -419,4 +420,62 @@ pub fn check(quic: &quinn::Connection) -> Result<()> {
         "the client takes no datagrams"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn packets_before_their_context() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let packet = bound::encode(peer.local_addr().unwrap(), b"early");
+        let datagram = [&[4], &packet[..]].concat();
+        let flows = Flows::default();
+        let open = flows.open(0, Sockets::Any(Bound::new(true).await.unwrap()));
+        let flow = &open.flow;
+        for _ in 0..MAX_EARLY + 5 {
+            flow.datagram(&datagram);
+        }
+        let received = |wanted: usize| {
+            let peer = &peer;
+            async move {
+                let mut buf = [0; 100];
+                for _ in 0..wanted {
+                    let len = peer.recv(&mut buf).await.unwrap();
+                    assert_eq!(&buf[..len], b"early");
+                }
+                assert!(peer.try_recv(&mut buf).is_err());
+            }
+        };
+        received(0).await;
+        let answer = flow.capsule(Capsule::Assign(4, None), true).unwrap();
+        assert_eq!(answer, Some(Capsule::Ack(4)));
+        received(MAX_EARLY).await;
+
+        // Parts have the context 2, and one address each is not for us.
+        assert!(flow.capsule(Capsule::Assign(6, None), true).is_err());
+        assert!(flow.capsule(Capsule::Ack(4), true).is_err());
+        let one = Capsule::Assign(6, Some(peer.local_addr().unwrap()));
+        let answer = flow.capsule(one, true).unwrap();
+        assert_eq!(answer, Some(Capsule::Close(6)));
+        assert_eq!(flow.context(), Some(4));
+        assert_eq!(flow.capsule(Capsule::Close(4), true).unwrap(), None);
+        assert_eq!(flow.context(), None);
+        let answer = flow.capsule(Capsule::Assign(2, None), true).unwrap();
+        assert_eq!(answer, Some(Capsule::Close(2)));
+    }
+
+    #[tokio::test]
+    async fn bound_flows_check_every_target() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let packet = bound::encode(peer.local_addr().unwrap(), b"private");
+        let strict = Sockets::Any(Bound::new(false).await.unwrap());
+        let error = strict.send(&packet).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(strict.send(&packet[..3]).is_err());
+        let open = Sockets::Any(Bound::new(true).await.unwrap());
+        open.send(&packet).unwrap();
+        assert_eq!(peer.recv(&mut [0; 100]).await.unwrap(), 7);
+    }
 }
