@@ -71,7 +71,8 @@ kanade-server --config server.toml --link proxy.example.org   # print links for 
 
 | Key | Default | Meaning |
 |---|---|---|
-| `listen` | `"[::]:443"` | UDP address. `[::]` includes IPv4. |
+| `listen` | `"[::]:443"` | UDP address. `[::]` includes IPv4. With `front`, a loopback address, for UDP and TCP. |
+| `front.port` | none | UDP port of an [Envoy in front of the server](#envoy-in-front-of-the-server). Linux only. |
 | `congestion` | `"bbr"` | Congestion control for what the server sends: `"bbr"` or `"cubic"`. |
 | `allow_private_targets` | `false` | Let users reach loopback, private and reserved addresses, and every address of the server itself. The check applies to resolved addresses. |
 | `tls.certificate`, `tls.key` | required | PEM files, relative to the configuration file. |
@@ -81,7 +82,7 @@ kanade-server --config server.toml --link proxy.example.org   # print links for 
 
 Unknown keys are errors. `RUST_LOG=debug` shows why individual requests fail; it also shows the targets users connect to.
 
-**Links.** `--link HOST[:PORT]` prints one [`kanade://` link](#56-links) per user, passwords included, and exits. It opens no socket and does not read the certificate. `HOST` is the name that clients connect to; the port is the one in `listen` unless given. `--loss recovery` makes links that ask for `recovery`; otherwise they say `b2on`.
+**Links.** `--link HOST[:PORT]` prints one [`kanade://` link](#56-links) per user, passwords included, and exits. It opens no socket and does not read the certificate. `HOST` is the name that clients connect to; the port is `front.port` or the one in `listen` unless given. `--loss recovery` makes links that ask for `recovery`; otherwise they say `b2on`.
 
 **Certificate.** Any tool that writes PEM files will do. On Unix, send the server `SIGHUP` after a renewal. Existing connections stay, and if the new files are unusable the server keeps the old certificate.
 
@@ -89,13 +90,13 @@ Unknown keys are errors. `RUST_LOG=debug` shows why individual requests fail; it
 
 **The server's own addresses.** Connections from a machine to itself usually pass its firewall, so users could reach services that are closed to the internet. Without `allow_private_targets` the server refuses its machine's public addresses too, and with them a website on the same machine. Only [bound flows](#bound-flows) reach each other there. It cannot know addresses that only something in front of it has: a router that translates addresses, or the host of its container. Close such services there.
 
-**Privileges.** Port 443 needs root or `CAP_NET_BIND_SERVICE`. Nothing else does; prefer the capability. In a systemd unit that is `AmbientCapabilities=CAP_NET_BIND_SERVICE`, without systemd `setcap cap_net_bind_service=+ep kanade-server` after every update (`setcap` is in Debian's `libcap2-bin`).
+**Privileges.** Port 443 needs root or `CAP_NET_BIND_SERVICE`, and `recovery` behind [an Envoy in front](#envoy-in-front-of-the-server) `CAP_NET_RAW`. Nothing else needs any; prefer the capabilities. In a systemd unit that is `AmbientCapabilities=CAP_NET_BIND_SERVICE`, without systemd `setcap cap_net_bind_service=+ep kanade-server` after every update (`setcap` is in Debian's `libcap2-bin`).
 
 **Socket buffers.** The server asks for 4 MiB each way. On Linux, `net.core.rmem_max` and `net.core.wmem_max` limit what it gets.
 
 ### Envoy next to the server
 
-For real use, run [Envoy](https://www.envoyproxy.io) on the same machine. The server only speaks HTTP/3, over UDP, and to strangers it [looks like Envoy](#what-strangers-see). A site that answers on UDP 443 and not on TCP 443 is unusual, and so is one where another web server answers there.
+For real use, run [Envoy](https://www.envoyproxy.io) on the same machine, next to the server as described here or [in front of it](#envoy-in-front-of-the-server). The server only speaks HTTP/3, over UDP, and to strangers it [looks like Envoy](#what-strangers-see). A site that answers on UDP 443 and not on TCP 443 is unusual, and so is one where another web server answers there.
 
 ```text
 TCP 443 ─────────────────────────────► Envoy ──► website, 127.0.0.1:8081
@@ -116,7 +117,44 @@ The server does not check that it is Envoy that answers there.
 
 **What it gets.** Requests arrive with the original path, headers and body, plus `X-Forwarded-For` and `X-Forwarded-Proto: https`. Connection-specific headers are removed. A request with a body that does not say how long it is arrives with `Transfer-Encoding: chunked`.
 
+### Envoy in front of the server
+
+On Linux, Envoy can have UDP 443 as well and pass on only what users send. It is the released program, version 1.40.2 in the tests, without a change or an extension.
+
+```text
+TCP 443 ──► Envoy ──► website, 127.0.0.1:8081
+UDP 443 ──► Envoy ─┬► website                        everybody else
+                   └► kanade-server, 127.0.0.1:8443  CONNECT with a login
+```
+
+[`examples/envoy-front.yaml`](../examples/envoy-front.yaml) is a complete configuration for this. `server.toml` needs two lines, and no `fallback`:
+
+```toml
+listen = "127.0.0.1:8443"
+front = { port = 443 }
+```
+
+Clients notice nothing: their configuration and their links stay the same.
+
+**Which one?** Strangers talk to Envoy itself here, so how it retransmits, paces and closes is Envoy's too, and the server has [nothing to imitate](#what-strangers-see). In return,
+
+- every user is in both files, in Envoy's with `Basic ` and the Base64 of `name:password`. a login that Envoy does not know gets the answer that strangers get;
+- Envoy's congestion control decides about downloads, not `congestion`;
+- it takes [more work](#envoy-in-front) for the same traffic.
+
+**How it works.** Envoy passes TCP tunnels on over HTTP/2 without TLS and UDP over HTTP/3, both on the loopback interface. The packets between Envoy and a client are 1200 bytes long, so UDP packets above 1160 bytes are [cut](#udp). Envoy only carries the parts; the server cuts and joins them, and none waits for another.
+
+**`recovery`** needs to see and add packets of a connection that ends in Envoy. The server reads them with a packet socket and adds rebuilt ones with a raw socket. For this,
+
+- the server needs `CAP_NET_RAW`. Without it, it says so once and works, and clients that ask for `recovery` go on without;
+- both programs have to be in the same network namespace, so not in containers with addresses of their own;
+- the client has to connect over IPv4. Over IPv6 it goes on without `recovery`;
+- packets must not be handed over in batches. The example switches that off for packets that arrive. For those that leave, `ethtool -k <interface>` must not show `tx-udp-segmentation: on`; `ethtool -K <interface> tx-udp-segmentation off` changes it. The server's log has a warning when it sees a batch.
+
 ### What strangers see
+
+This section is about a server that has UDP 443 itself. With [Envoy in front](#envoy-in-front-of-the-server), strangers never reach it.
+
 
 Somebody who suspects a proxy can ask it questions that no browser asks, such as malformed requests and packets of connections that never existed. Every HTTP/3 implementation reacts in its own way, and one that no web server uses stands out.
 
@@ -569,7 +607,7 @@ The address is that of the target on the way to the server and that of the sende
 - *Traffic analysis.* Padding covers the first eight frames, not the volume or timing of a whole connection.
 - *The port of a bound UDP flow.* Whoever finds it can send packets to the application behind it, as with any NAT that lets peers connect. The application has to know its peers itself.
 - *The sizes of UDP packets.* They are not padded. A call looks like a call from outside.
-- *The server's own fingerprint.* The server [imitates Envoy](#what-strangers-see), but only what the comparison asks for. How it retransmits, paces and acknowledges packets is quinn's way, not Envoy's. Few websites run an Envoy with extended CONNECT and HTTP datagrams switched on. Somebody who looks for this server in particular can still find signs of it.
+- *The server's own fingerprint.* Without [Envoy in front](#envoy-in-front-of-the-server), the server [imitates Envoy](#what-strangers-see), but only what the comparison asks for. How it retransmits, paces and acknowledges packets is quinn's way, not Envoy's. Few websites run an Envoy with extended CONNECT and HTTP datagrams switched on. Somebody who looks for this server in particular can still find signs of it.
 - *`recovery` mode.* Two connections with correlated traffic to the same server are not what a browser does. The mode also relays QUIC over the loopback interface, where any local process can send packets to the server from your address. It cannot read or forge the connection.
 - *Repairs as an attack.* A peer that lies on the channel can only make the other side's QUIC stack receive packets that fail authentication. It can waste traffic and time, but it is an authenticated user or your own server.
 - *You against the server's operator.* They see every target and all traffic that is not encrypted by itself.
@@ -660,6 +698,23 @@ Measured on December 25, 2026, with the programs of release 0.1.0 and `scripts/u
 
 This is one run on one network, not a statement about networks in general.
 
+### Envoy in front
+
+These numbers are from December 25, 2026, with the programs in this repository, a real libcronet and Envoy 1.40.2. Everything ran on one Linux machine and shared 1.3 processor cores, which is what limits the fast rows. The path was simulated, with a 20 ms round trip and independent random loss. Downloads and the uploads without loss had 40 MB, the uploads with loss 4 MB, three to five of each.
+
+| Loss each way | | Envoy in front | the server alone |
+|---|---|---:|---:|
+| none | `b2on`, down | 511 to 584 Mbit/s | 535 to 624 Mbit/s |
+| | `b2on`, up | 144 to 159 Mbit/s | 145 to 192 Mbit/s |
+| | `recovery`, down | 362 to 420 Mbit/s | 424 to 490 Mbit/s |
+| | `recovery`, up | 49 to 101 Mbit/s | 58 to 124 Mbit/s |
+| 3 % | `b2on`, down | 352 to 397 Mbit/s | 387 to 468 Mbit/s |
+| | `b2on`, up | 26 to 28 Mbit/s | 10 to 16 Mbit/s |
+| | `recovery`, down | 277 to 308 Mbit/s | 358 to 422 Mbit/s |
+| | `recovery`, up | 5 to 8 Mbit/s | 6 to 8 Mbit/s |
+
+Envoy and the server together took about twice the processor time of the server alone.
+
 ## 8. Source code
 
 | Crate | Contents | I/O |
@@ -667,11 +722,11 @@ This is one run on one network, not a statement about networks in general.
 | `kanade-proto` | Padding, credentials, targets, links, SOCKS5, UDP datagrams, pairing, recovery | none: no sockets, clock, threads or random generator; time and randomness are arguments |
 | `kanade-link` | A recovery engine behind a lock, with a clock and a wake-up | clock only |
 | `kanade-client` | Cronet binding, relay, supervisor, listeners | all |
-| `kanade-server` | QUIC, HTTP/3, tunnels, fallback; in `envoy`, what the bytes on the wire look like | all; `envoy` none |
+| `kanade-server` | QUIC, HTTP/3, tunnels, fallback; in `envoy`, what the bytes on the wire look like; in `front` and `plain`, the work behind a real Envoy | all; `envoy` none |
 
-An implementation of your own needs `kanade-proto` and, for recovery, a way to see the UDP datagrams of a QUIC connection and to add some. The server does it with a socket wrapper for quinn (`crates/kanade-server/src/tap.rs`). Chromium has no such hook, so the client puts a UDP relay on the loopback interface in between (`crates/kanade-client/src/relay.rs`) and points Chromium at it with a host resolver rule. TLS still runs from Chromium to the server; the relay handles only encrypted packets.
+An implementation of your own needs `kanade-proto` and, for recovery, a way to see the UDP datagrams of a QUIC connection and to add some. The server does it with a socket wrapper for quinn (`crates/kanade-server/src/tap.rs`), and behind an Envoy with a packet socket (`front.rs`). Chromium has no such hook, so the client puts a UDP relay on the loopback interface in between (`crates/kanade-client/src/relay.rs`) and points Chromium at it with a host resolver rule. TLS still runs from Chromium to the server; the relay handles only encrypted packets.
 
-`cargo test --workspace` needs neither libcronet nor a network: the end-to-end tests replace Chromium with quinn and drop packets on purpose. `scripts/loopback.py` runs both programs with a real libcronet on any system, `scripts/interop.sh` on Linux across a link that loses packets. Both need a libcronet that carries UDP. `scripts/envoy.py` compares the server with Envoy. `scripts/udp_limits.py` made [these measurements](#udp-limits-large-packets-and-changing-ports).
+`cargo test --workspace` needs neither libcronet nor a network: the end-to-end tests replace Chromium with quinn and drop packets on purpose. `scripts/loopback.py` runs both programs with a real libcronet on any system, `scripts/interop.sh` on Linux across a link that loses packets. Both need a libcronet that carries UDP. `scripts/front.sh` does the same with an Envoy in front of the server. `scripts/envoy.py` compares the server with Envoy. `scripts/udp_limits.py` made [these measurements](#udp-limits-large-packets-and-changing-ports).
 
 ## 9. Inspiration and licences
 

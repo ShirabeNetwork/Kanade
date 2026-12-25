@@ -116,7 +116,7 @@ cargo build --release
 kanade-server --config server.toml
 ```
 
-It listens on UDP 443. Run [Envoy](docs/manual.md#envoy-next-to-the-server) next to it for the same website on TCP 443; [`envoy.yaml`](examples/envoy.yaml) is a configuration for both.
+It listens on UDP 443. Run Envoy [next to it](docs/manual.md#envoy-next-to-the-server) for the same website on TCP 443, with [`envoy.yaml`](examples/envoy.yaml), or [in front of it](docs/manual.md#envoy-in-front-of-the-server) for both ports, with [`envoy-front.yaml`](examples/envoy-front.yaml).
 
 **Client.** Get a libcronet for your system ([where from](docs/manual.md#3-libcronet)) and put it next to `client.toml`, from the archive or [`examples/`](examples/client.toml). Set your server there, then:
 

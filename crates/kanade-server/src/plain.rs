@@ -30,6 +30,9 @@ pub fn listen(address: SocketAddr) -> Result<TcpListener> {
     Ok(TcpListener::from_std(listener)?)
 }
 
+/// One connection has the tunnels of many clients, so none of them may end it.
+/// `h2` would do that if some requests were taken back at once, or many over
+/// time: it takes the front for an attacker.
 pub async fn handshake(tcp: TcpStream) -> Result<Connection<TcpStream, Bytes>> {
     tcp.set_nodelay(true)?;
     let http = Builder::new()
@@ -37,6 +40,8 @@ pub async fn handshake(tcp: TcpStream) -> Result<Connection<TcpStream, Bytes>> {
         .initial_window_size(STREAM_WINDOW)
         .initial_connection_window_size(CONNECTION_WINDOW)
         .max_send_buffer_size(SEND_BUFFER)
+        .max_pending_accept_reset_streams(usize::MAX)
+        .max_local_error_reset_streams(None)
         .handshake(tcp)
         .await?;
     Ok(http)
@@ -104,5 +109,53 @@ impl Sink for ToFront {
     fn end(&mut self) -> Result<()> {
         self.0.send_data(Bytes::new(), true)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use http::Method;
+    use tokio::io::AsyncWriteExt;
+
+    use super::*;
+
+    fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+        let mut out = (payload.len() as u32).to_be_bytes()[1..].to_vec();
+        out.extend([kind, flags]);
+        out.extend(stream.to_be_bytes());
+        out.extend(payload);
+        out
+    }
+
+    #[tokio::test]
+    async fn requests_taken_back_do_not_end_the_connection() {
+        const HEADERS: u8 = 1;
+        const RESET: u8 = 3;
+        const SETTINGS: u8 = 4;
+        const END_HEADERS: u8 = 4;
+        let listener = listen("127.0.0.1:0".parse().unwrap()).unwrap();
+        let mut front = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (tcp, _) = listener.accept().await.unwrap();
+        // `:method: CONNECT` and `:authority: a:1`, not indexed.
+        let request = b"\x02\x07CONNECT\x01\x03a:1";
+        let mut bytes = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        bytes.extend(frame(SETTINGS, 0, 0, b""));
+        let last = 401;
+        for stream in (1..last).step_by(2) {
+            bytes.extend(frame(HEADERS, END_HEADERS, stream, request));
+            bytes.extend(frame(RESET, 0, stream, &8u32.to_be_bytes()));
+        }
+        bytes.extend(frame(HEADERS, END_HEADERS, last, request));
+        front.write_all(&bytes).await.unwrap();
+        let mut http = handshake(tcp).await.unwrap();
+        loop {
+            let (request, _) = http.accept().await.unwrap().unwrap();
+            assert_eq!(request.method(), Method::CONNECT);
+            if request.body().stream_id().as_u32() == last {
+                return;
+            }
+        }
     }
 }

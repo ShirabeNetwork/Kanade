@@ -136,6 +136,8 @@ static_resources:
     # HTTP/2 without TLS: all that stays on this machine and needs neither
     # encryption nor small packets.
     - name: kanade
+      # Tunnels and UDP flows of all users at a time. Envoy's own limit is 1024.
+      circuit_breakers: &many { thresholds: [{ max_requests: 1000000, max_pending_requests: 1000000 }] }
       load_assignment:
         cluster_name: kanade
         endpoints:
@@ -150,6 +152,7 @@ static_resources:
               initial_stream_window_size: 8388608
               initial_connection_window_size: 134217728
     - name: kanade-udp
+      circuit_breakers: *many
       load_assignment:
         cluster_name: kanade-udp
         endpoints:
