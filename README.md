@@ -116,7 +116,7 @@ cargo build --release
 kanade-server --config server.toml
 ```
 
-It listens on UDP 443. Run Envoy [next to it](docs/manual.md#envoy-next-to-the-server) for the same website on TCP 443, with [`envoy.yaml`](examples/envoy.yaml), or [in front of it](docs/manual.md#envoy-in-front-of-the-server) with two independent processes, [`envoy-front.yaml`](examples/envoy-front.yaml) for UDP and [`envoy-front-tcp.yaml`](examples/envoy-front-tcp.yaml) for TCP.
+By default the server listens on UDP 443. Run Envoy [next to it](docs/manual.md#envoy-next-to-the-server) for the same website on TCP 443 with [`envoy.yaml`](examples/envoy.yaml). On Linux you can also put Envoy [in front](docs/manual.md#envoy-in-front-of-the-server) and keep Kanade on loopback. The [deployment guide](skills/kanade/references/dual-envoy.md) covers two independent services, binding TCP and UDP 443 with libcap, and testing all three HTTP versions. Start with [`envoy-front.yaml`](examples/envoy-front.yaml) for UDP and [`envoy-front-tcp.yaml`](examples/envoy-front-tcp.yaml) for TCP.
 
 **Client.** Get a libcronet for your system ([where from](docs/manual.md#3-libcronet)) and put it next to `client.toml`, from the archive or [`examples/`](examples/client.toml). Set your server there, then:
 

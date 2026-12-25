@@ -121,6 +121,8 @@ The server does not check that it is Envoy that answers there.
 
 On Linux, Envoy can have UDP 443 as well and pass on only what users send. It is the released program, version 1.40.2 in the tests, without a change or an extension.
 
+See the [Linux deployment guide](../skills/kanade/references/dual-envoy.md) for non-root services, libcap, changing the public port, verification and rollback. The server archive includes it as `dual-envoy.md` alongside both YAML files and `verify-deployment.py`.
+
 ```text
 TCP 443 ──► Envoy (TCP) ──► website, 127.0.0.1:8081
 UDP 443 ──► Envoy (H3) ─┬► website                        everybody else
@@ -130,6 +132,8 @@ UDP 443 ──► Envoy (H3) ─┬► website                        everybody 
 Run two independent services. [`envoy-front-tcp.yaml`](../examples/envoy-front-tcp.yaml) serves HTTP/1.1 and HTTP/2. [`envoy-front.yaml`](../examples/envoy-front.yaml) serves HTTP/3 and passes authenticated tunnels to kanade-server. The HTTP/3 process needs the process-wide `allow_multiplexed_upstream_half_close` setting so a target can finish sending while the client continues to upload. Separate processes keep the TCP website on the default settings and let either listener restart independently. Both serve the website directly.
 
 Use the same certificate and website address in both files. Change the server name and both login entries for each user in the HTTP/3 file. Keep that file private. If you used the combined example, copy your settings into both new files before replacing the old service. The new `envoy-front.yaml` listens only on UDP.
+
+Both website routes remove `Proxy-Authorization` and `X-Kanade-Peer` and preserve the site's `Authorization`. Both examples forward interim responses such as 103 Early Hints. With `proxy_100_continue` enabled, the website must handle `Expect: 100-continue` itself.
 
 Run each command in its own service, with the certificate paths relative to its working directory. For hot restart, use [distinct base IDs](https://www.envoyproxy.io/docs/envoy/latest/operations/cli#cmdoption-base-id) in place of `--disable-hot-restart`.
 

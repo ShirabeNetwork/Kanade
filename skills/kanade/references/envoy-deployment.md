@@ -1,6 +1,6 @@
-# Kanade Server Deployment with Local Envoy
+# Side-by-side deployment with local Envoy
 
-Production `kanade-server` deployments pair **UDP 443** (`kanade-server`) with an **Envoy** instance serving **TCP 443** (TLS + `Alt-Svc`) and a plain HTTP/1.1 upstream for `fallback.upstream`.
+Use this layout when `kanade-server` owns **UDP 443**. Envoy serves **TCP 443** (TLS + `Alt-Svc`) and a plain HTTP/1.1 upstream for `fallback.upstream`. If Envoy should own both public sockets, follow the [dual Envoy guide](dual-envoy.md) instead.
 
 - **Default (single host):** `fallback.upstream` is restricted to **loopback** (`127.0.0.1:<port>` or `[::1]:<port>`).
 - **Separate Envoy cluster:** If the fallback Envoy runs on another machine or cluster, the machines **MUST be connected over a private mesh / VPC network** (e.g. WireGuard, Tailscale, or internal VPC/K8s network) and you must explicitly set `fallback.allow_private = true`.

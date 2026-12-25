@@ -91,6 +91,9 @@ def main(program, triple, target):
     if program == "kanade-server":
         for file in ("envoy.yaml", "envoy-front.yaml", "envoy-front-tcp.yaml"):
             shutil.copy(ROOT / "examples" / file, out)
+        skill = ROOT / "skills" / "kanade"
+        shutil.copy(skill / "references" / "dual-envoy.md", out)
+        shutil.copy(skill / "scripts" / "verify-deployment.py", out)
     print(shutil.make_archive(str(out), "zip" if windows else "gztar", out.parent, name))
 
 

@@ -1,8 +1,8 @@
 ---
 name: kanade
-description: Install, deploy, configure, and troubleshoot kanade — an HTTP/3 CONNECT proxy backed by Chromium's libcronet on the client and a pure-Rust Envoy-aligned HTTP/3 server with local Envoy fallback. Use when setting up kanade-server with a local Envoy website, installing kanade-client via Homebrew or prebuilt releases, generating or importing kanade:// share links, configuring TCP/UDP forwarding or Shirabe/Kirika native Kanade nodes, or debugging TLS, UDP, and fallback issues.
-compatibility: Requires kanade-client / kanade-server (Homebrew or GitHub Releases) and libcronet for the client; server production deployments pair kanade-server (UDP 443) with a local Envoy instance (TCP 443 + loopback HTTP/1.1).
+description: Deploy and troubleshoot Kanade HTTP/3 CONNECT, kanade-client, kanade-server, libcronet, kanade:// links and Shirabe/Kirika nodes. Use for two Linux Envoy services sharing TCP and UDP 443, libcap and systemd, side-by-side Envoy fallback, TLS and website checks, or TCP and UDP relay tests.
 metadata:
+  compatibility: Front mode requires Linux and a front-capable kanade-server build. Verification uses Python 3.8+ and curl with HTTP/2 and HTTP/3 for complete coverage. Clients need libcronet.
   author: ShirabeNetwork
   repository: https://github.com/ShirabeNetwork/Kanade
   license: AGPL-3.0 + No Capture (source-available, not OSI-compatible)
@@ -10,17 +10,13 @@ metadata:
 
 # kanade — HTTP/3 Proxy (libcronet Client & Envoy-Paired Server)
 
-`kanade` carries TCP streams and QUIC-datagram UDP flows over HTTP/3 CONNECT using Chromium's real network stack (`libcronet`) on the client and a single pure-Rust `kanade-server` binary on the server.
+`kanade` carries TCP streams and QUIC-datagram UDP flows over HTTP/3 CONNECT using Chromium's real network stack (`libcronet`) on the client and a Rust `kanade-server` backend. Envoy can own both public sockets or serve the TCP website next to Kanade.
 
 > **License notice:** `ShirabeNetwork/Kanade` is **source-available (`AGPL-3.0 + No Capture`)**, NOT OSI-approved open source. Do not describe it as OSI open source in generated docs or copy.
 
 ## Non-Negotiable Safety & Deployment Rules
 
-1. **NEVER point `fallback.upstream` at an external / third-party website or public IP.**
-   - `kanade-server` (`v0.2.0` design) aligns its QUIC/HTTP/3 profile with **Envoy** and forwards plain HTTP/1.1 fallback traffic over TCP.
-   - An external non-Envoy site causes HTTP/3 vs HTTP fingerprint contradictions, plaintext WAN exposure / unexpected resets, and SSRF risk.
-   - By default, bind `fallback.upstream` strictly to **loopback** (`127.0.0.1:<port>` or `[::1]:<port>`).
-   - If your fallback Envoy runs on **another machine or cluster**, the machines **MUST be connected over a private mesh / VPC network** (WireGuard, Tailscale, VPC/K8s private network) and you must explicitly set `fallback.allow_private = true` (allows RFC1918 `10/8`, `172.16/12`, `192.168/16`, ULA `fc00::/7`, and CGNAT `100.64/10` only — public IPs and hostnames remain permanently forbidden). Never probe third-party public servers to guess whether they run Envoy.
+1. Choose a single owner for each public socket. In front mode, bind Kanade to loopback and omit `[fallback]`. In side-by-side mode, use a loopback `fallback.upstream`. A separate Envoy requires a private mesh/VPC, a permitted private IP literal and `fallback.allow_private = true`. Never use a public IP, hostname or external site for this plaintext hop.
 2. **NEVER pass real passwords or `kanade://` URIs directly on the command line** in shared environments or committed logs (`ps` leaks argv). Pipe via stdin (`--from-uri < link.txt`) or use `KANADE_URI` / a `0600` config file.
 3. **NEVER bind an unauthenticated `[[socks5]]` listener to `0.0.0.0` / `[::]`** without explicit user confirmation (exposes an open proxy to the LAN/internet). Default to `127.0.0.1:1080`.
 4. **NEVER weaken TLS verification (`insecure`) in production.** Use a valid CA-signed certificate (e.g. Let's Encrypt / ACME) matching `server.name`.
@@ -58,55 +54,25 @@ Requires Rust 1.88+, a C compiler, and CMake:
 cargo build --release
 ```
 
-## 2. Server Deployment (UDP 443 + Mandatory Local Envoy on TCP 443)
+## 2. Server deployment
 
-Production topology on a single server:
+Identify the installed server version and who owns TCP and UDP before making changes. Use examples from the same build. Check `kanade-server --config /etc/kanade/server.toml --check` and validate each Envoy file before restarting. Keep existing services on occupied ports running until a planned cutover.
 
-```text
-Internet TCP :443 ──► Local Envoy (TLS + Alt-Svc: h3=":443"; ma=86400 + real site)
-Internet UDP :443 ──► kanade-server (HTTP/3, Envoy-aligned profile)
-                        ├── Authenticated CONNECT / UDP ──► Internet targets
-                        └── Unauthenticated / normal H3 ──► 127.0.0.1:8080 (Local Envoy HTTP/1.1)
+- **Envoy owns both ports on Linux.** Follow [dual Envoy with libcap](references/dual-envoy.md). Run `envoy-front-tcp.yaml` for the TCP website and `envoy-front.yaml` for HTTP/3 in separate processes with `--disable-hot-restart`. Keep the half-close flag and logins in the HTTP/3 process only. Set `listen = "127.0.0.1:8443"` and `front = { port = 443 }` before any TOML table. Delete `[fallback]`. Update both login routes per user, SNI, CA, certificate paths and website. Only the two Envoys need privileged port binding. Optional IPv4 recovery requires the backend to have `CAP_NET_RAW` and share the HTTP/3 network namespace.
+- **Kanade owns UDP.** Follow [side-by-side Envoy](references/envoy-deployment.md). Use `envoy.yaml` for TCP 443 and the loopback HTTP/1.1 endpoint on 8080, remove `front`, and set `fallback.upstream` to that endpoint. Only this layout needs the fallback endpoint.
+
+After deployment, run the verifier from this skill directory against a known page. Use Python 3.11+ for general TOML syntax. The earlier-Python reader supports the sample tables and inline `front`.
+
+```sh
+python3 scripts/verify-deployment.py --config /etc/kanade/server.toml \
+  --domain proxy.example.org --path / --expect-status 200 --require-all
 ```
 
-Key steps (full templates in [references/envoy-deployment.md](references/envoy-deployment.md)):
+Set `--connect-ip` to an operator-provided address to preserve SNI before DNS cutover. For nonstandard ports, set `--tcp-port`. UDP follows `front.port` or `listen` unless explicitly overridden. Check the actual site status and content too. Equal 404s do not establish that a site works. A skipped protocol is unverified. Report failures and skips separately.
 
-1. Obtain a real TLS certificate (`fullchain.pem` + `privkey.pem`) for your domain (e.g. `proxy.example.org`).
-2. Configure **local Envoy** to:
-   - Listen on **TCP `:443`** with the same TLS cert, serving your website and sending `Alt-Svc: h3=":443"; ma=86400`.
-   - Listen on **loopback plain HTTP/1.1** (`127.0.0.1:8080`, NOT exposed publicly) serving the exact same site content.
-   - Have **no QUIC / UDP 443 listener**: UDP 443 belongs to `kanade-server`.
-   - Start from [`examples/envoy.yaml`](https://github.com/ShirabeNetwork/Kanade/blob/main/examples/envoy.yaml), also in the server archive as `envoy.yaml`. CI compares exactly this file with a real Envoy that speaks HTTP/3; do not write one from memory.
-3. Configure `server.toml` (`chmod 600`) with:
-   - `listen = "[::]:443"` (covers IPv4 + IPv6 UDP)
-   - `congestion = "bbr"` (`"bbr"` or `"cubic"`)
-   - `allow_private_targets = false` (blocks loopback, RFC1918, reserved, and the server's own addresses)
-   - `[tls]` pointing to `fullchain.pem` and `privkey.pem`
-   - `[[users]]` with strong random passwords (names must not contain `:`)
-   - `[fallback] upstream = "127.0.0.1:8080"` (**loopback by default; for a separate Envoy cluster over a private mesh/VPC, set `allow_private = true` — public IPs and external sites are always forbidden**)
-4. Validate config & cert before starting:
-   ```sh
-   kanade-server --config /etc/kanade/server.toml --check
-   ```
-5. Run under systemd with non-root user + `CAP_NET_BIND_SERVICE`, raised `LimitNOFILE=65536`, and Linux UDP buffer sysctls (`net.core.rmem_max` / `wmem_max >= 8388608`).
-6. **Mandatory post-deployment verification (Envoy reachability, SSL/TLS validity, cert parity, `Alt-Svc`, and optional HTTP/3):**
-   Run the bundled verification script after starting Envoy and `kanade-server`, and resolve every `FAIL` before finishing:
-   ```sh
-   python3 scripts/verify-deployment.py \
-     --config /etc/kanade/server.toml \
-     --domain proxy.example.org
-   ```
-   (Supports `--json`, `--connect-ip <IP>`, `--tcp-port 443`, `--udp-port 443`, and `--kanade-bin /path/to/kanade-server`; stdlib-only Python 3.8+, never prints passwords or private keys.)
-7. Reload renewed TLS certificates without dropping active tunnels:
-   ```sh
-   kill -HUP "$(pidof kanade-server)"
-   ```
-8. Print `kanade://` share links for users (pipe directly to a `0600` file, not shared logs):
-   ```sh
-   kanade-server --config /etc/kanade/server.toml --link proxy.example.org > link.txt
-   # Experimental recovery mode link:
-   kanade-server --config /etc/kanade/server.toml --link proxy.example.org --loss recovery > link.txt
-   ```
+Exercise a real client against controlled targets. Check a bidirectional TCP transfer, small UDP echoes, then datagrams above the path MTU up to 4600 B over SOCKS5 with changing ports. Record rate, sends, arrivals, unique replies, corruption and port continuity. Repeat with `loss = "recovery"` if used and verify the channel is active. Keep `allow_private_targets = false` on public deployments. See the dual Envoy guide for isolation, renewal and rollback.
+
+For share links, set `umask 077`, use a fresh private destination, and redirect `kanade-server --config /etc/kanade/server.toml --link proxy.example.org` there. Add `--loss recovery` only when explicitly selected.
 
 ## 3. Client Setup, `kanade://` Links & Shirabe / Kirika
 
@@ -138,7 +104,7 @@ curl --proxy socks5h://127.0.0.1:1080 https://example.org/
 ### UDP Capabilities & Limits
 
 - **Automatic over QUIC datagrams:** requires `libcronet` from `Kanade-Cronet` `v154.0.8037.49-2` or newer (older `libcronet` falls back to TCP-only). There is no separate UDP enable switch.
-- **Payload size:** up to ~1210 B (IPv4) / ~1190 B (IPv6) fits in one datagram; larger datagrams fragment up to 4 parts (~4600 B reliable ceiling over SOCKS5; TUN-based apps are additionally bounded by the TUN MTU). Payloads exceeding 4 parts are dropped.
+- **Payload size:** up to ~1210 B (IPv4) / ~1190 B (IPv6) fits in one datagram; with Envoy in front, budget 1160 B on the return path. Larger payloads use up to four parts (about 4600 B over SOCKS5). Losing any part can lose the whole datagram. TUN MTU can impose a smaller limit.
 - **Full-cone NAT:** numeric IP targets share one server-side outbound UDP port per client source port (friendly to voice/games/WebRTC unless server sits behind external NAT/firewall).
 - **Browsers:** block UDP 443 for proxied browser traffic so browsers use TCP inside the HTTP/3 tunnel instead of double-nested QUIC congestion control.
 
@@ -152,7 +118,8 @@ Shirabe (desktop app) and Kirika Core include a wire-compatible native Kanade cl
 ## 4. Quick Troubleshooting Checklist
 
 - **Client fails to load `libcronet`:** verify `[cronet] library` points to the exact `libcronet.dylib` / `libcronet.so` / `libcronet.dll` matching CPU architecture; on macOS clear quarantine with `xattr -d com.apple.quarantine`.
-- **Visitors get `503`, or the server refuses to start:** confirm local Envoy is listening on loopback HTTP/1.1 (`127.0.0.1:8080`) and `fallback.upstream` is a loopback `ip:port` (never a name, not even `localhost`, and never a public address).
+- **Front mode:** check the website on 8081 and both backend protocols on loopback 8443. Check both Envoy units, the CA and SNI, and file capabilities after upgrades.
+- **Side-by-side mode, visitors get `503` or startup fails:** confirm local Envoy is listening on loopback HTTP/1.1 (`127.0.0.1:8080`) and `fallback.upstream` is a loopback `ip:port` (never a name, not even `localhost`, and never a public address).
 - **TLS handshake fails:** confirm `server.name` matches the certificate SAN (never an IP literal with `--from-uri` or `loss=recovery`), and both UDP 443 and TCP 443 are open in host/cloud firewalls.
 - **UDP stops or drops at >1500 B:** confirm `libcronet` is `v154.0.8037.49-2`+; check whether the client path traverses a 1500-MTU TUN vs SOCKS5; check server `LimitNOFILE` and `allow_private_targets = false` if testing against RFC1918/loopback targets.
 - **High debug verbosity warning:** `RUST_LOG=debug` on `kanade-server` logs target destinations — disable debug logging after troubleshooting.

@@ -17,6 +17,7 @@ examples=$(realpath "$(dirname "$0")/../examples")
 loss_rate=${LOSS:-0.03}
 udp=$(realpath "$(dirname "$0")/udp.py")
 ends=$(realpath "$(dirname "$0")/ends.py")
+verify=$(realpath "$(dirname "$0")/../skills/kanade/scripts/verify-deployment.py")
 name=proxy.example.org
 address=192.0.2.6
 ns=kanade-front-$$
@@ -66,6 +67,7 @@ ip netns exec "$net" sh -c "echo 1 >/proc/sys/net/ipv4/ip_forward"
 ip netns exec "$net" iptables -I FORWARD -p udp -m statistic --mode random --probability "$loss_rate" -j DROP
 
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 \
+    -addext "keyUsage=critical,keyCertSign,cRLSign" \
     -subj "/CN=kanade interop root" -keyout ca.key -out ca.pem 2>/dev/null
 openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
     -subj "/CN=$name" -keyout privkey.pem -out leaf.csr 2>/dev/null
@@ -77,15 +79,28 @@ head -c 4000000 /dev/urandom >data
 cat >target.py <<'PY'
 import hashlib, http.server
 class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     def reply(self, body):
         self.send_response(200)
         self.send_header("content-length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
     def do_GET(self):
+        if self.path == "/hints":
+            if ("proxy-authorization" in self.headers or "x-kanade-peer" in self.headers
+                    or self.headers.get("authorization") != "Bearer test-origin"):
+                return self.send_error(400)
+            self.send_response_only(103, "Early Hints")
+            self.send_header("Link", "</style.css>; rel=preload; as=style")
+            self.end_headers()
+            return self.reply(b"ready")
         self.reply(b"ready" if self.path == "/health" else open("data", "rb").read())
     def do_POST(self):
         body = self.rfile.read(int(self.headers["content-length"]))
+        if self.path == "/wait":
+            if self.headers.get("expect") != "100-continue" or body != b"upload":
+                return self.send_error(400)
+            return self.reply(b"ready")
         self.reply(hashlib.sha256(body).hexdigest().encode())
 http.server.ThreadingHTTPServer(("127.0.0.1", 8081), Handler).serve_forever()
 PY
@@ -93,19 +108,22 @@ ip netns exec "$ns" python3 target.py >target.log 2>&1 &
 ip netns exec "$ns" python3 "$udp" serve 9000 >udp.log 2>&1 &
 
 password=$(openssl rand -hex 16)
+umask 077
 cat >server.toml <<EOF
 listen = "127.0.0.1:8443"
 front = { port = 443 }
 allow_private_targets = true
-tls = { certificate = "fullchain.pem", key = "privkey.pem" }
 users = [{ name = "alice", password = "$password" }]
+[tls]
+certificate = "fullchain.pem"
+key = "privkey.pem"
 EOF
 RUST_LOG=debug ip netns exec "$ns" "$programs/kanade-server" --config server.toml >server.log 2>&1 &
 
 login=$(printf 'alice:%s' "$password" | base64 -w0)
 sed "s|Basic [A-Za-z0-9+/=]*|Basic $login|; s|/etc/.*crt|ca.pem|" "$examples/envoy-front.yaml" >h3.yaml
 cp "$examples/envoy-front-tcp.yaml" tcp.yaml
-if grep -Eq 'allow_multiplexed_upstream_half_close|proxy-authorization' tcp.yaml; then
+if grep -Eiq 'allow_multiplexed_upstream_half_close|name: *proxy-authorization|Basic [A-Za-z0-9+/=]+' tcp.yaml; then
     fail "the TCP website must have neither the tunnel runtime setting nor logins"
 fi
 
@@ -126,14 +144,22 @@ website() {
     local version=$1 path=$2 result
     shift 2
     result=$(curl -q -fsS --noproxy '*' --max-time 25 --cacert ca.pem --resolve "$name:443:$address" \
-        --output response --write-out '%{http_version} %{response_code}' "$@" "https://$name/$path") ||
+        --dump-header headers --output response --write-out '%{http_version} %{response_code}' "$@" "https://$name/$path") ||
         fail "website, HTTP/$version $*"
     [ "$result" = "$version 200" ] || fail "expected HTTP/$version 200, got $result"
-    if [ "$path" = health ]; then
+    if [ -n "$path" ]; then
         printf ready | cmp - response || fail "website health, HTTP/$version"
     else
         cmp data response || fail "website download, HTTP/$version"
     fi
+}
+
+website_headers() {
+    website "$1" hints "$2" -H 'Authorization: Bearer test-origin' \
+        -H 'Proxy-Authorization: Basic dGVzdDppbnZhbGlk' -H 'X-Kanade-Peer: test'
+    grep -Eq '^HTTP/[^ ]+ 103([[:space:]]|$)' headers || fail "missing HTTP/$1 Early Hints"
+    website "$1" wait "$2" -H 'Expect: 100-continue' --data upload
+    grep -Eq '^HTTP/[^ ]+ 100([[:space:]]|$)' headers || fail "missing HTTP/$1 Continue"
 }
 
 start_envoy tcp
@@ -142,6 +168,10 @@ start_envoy h3
 h3=$envoy_pid
 website 1.1 "" --http1.1
 website 2 "" --http2
+website_headers 1.1 --http1.1
+website_headers 2 --http2
+python3 "$verify" --config server.toml --kanade-bin "$programs/kanade-server" \
+    --domain "$name" --connect-ip "$address" --ca-file ca.pem --path /health --expect-status 200 || fail "front verification"
 for tls in 1.2 1.3; do
     website 1.1 health --http1.1 "--tlsv$tls" --tls-max "$tls"
     website 2 health --http2 "--tlsv$tls" --tls-max "$tls"
@@ -152,6 +182,7 @@ kill "$tcp"
 wait "$tcp" || fail "TCP shutdown"
 if curl --version | grep -qw HTTP3; then
     website 3 health --http3-only
+    website_headers 3 --http3-only
 fi
 for loss in b2on recovery; do
     cat >client.toml <<EOF

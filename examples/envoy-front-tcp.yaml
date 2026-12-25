@@ -29,6 +29,8 @@ static_resources:
                 "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
                 stat_prefix: tcp
                 use_remote_address: true
+                # Let the origin handle Expect and send interim responses.
+                proxy_100_continue: true
                 server_header_transformation: PASS_THROUGH
                 http_filters:
                   - name: envoy.filters.http.router
@@ -43,6 +45,7 @@ static_resources:
                       domains: ["*"]
                       routes:
                         - match: { prefix: / }
+                          request_headers_to_remove: [proxy-authorization, x-kanade-peer]
                           route: { cluster: website, timeout: 0s }
   clusters:
     - name: website

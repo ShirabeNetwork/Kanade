@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""Post-deployment verifier for kanade-server + Envoy (TCP 443 & loopback/mesh fallback).
+"""Verify the two Envoy front services or the side-by-side deployment.
 
 Checks (strictly against the operator's explicit config and domain; never scans):
   1. server.toml syntax, file permissions, and fallback address policy
      (loopback by default; private RFC1918/ULA/CGNAT only with fallback.allow_private = true;
       public IPs and hostnames are always rejected).
   2. Optional `kanade-server --config ... --check` validation when the binary is available.
-  3. Plain HTTP/1.1 reachability and response check on `fallback.upstream`.
+  3. Front mode checks the backend bind address and front.port. Only side-by-side
+     mode checks the plain HTTP/1.1 endpoint on fallback.upstream.
   4. Public TCP 443 TLS validity (CA trust chain, hostname SAN match, expiry, leaf cert parity
      with server.toml `[tls] certificate`), `Alt-Svc` h3 advertisement, and status/header parity
      against `fallback.upstream`.
-  5. Optional HTTP/3 (UDP) check when `curl` supports `--http3-only`.
+  5. Check HTTP/2 and HTTP/3 when supported by curl. --require-all makes both mandatory.
 
 Stdlib only (Python 3.8+). Never prints passwords or private keys.
 """
@@ -23,6 +24,7 @@ import email.utils
 import http.client
 import ipaddress
 import json
+import math
 import os
 import re
 import shutil
@@ -71,8 +73,15 @@ def parse_toml_minimal(text: str) -> Dict[str, Any]:
             key, val = line.split("=", 1)
             key = key.strip().strip('"').strip("'")
             val = val.strip()
-            if val.lower() == "true":
-                parsed: Any = True
+            # The simple inline tables used by the examples and interop tests.
+            parsed: Any
+            if section is data and key in ("front", "tls", "fallback") and val.startswith("{"):
+                item = r"""[a-z_]+\s*=\s*(?:"[^"\\]*"|'[^']*'|[0-9]+|true|false)"""
+                if not re.fullmatch(rf"\{{\s*(?:{item}(?:\s*,\s*{item})*)?\s*\}}", val):
+                    raise ValueError(f"use a [{key}] table or Python 3.11+")
+                parsed = parse_toml_minimal("\n".join(re.findall(item, val)))
+            elif val.lower() == "true":
+                parsed = True
             elif val.lower() == "false":
                 parsed = False
             elif (val.startswith('"') and val.endswith('"')) or (
@@ -151,8 +160,10 @@ def https_check(
     ca_file: Optional[str],
 ) -> Tuple[int, Dict[str, str], int, bytes, Dict[str, Any]]:
     ctx = ssl.create_default_context(cafile=ca_file)
+    ctx.set_alpn_protocols(["http/1.1"])
     ctx.check_hostname = True
     ctx.verify_mode = ssl.CERT_REQUIRED
+    authority = domain if port == 443 else f"{domain}:{port}"
     raw_sock = socket.create_connection((connect_host, port), timeout=timeout)
     try:
         with ctx.wrap_socket(raw_sock, server_hostname=domain) as ssock:
@@ -160,7 +171,7 @@ def https_check(
             cert_info = ssock.getpeercert(binary_form=False) or {}
             req = (
                 f"GET {path} HTTP/1.1\r\n"
-                f"Host: {domain}\r\n"
+                f"Host: {authority}\r\n"
                 f"User-Agent: kanade-verify/1\r\n"
                 f"Connection: close\r\n\r\n"
             ).encode("ascii")
@@ -178,11 +189,15 @@ def https_check(
         raise
 
     raw = b"".join(chunks)
-    head, _, body = raw.partition(b"\r\n\r\n")
-    lines = head.decode("iso-8859-1", errors="replace").split("\r\n")
-    if not lines or not lines[0].startswith("HTTP/"):
-        raise ValueError(f"malformed HTTP response over TLS: {lines[:1]!r}")
-    status = int(lines[0].split(" ", 2)[1])
+    while True:
+        head, sep, body = raw.partition(b"\r\n\r\n")
+        lines = head.decode("iso-8859-1").split("\r\n")
+        if not sep or not lines[0].startswith("HTTP/1.1 "):
+            raise ValueError("missing final HTTP response over TLS")
+        status = int(lines[0].split(" ", 2)[1])
+        if status >= 200 or status == 101:
+            break
+        raw = body
     headers: Dict[str, str] = {}
     for line in lines[1:]:
         if ":" in line:
@@ -193,12 +208,12 @@ def https_check(
     return status, headers, len(body), cert_der, cert_info
 
 
-def curl_supports_http3(curl_bin: str) -> bool:
+def curl_features(curl_bin: str) -> List[str]:
     try:
-        out = subprocess.check_output([curl_bin, "--version"], text=True, stderr=subprocess.STDOUT)
-        return "HTTP3" in out or "http3" in out.lower()
-    except Exception:
-        return False
+        out = subprocess.check_output([curl_bin, "-q", "--version"], text=True, timeout=5)
+        return next((line.split()[1:] for line in out.splitlines() if line.startswith("Features:")), [])
+    except (OSError, subprocess.SubprocessError):
+        return []
 
 
 def main() -> int:
@@ -209,14 +224,32 @@ def main() -> int:
     parser.add_argument("--domain", required=True, help="Public domain name in TLS certificate (SNI / Host)")
     parser.add_argument("--connect-ip", help="Override target IP for TCP 443 / UDP H3 checks (keeps SNI = --domain)")
     parser.add_argument("--tcp-port", type=int, default=443, help="Public Envoy TCP HTTPS port (default: 443)")
-    parser.add_argument("--udp-port", type=int, help="Override expected UDP HTTP/3 port (defaults to listen port in server.toml)")
+    parser.add_argument("--udp-port", type=int, help="Override public HTTP/3 port (defaults to front.port, otherwise listen)")
     parser.add_argument("--path", default="/", help="HTTP path to probe (default: /)")
+    parser.add_argument("--expect-status", type=int, help="Require a specific final website status, e.g. 200")
     parser.add_argument("--timeout", type=float, default=6.0, help="Per-probe timeout in seconds (default: 6.0)")
     parser.add_argument("--ca-file", help="Custom CA PEM file for TLS verification (testing only)")
     parser.add_argument("--kanade-bin", help="Path to kanade-server binary for `--check`")
-    parser.add_argument("--skip-h3", action="store_true", help="Skip optional curl --http3-only check")
+    protocols = parser.add_mutually_exclusive_group()
+    protocols.add_argument("--skip-h3", action="store_true", help="Skip optional curl --http3-only check")
+    protocols.add_argument("--require-all", action="store_true", help="Require HTTP/2 and HTTP/3 and matching final status codes")
     parser.add_argument("--json", action="store_true", help="Emit JSON summary to stdout")
     args = parser.parse_args()
+    if args.expect_status is not None and not 200 <= args.expect_status < 500:
+        parser.error("--expect-status must be in 200..499")
+    if any(p is not None and not 1 <= p <= 65535 for p in (args.tcp_port, args.udp_port)):
+        parser.error("public ports must be in 1..65535")
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        parser.error("timeout must be positive and finite")
+    if args.connect_ip:
+        try:
+            ipaddress.ip_address(args.connect_ip)
+        except ValueError:
+            parser.error("--connect-ip requires an IP literal")
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]*", args.domain):
+        parser.error("use a DNS name without a port for --domain")
+    if not args.path.startswith("/") or any(not 33 <= ord(ch) <= 126 or ch == "#" for ch in args.path):
+        parser.error("use an absolute, URL-encoded request path without a fragment")
 
     results: List[Dict[str, str]] = []
 
@@ -252,11 +285,24 @@ def main() -> int:
 
     listen_raw = str(cfg.get("listen", "[::]:443"))
     try:
-        _, listen_port = split_host_port(listen_raw)
+        listen_host, listen_port = split_host_port(listen_raw)
+        listen_ip = ipaddress.ip_address(listen_host)
     except ValueError as e:
         record("FAIL", "config.listen", str(e))
-        listen_port = 443
-    udp_port = args.udp_port or listen_port
+        return emit_and_exit(results, args.json)
+    front = cfg.get("front")
+    advertised = listen_port
+    if front is not None:
+        port = front.get("port") if isinstance(front, dict) else None
+        if type(port) is not int or not 1 <= port <= 65535 or not listen_ip.is_loopback:
+            record("FAIL", "front.config", "Use a loopback listen address and a front.port in 1..65535")
+            return emit_and_exit(results, args.json)
+        if "fallback" in cfg or port == listen_port:
+            record("FAIL", "front.config", "Remove [fallback] and use a separate loopback backend port")
+            return emit_and_exit(results, args.json)
+        advertised = port
+        record("PASS", "front.config", f"Envoy UDP {port}, Kanade loopback TCP/UDP {listen_raw}")
+    udp_port = args.udp_port or advertised
 
     if bool(cfg.get("allow_private_targets", False)):
         record(
@@ -268,13 +314,18 @@ def main() -> int:
         record("PASS", "config.allow_private_targets", "allow_private_targets = false")
 
     # 3. Validate fallback.upstream policy (loopback default; private mesh with allow_private=true; never public).
-    fb = cfg.get("fallback") or {}
+    fb = cfg.get("fallback", {})
+    if not isinstance(fb, dict):
+        record("FAIL", "fallback.policy", "Expected a [fallback] table")
+        return emit_and_exit(results, args.json)
     fb_upstream = fb.get("upstream")
     fb_allow_private = bool(fb.get("allow_private", False))
     fb_host: Optional[str] = None
     fb_port: Optional[int] = None
 
-    if not fb_upstream:
+    if front is not None:
+        record("SKIP", "fallback.policy", "Front mode routes website requests directly in Envoy")
+    elif not fb_upstream:
         record(
             "FAIL",
             "fallback.policy",
@@ -326,8 +377,7 @@ def main() -> int:
         if proc.returncode == 0:
             record("PASS", "kanade.check", f"`{kanade_bin} --check` passed")
         else:
-            err_msg = (proc.stderr or proc.stdout).strip().splitlines()[-1:] or ["non-zero exit"]
-            record("FAIL", "kanade.check", f"`{kanade_bin} --check` failed: {err_msg[0]}")
+            record("FAIL", "kanade.check", f"`{kanade_bin} --check` exited {proc.returncode}")
     else:
         record("SKIP", "kanade.check", "kanade-server not in PATH (pass --kanade-bin to verify)")
 
@@ -357,7 +407,10 @@ def main() -> int:
 
     # 6. Verify public TCP 443 TLS chain, hostname, expiry, cert parity, Alt-Svc, and site parity.
     connect_target = args.connect_ip or args.domain
-    tls_cfg = cfg.get("tls") or {}
+    tls_cfg = cfg.get("tls", {})
+    if not isinstance(tls_cfg, dict):
+        record("FAIL", "tls.config", "Use a [tls] table, or Python 3.11+ for inline TOML tables")
+        return emit_and_exit(results, args.json)
     cert_file_raw = tls_cfg.get("certificate")
     cert_path = (cfg_path.parent / cert_file_raw).resolve() if cert_file_raw else None
 
@@ -401,7 +454,7 @@ def main() -> int:
             record("WARN", "tls.cert_parity", f"Could not inspect [tls].certificate ({cert_path})")
 
         tcp_server = tcp_headers.get("server", "")
-        if tcp_status >= 500:
+        if not 200 <= tcp_status < 500 or (args.expect_status is not None and tcp_status != args.expect_status):
             record("FAIL", "tcp443.http", f"HTTPS TCP {args.tcp_port} returned HTTP {tcp_status} ({tcp_bytes} B)")
         else:
             record(
@@ -416,9 +469,9 @@ def main() -> int:
             record("PASS", "tcp443.alt_svc", f"Alt-Svc advertises {expected_h3}: {alt_svc!r}")
         elif "h3=" in alt_svc:
             record(
-                "WARN",
+                "FAIL" if args.require_all else "WARN",
                 "tcp443.alt_svc",
-                f"Alt-Svc ({alt_svc!r}) advertises HTTP/3, but does not match listen port {expected_h3}",
+                f"Alt-Svc ({alt_svc!r}) advertises HTTP/3, but does not match public port {expected_h3}",
             )
         else:
             record(
@@ -443,37 +496,48 @@ def main() -> int:
     except Exception as e:
         record("FAIL", "tls.tcp443", f"HTTPS/TLS check failed on {connect_target}:{args.tcp_port} (SNI={args.domain}): {e}")
 
-    # 7. Optional HTTP/3 check via curl --http3-only.
-    if args.skip_h3:
-        record("SKIP", "udp.http3", "Skipped by --skip-h3")
-    else:
-        curl_bin = shutil.which("curl")
-        if curl_bin and curl_supports_http3(curl_bin):
-            url = f"https://{args.domain}:{udp_port}{args.path}" if udp_port != 443 else f"https://{args.domain}{args.path}"
-            cmd = [curl_bin, "--http3-only", "-sS", "-o", os.devnull, "-w", "%{http_code}", "--max-time", str(int(args.timeout))]
-            if args.ca_file:
-                cmd += ["--cacert", args.ca_file]
-            if args.connect_ip:
-                cmd += ["--resolve", f"{args.domain}:{udp_port}:{args.connect_ip}"]
-            cmd.append(url)
-            proc = subprocess.run(cmd, capture_output=True, text=True)
-            if proc.returncode == 0 and proc.stdout.strip().isdigit():
-                h3_code = int(proc.stdout.strip())
-                if h3_code >= 500:
-                    record("FAIL", "udp.http3", f"HTTP/3 UDP {udp_port} returned HTTP {h3_code}")
-                elif tcp_status is not None and h3_code != tcp_status:
-                    record("WARN", "udp.http3", f"HTTP/3 UDP {udp_port} returned HTTP {h3_code} vs TCP {args.tcp_port} HTTP {tcp_status}")
-                else:
-                    record("PASS", "udp.http3", f"HTTP/3 UDP {udp_port} reachable and returned HTTP {h3_code}")
-            else:
-                err = (proc.stderr or proc.stdout).strip()
-                record("FAIL", "udp.http3", f"HTTP/3 UDP {udp_port} probe failed: {err}")
+    # A curl --http2 request can silently fall back to HTTP/1.1.
+    curl = shutil.which("curl")
+    features = curl_features(curl) if curl else []
+    optional = "FAIL" if args.require_all else "SKIP"
+    for version, port, option, key in (
+        ("2", args.tcp_port, "--http2", "tcp.http2"),
+        ("3", udp_port, "--http3-only", "udp.http3"),
+    ):
+        if version == "3" and args.skip_h3:
+            record("SKIP", key, "Skipped by --skip-h3")
+            continue
+        if not curl or "HTTP" + version not in features:
+            record(optional, key, f"curl lacks HTTP/{version} support")
+            continue
+        authority = args.domain if port == 443 else f"{args.domain}:{port}"
+        cmd = [
+            curl, "-q", "--globoff", "--noproxy", "*", option, "-sS", "-o", os.devnull,
+            "-w", "%{http_version} %{http_code}", "--max-time", str(args.timeout),
+            "-A", "kanade-verify/1",
+        ]
+        if args.ca_file:
+            cmd += ["--cacert", args.ca_file]
+        if args.connect_ip:
+            ip = f"[{args.connect_ip}]" if ":" in args.connect_ip else args.connect_ip
+            cmd += ["--resolve", f"{args.domain}:{port}:{ip}"]
+        cmd.append(f"https://{authority}{args.path}")
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout + 2)
+            if proc.returncode:
+                raise ValueError(f"curl exited {proc.returncode}")
+            protocol, status = proc.stdout.strip().split()
+            if (protocol != version or not 200 <= int(status) < 500
+                    or (args.expect_status is not None and int(status) != args.expect_status)):
+                raise ValueError(f"got HTTP/{protocol} status {status}")
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            record("FAIL", key, f"HTTP/{version} on port {port} failed: {e}")
+            continue
+        if tcp_status is not None and int(status) != tcp_status:
+            record("FAIL" if args.require_all else "WARN", key,
+                   f"HTTP/{version} returned {status}, HTTP/1.1 returned {tcp_status}")
         else:
-            record(
-                "SKIP",
-                "udp.http3",
-                "System curl lacks HTTP/3 support; verify UDP reachability with `kanade-client` or an HTTP/3-enabled curl",
-            )
+            record("PASS", key, f"HTTP/{version} on port {port} returned {status}")
 
     return emit_and_exit(results, args.json)
 

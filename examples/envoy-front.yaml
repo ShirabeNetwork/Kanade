@@ -52,6 +52,8 @@ static_resources:
                 stat_prefix: http3
                 codec_type: HTTP3
                 use_remote_address: true
+                # Let the origin handle Expect and send interim responses.
+                proxy_100_continue: true
                 server_header_transformation: PASS_THROUGH
                 http3_protocol_options: { allow_extended_connect: true, disable_qpack: true }
                 http_filters:
@@ -91,6 +93,8 @@ static_resources:
                             - header: { key: x-kanade-peer, value: "%DOWNSTREAM_REMOTE_ADDRESS%" }
                               append_action: OVERWRITE_IF_EXISTS_OR_ADD
                         - match: { prefix: / }
+                          # Never send proxy credentials or peer metadata to the website.
+                          request_headers_to_remove: [proxy-authorization, x-kanade-peer]
                           route: { cluster: website, timeout: 0s }
   clusters:
     - name: website
