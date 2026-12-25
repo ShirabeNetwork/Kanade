@@ -57,15 +57,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { target: linux-x64, runner: ubuntu-latest, sha256: a91d88109681594d68567a064e56fec0263442b07ba7747b20f461c2d6a8173e }
-          - { target: macos-arm64, runner: macos-latest, sha256: 85c2099baa1b58fc26195a26a5750d9c5c39250db4a44040c7a74e4cd96fccb0 }
-          - { target: windows-x64, runner: windows-latest, sha256: eb2f2dac9e5f0f46f8b4fa8dfc4e1d0670b5e5fda0a02caa1a0aeab66ba545cc }
+          - { target: linux-x64, runner: ubuntu-latest }
+          - { target: macos-arm64, runner: macos-latest }
+          - { target: windows-x64, runner: windows-latest }
     name: interop ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
-    env:
-      RELEASE: https://github.com/ShirabeNetwork/Kanade-Cronet/releases/download/v154.0.8037.49-2
-      ARCHIVE: libcronet-154.0.8037.49-${{ matrix.target }}.tar.gz
     defaults:
       run:
         shell: bash
@@ -77,12 +74,7 @@ jobs:
             ~/.cargo/registry
             target
           key: interop-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
-      - run: |
-          curl -sSfLO "$RELEASE/$ARCHIVE"
-          python=$(command -v python3 || command -v python)
-          "$python" -c 'import hashlib, sys; sys.exit(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest() != sys.argv[2])' "$ARCHIVE" ${{ matrix.sha256 }}
-          mkdir libcronet
-          tar xzf "$ARCHIVE" --strip-components 1 -C libcronet
+      - run: $(command -v python3 || command -v python) scripts/libcronet.py ${{ matrix.target }}
       - run: cargo build --workspace --locked
       - run: $(command -v python3 || command -v python) scripts/loopback.py libcronet/libcronet.*
       # On a link that loses packets.

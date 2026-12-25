@@ -1,0 +1,125 @@
+# Packs the programs and runs them on the systems they are for. A tag
+# publishes the archives; otherwise they only stay with the workflow run.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+    branches: ["**"]
+    paths:
+      - .github/workflows/release.yml
+      - .github/release-notes.md
+      - scripts/libcronet.py
+      - scripts/package.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  pack:
+    strategy:
+      fail-fast: false
+      matrix:
+        # Old releases of the systems, so that the programs run on them too.
+        include:
+          - { target: linux-x64, runner: ubuntu-22.04, triple: x86_64-unknown-linux-gnu }
+          - { target: linux-arm64, runner: ubuntu-22.04-arm, triple: aarch64-unknown-linux-gnu }
+          - { target: macos-arm64, runner: macos-15, triple: aarch64-apple-darwin }
+          - { target: macos-x64, runner: macos-15-intel, triple: x86_64-apple-darwin }
+          - { target: windows-x64, runner: windows-2022, triple: x86_64-pc-windows-msvc }
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    env:
+      # The oldest macOS that libcronet runs on.
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+      # Without this, Windows needs the Visual C++ runtime installed.
+      RUSTFLAGS: ${{ startsWith(matrix.target, 'windows') && '-C target-feature=+crt-static' || '' }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: echo "PYTHON=$(command -v python3 || command -v python)" >> "$GITHUB_ENV"
+      - run: cargo build --release --locked -p kanade-client -p kanade-server --target ${{ matrix.triple }}
+      - run: |
+          "$PYTHON" scripts/package.py kanade-client ${{ matrix.triple }} ${{ matrix.target }}
+      - if: runner.os == 'Linux'
+        run: |
+          "$PYTHON" scripts/package.py kanade-server ${{ matrix.triple }} ${{ matrix.target }}
+          # The manual says which glibc the programs need.
+          objdump -T dist/*/kanade-{client,server} | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1 | tee newest
+          [ "$(cat newest)" = GLIBC_2.34 ]
+      # What is in the archives, not what is next to them.
+      - run: |
+          mkdir unpacked
+          for archive in dist/*.zip dist/*.tar.gz; do
+              [ ! -e "$archive" ] || "$PYTHON" -c 'import shutil, sys; shutil.unpack_archive(sys.argv[1], "unpacked")' "$archive"
+          done
+          find unpacked -type f -exec ls -l {} +
+          "$PYTHON" scripts/libcronet.py ${{ matrix.target }}
+          "$PYTHON" scripts/loopback.py libcronet/libcronet.* unpacked/* target/${{ matrix.triple }}/release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  sums:
+    needs: pack
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: |
+          cd dist
+          sha256sum -- * | tee SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: dist
+          retention-days: 14
+
+  publish:
+    needs: sums
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: dist
+      # The version in the names of the archives is that of the programs.
+      - run: ls dist/kanade-client-"${GITHUB_REF_NAME#v}"-linux-x64.tar.gz
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "kanade ${GITHUB_REF_NAME#v}" --notes-file .github/release-notes.md
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
