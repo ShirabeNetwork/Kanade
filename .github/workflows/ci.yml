@@ -130,5 +130,7 @@ jobs:
           path: |
             target/release/kanade-server
             target/release/kanade-client
-      - run: python3 -m venv venv && venv/bin/pip install --only-binary=:all: aioquic==1.10.0 h2==4.3.0
+      - run: |
+          python3 -m venv venv
+          venv/bin/pip install --only-binary=:all: aioquic==1.10.0 h2==4.3.0
       - run: sudo scripts/front.sh libcronet/libcronet.so target/release envoy "$PWD/venv/bin/python"
