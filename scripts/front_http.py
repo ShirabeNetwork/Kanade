@@ -13,7 +13,8 @@ from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.events import ConnectionTerminated
 from h2.config import H2Configuration
 from h2.connection import H2Connection
-from h2.events import ResponseReceived
+from h2.events import RemoteSettingsChanged, ResponseReceived
+from hyperframe.frame import Frame, GoAwayFrame
 
 NAME = "proxy.example.org"
 ADDRESS = "192.0.2.6"
@@ -28,15 +29,30 @@ def website_h2():
             # Ordinary CONNECT omits :scheme and :path (RFC 9113 section 8.5).
             client = H2Connection(config=H2Configuration(validate_outbound_headers=False))
             client.initiate_connection()
-            client.send_headers(1, [(b":method", b"CONNECT"), (b":authority", b"127.0.0.1:8081")])
             tls.sendall(client.data_to_send())
-            while data := tls.recv(16384):
-                for event in client.receive_data(data):
-                    if isinstance(event, ResponseReceived):
-                        assert dict(event.headers)[b":status"] == b"403", event
-                        print("HTTP/2 website: CONNECT denied")
-                        return
-                tls.sendall(client.data_to_send())
+            requested = False
+            with tls.makefile("rb") as reader:
+                while header := reader.read(9):
+                    frame, size = Frame.parse_frame_header(memoryview(header))
+                    payload = reader.read(size)
+                    assert len(payload) == size
+                    # Envoy can announce graceful drain before the last response.
+                    # hyper-h2 treats any GOAWAY as terminal, even for this stream.
+                    if isinstance(frame, GoAwayFrame):
+                        frame.parse_body(memoryview(payload))
+                        assert requested and frame.error_code == 0 and frame.last_stream_id >= 1, frame
+                        print("HTTP/2 website: graceful drain", frame.last_stream_id)
+                        continue
+                    for event in client.receive_data(header + payload):
+                        if isinstance(event, RemoteSettingsChanged) and not requested:
+                            client.send_headers(1, [(b":method", b"CONNECT"),
+                                                    (b":authority", b"127.0.0.1:8081")])
+                            requested = True
+                        if isinstance(event, ResponseReceived):
+                            assert event.stream_id == 1 and dict(event.headers)[b":status"] == b"403", event
+                            print("HTTP/2 website: CONNECT denied")
+                            return
+                    tls.sendall(client.data_to_send())
             raise AssertionError("no response to HTTP/2 CONNECT")
 
 
@@ -85,6 +101,7 @@ async def website_h3():
         udp = [(b":protocol", b"connect-udp"), (b"capsule-protocol", b"?1")]
         status, _ = await client.request(b"CONNECT", b"/.well-known/masque/udp/127.0.0.1/9000/", udp)
         assert status == b"403", status
+    async with connect(ADDRESS, 443, configuration=config, create_protocol=Website) as client:
         assert await client.request(b"GET", b"/health") == (b"200", b"ready")
         print("HTTP/3: CONNECT-UDP denied, website still available")
 
