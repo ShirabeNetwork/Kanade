@@ -11,6 +11,11 @@ const MAX_RATIO: f64 = 0.75;
 const MARGIN: f64 = 1.25;
 /// Most repairs for one generation.
 const MAX_REPAIRS: usize = 6;
+/// The average leaves most generations of slow traffic without a repair, so
+/// each gets at least one. This is the shortest time between two of those: it
+/// protects up to 2000 datagrams per second and adds no more than 2.5 Mbit/s
+/// to faster traffic.
+const SPACING: Duration = Duration::from_millis(4);
 /// Reports older than this no longer count, once newer ones cover
 /// [`ENOUGH`] datagrams.
 const WINDOW: Duration = Duration::from_secs(1);
@@ -33,8 +38,8 @@ struct Sample {
 
 /// The redundancy controller: nothing until loss is reported, then
 /// `MARGIN * p / (1 - p)` repairs per source, spread over generations by
-/// carrying the fraction. Sparse traffic gets at least one repair for every
-/// generation.
+/// carrying the fraction, and at least one for a generation that comes
+/// [`SPACING`] after the last one that had any.
 #[derive(Debug, Default)]
 pub(super) struct Rate {
     samples: VecDeque<Sample>,
@@ -45,6 +50,8 @@ pub(super) struct Rate {
     clean: u32,
     loss: f64,
     credit: f64,
+    /// When a generation last had repairs.
+    repaired: Option<Instant>,
 }
 
 impl Rate {
@@ -133,11 +140,8 @@ impl Rate {
             .map(|at| at + SILENCE)
     }
 
-    /// Repairs for a generation of `sources` datagrams. `sparse`: time
-    /// closed it before it was full. The average would leave most of those
-    /// without a repair, and one for each costs little, because time closes
-    /// no more than one in every [`FLUSH`](super::send::FLUSH).
-    pub(super) fn repairs_for(&mut self, sources: usize, sparse: bool) -> usize {
+    /// Repairs for a generation of `sources` datagrams.
+    pub(super) fn repairs_for(&mut self, sources: usize, now: Instant) -> usize {
         if self.loss <= 0.0 {
             return 0;
         }
@@ -147,7 +151,13 @@ impl Rate {
             MAX_RATIO
         };
         self.credit = (self.credit + sources as f64 * ratio).min(MAX_REPAIRS as f64);
-        let repairs = self.credit.floor().max(f64::from(u8::from(sparse)));
+        let due = self
+            .repaired
+            .is_none_or(|at| now.saturating_duration_since(at) >= SPACING);
+        let repairs = self.credit.floor().max(f64::from(u8::from(due)));
+        if repairs > 0.0 {
+            self.repaired = Some(now);
+        }
         self.credit = (self.credit - repairs).max(0.0);
         repairs as usize
     }
@@ -173,10 +183,11 @@ mod tests {
 
     #[test]
     fn sends_nothing_before_loss_is_reported() {
+        let t = Instant::now();
         let mut rate = Rate::default();
-        assert_eq!(rate.repairs_for(8, false), 0);
-        assert!(rate.on_report(1, &report(100, 0, 0), Instant::now()));
-        assert_eq!(rate.repairs_for(8, false), 0);
+        assert_eq!(rate.repairs_for(8, t), 0);
+        assert!(rate.on_report(1, &report(100, 0, 0), t));
+        assert_eq!(rate.repairs_for(8, t), 0);
         assert_eq!(rate.silence_deadline(), None);
     }
 
@@ -186,12 +197,12 @@ mod tests {
         let mut rate = Rate::default();
         rate.on_report(1, &report(100, 10, 0), t);
         assert!((rate.loss() - 0.1).abs() < 1e-9);
-        // 8 * 1.25 * 0.1 / 0.9 = 1.11 per generation.
-        let total: usize = (0..90).map(|_| rate.repairs_for(8, false)).sum();
+        // 8 * 1.25 * 0.1 / 0.9 = 1.11 per generation, however fast they come.
+        let total: usize = (0..90).map(|_| rate.repairs_for(8, t)).sum();
         assert!((99..=100).contains(&total), "{total}");
         // Heavy loss is capped at 0.75 repairs per source.
         rate.on_report(2, &report(10_000, 9_000, 0), t);
-        assert_eq!(rate.repairs_for(8, false), 6);
+        assert_eq!(rate.repairs_for(8, t), 6);
         assert!(
             !rate.on_report(2, &report(10, 0, 0), t),
             "a repeated number"
@@ -205,7 +216,7 @@ mod tests {
         rate.on_report(1, &report(100, 10, 0), t);
         rate.on_report(2, &report(0, 0, 10), after(t, 200));
         assert_eq!(rate.loss(), 0.0);
-        assert_eq!(rate.repairs_for(8, false), 0);
+        assert_eq!(rate.repairs_for(8, t), 0);
     }
 
     #[test]
@@ -222,14 +233,17 @@ mod tests {
     }
 
     #[test]
-    fn sparse_generations_get_a_repair_each() {
+    fn slow_traffic_gets_a_repair_for_every_generation() {
+        let t = Instant::now();
         let mut rate = Rate::default();
-        assert_eq!(rate.repairs_for(2, true), 0, "no loss, no repairs");
-        rate.on_report(1, &report(100, 1, 0), Instant::now());
-        assert!((0..100).all(|_| rate.repairs_for(2, true) == 1));
-        // They leave no debt for full ones: 8 * 1.25 * 0.01 / 0.99 = 0.1.
-        let total: usize = (0..100).map(|_| rate.repairs_for(8, false)).sum();
-        assert!((9..=11).contains(&total), "{total}");
+        assert_eq!(rate.repairs_for(2, t), 0, "no loss, no repairs");
+        rate.on_report(1, &report(1000, 10, 0), t);
+        assert!((1..=100).all(|n| rate.repairs_for(2, after(t, 8 * n)) == 1));
+        // Eight generations every 4 ms: one of them, and the average is less.
+        let total: usize = (0..800)
+            .map(|n| rate.repairs_for(8, after(t, 1000 + n / 8 * 4)))
+            .sum();
+        assert!((100..=110).contains(&total), "{total}");
     }
 
     #[test]
@@ -258,11 +272,11 @@ mod tests {
         assert!(!rate.check_silence(after(t, 999)));
         assert!(rate.check_silence(after(t, 1000)));
         assert!(!rate.check_silence(after(t, 1001)));
-        assert_eq!(rate.repairs_for(8, false), 0);
+        assert_eq!(rate.repairs_for(8, t), 0);
         // An empty report does not end the silence, a real one does.
         rate.on_report(2, &report(0, 0, 0), after(t, 1100));
-        assert_eq!(rate.repairs_for(8, false), 0);
+        assert_eq!(rate.repairs_for(8, t), 0);
         rate.on_report(3, &report(100, 30, 0), after(t, 1200));
-        assert!(rate.repairs_for(8, false) > 0);
+        assert!(rate.repairs_for(8, t) > 0);
     }
 }

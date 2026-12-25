@@ -136,9 +136,9 @@ fn a_clean_path_costs_no_repairs() {
 
 #[test]
 fn lost_datagrams_come_back_unchanged() {
-    // At 10 % most generations get a single repair, so those that lost two
+    // Up to 10 % most generations get a single repair, so those that lost two
     // datagrams stay unsolved.
-    for (seed, percent, enough) in [(2, 10, 0.45), (3, 30, 0.75)] {
+    for (seed, percent, enough) in [(10, 3, 0.7), (2, 10, 0.45), (3, 30, 0.75)] {
         let mut pair = Pair::new(seed, ms(5));
         pair.traffic(1000, percent); // the first reports
         let (lost, rebuilt) = pair.traffic(4000, percent);
