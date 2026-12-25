@@ -198,8 +198,11 @@ impl crypto::Session for Session {
             .expect("version 1 is supported")
     }
 
+    /// There is nothing to tell, only a moment to wait for: when the
+    /// client's parameters are known.
     fn handshake_data(&self) -> Option<Box<dyn Any>> {
-        None
+        self.tls.quic_transport_parameters()?;
+        Some(Box::new(()))
     }
 
     fn peer_identity(&self) -> Option<Box<dyn Any>> {
@@ -219,8 +222,9 @@ impl crypto::Session for Session {
     }
 
     fn read_handshake(&mut self, data: &[u8]) -> Result<bool, TransportError> {
+        let known = self.tls.quic_transport_parameters().is_some();
         let Err(error) = self.tls.read_hs_in_space(data, self.space) else {
-            return Ok(false);
+            return Ok(!known && self.tls.quic_transport_parameters().is_some());
         };
         let (code, reason) = match self.tls.alert() {
             Some(alert) => (

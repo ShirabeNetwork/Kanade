@@ -6,11 +6,13 @@
 //! them.
 
 use std::cell::Cell;
+use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use kanade_link::random;
+use kanade_proto::aged::AgedMap;
 use quinn::crypto::{AeadKey, CryptoError, HandshakeTokenKey, HmacKey};
 use quinn::{
     Connecting, ConnectionError, ConnectionId, ConnectionIdGenerator, EndpointConfig, Incoming,
@@ -26,6 +28,10 @@ const TOKEN_LEN: usize = 16;
 /// the answer to.
 const RESET_LEN: usize = 42;
 const MAX_PACKET: u16 = 1472;
+/// Handshakes that are remembered.
+const MAX_HANDSHAKES: usize = 16 * 1024;
+/// What is sent later than this is no answer but a repetition.
+const ANSWER_TIME: Duration = Duration::from_millis(250);
 
 thread_local! {
     /// The connection ID of the connection that is being accepted.
@@ -129,6 +135,53 @@ impl HmacKey for ResetKey {
     fn verify(&self, id: &[u8], token: &[u8]) -> Result<(), CryptoError> {
         let same = fnv1a_128(id).to_le_bytes() == token;
         same.then_some(()).ok_or(CryptoError)
+    }
+}
+
+/// Makes the server patient with clients that fall silent during the
+/// handshake. Envoy repeats one packet; `quinn` goes on until it has sent
+/// three times as much as it got. Clients that are still there repeat
+/// theirs, and with each the count starts again.
+#[derive(Debug)]
+pub struct Handshakes(AgedMap<SocketAddr, Handshake>);
+
+#[derive(Debug)]
+struct Handshake {
+    heard: Instant,
+    repeated: bool,
+}
+
+impl Default for Handshakes {
+    fn default() -> Self {
+        Self(AgedMap::new(MAX_HANDSHAKES))
+    }
+}
+
+/// Whether a datagram starts with a packet of a handshake.
+pub fn is_handshake(datagram: &[u8]) -> bool {
+    datagram.first().is_some_and(|b| b & 0x80 != 0)
+}
+
+impl Handshakes {
+    /// `client` has sent a packet of a handshake.
+    pub fn received(&mut self, now: Instant, client: SocketAddr) {
+        let heard = Handshake {
+            heard: now,
+            repeated: false,
+        };
+        self.0.insert(now, client, heard);
+    }
+
+    /// How many of `count` such datagrams to send to `client`: all, one or
+    /// none.
+    pub fn allowed(&mut self, now: Instant, client: SocketAddr, count: usize) -> usize {
+        match self.0.get_mut(&client) {
+            Some(handshake) if now.duration_since(handshake.heard) > ANSWER_TIME => {
+                let first = !std::mem::replace(&mut handshake.repeated, true);
+                count.min(first.into())
+            }
+            _ => count,
+        }
     }
 }
 
@@ -248,6 +301,24 @@ mod tests {
         NEXT.set(Some(id));
         assert_eq!(ConnectionIds.generate_cid(), id);
         assert_ne!(ConnectionIds.generate_cid(), id);
+    }
+
+    #[test]
+    fn silent_clients_hear_one_repetition() {
+        let mut handshakes = Handshakes::default();
+        let [client, other] = [1, 2].map(|port| SocketAddr::from(([192, 0, 2, 1], port)));
+        let start = Instant::now();
+        let after = |ms| start + Duration::from_millis(ms);
+        handshakes.received(start, client);
+        assert_eq!(handshakes.allowed(after(5), client, 3), 3);
+        assert_eq!(handshakes.allowed(after(6), client, 1), 1);
+        assert_eq!(handshakes.allowed(after(300), client, 2), 1);
+        assert_eq!(handshakes.allowed(after(900), client, 2), 0);
+        assert_eq!(handshakes.allowed(after(900), other, 2), 2);
+        handshakes.received(after(1000), client);
+        assert_eq!(handshakes.allowed(after(1001), client, 2), 2);
+        assert_eq!(handshakes.allowed(after(2000), client, 2), 1);
+        assert_eq!(handshakes.allowed(after(3000), client, 2), 0);
     }
 
     #[test]

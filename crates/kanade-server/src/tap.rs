@@ -15,7 +15,7 @@ use kanade_proto::pairing::Flow;
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
 
-use crate::envoy::endpoint::{self, CID_LEN};
+use crate::envoy::endpoint::{self, CID_LEN, Handshakes, is_handshake};
 
 /// Clients whose current connection ID is remembered.
 const MAX_FLOWS: usize = 16 * 1024;
@@ -32,6 +32,7 @@ pub struct Tap {
     linked: AtomicUsize,
     flows: Mutex<AgedMap<SocketAddr, Flow>>,
     injected: Mutex<Injected>,
+    handshakes: Mutex<Handshakes>,
 }
 
 #[derive(Debug, Default)]
@@ -52,6 +53,7 @@ impl Tap {
             linked: AtomicUsize::new(0),
             flows: Mutex::new(AgedMap::new(MAX_FLOWS)),
             injected: Mutex::default(),
+            handshakes: Mutex::default(),
         }
     }
 
@@ -122,6 +124,9 @@ impl Tap {
     fn observe(&self, client: SocketAddr, received: &[u8], stride: usize) {
         let datagrams = || received.chunks(stride.max(1));
         endpoint::received(datagrams());
+        if datagrams().any(is_handshake) {
+            lock(&self.handshakes).received(Instant::now(), client);
+        }
         if let Some(flow) = datagrams().find_map(|d| Flow::of_packet(d, CID_LEN)) {
             let mut flows = lock(&self.flows);
             if flows.get(&client) != Some(&flow) {
@@ -140,6 +145,22 @@ impl AsyncUdpSocket for Tap {
     }
 
     fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
+        let size = transmit.segment_size.unwrap_or(transmit.contents.len());
+        if is_handshake(transmit.contents) {
+            let count = transmit.contents.len().div_ceil(size);
+            let now = Instant::now();
+            let allowed = lock(&self.handshakes).allowed(now, transmit.destination, count);
+            if allowed == 0 {
+                return Ok(());
+            }
+            if allowed < count {
+                return self.inner.try_send(&Transmit {
+                    contents: &transmit.contents[..size],
+                    segment_size: None,
+                    ..transmit.clone()
+                });
+            }
+        }
         if transmit.segment_size.is_none()
             && let Some(contents) = endpoint::rewrite(transmit.contents)
         {
@@ -150,7 +171,6 @@ impl AsyncUdpSocket for Tap {
         }
         self.inner.try_send(transmit)?;
         if let Some(link) = self.link(transmit.destination) {
-            let size = transmit.segment_size.unwrap_or(transmit.contents.len());
             link.sent(transmit.contents.chunks(size.max(1)));
         }
         Ok(())

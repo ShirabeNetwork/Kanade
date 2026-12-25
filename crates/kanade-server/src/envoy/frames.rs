@@ -211,10 +211,7 @@ impl RequestFrames {
     pub fn end(&self) -> Result<bool, Fault> {
         match self.state {
             State::Lost => Ok(false),
-            _ if self.blocks == 0 => Err(Fault::new(
-                code::FRAME_UNEXPECTED,
-                "151:Received FIN before finishing receiving HTTP headers.",
-            )),
+            _ if self.blocks == 0 => Err(Fault::no_headers()),
             State::Start => Ok(self.start.0.is_empty()),
             State::Data(left) | State::Skip(left) => Ok(left == 0),
             State::Fields(_) => Ok(false),

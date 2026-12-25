@@ -88,6 +88,21 @@ def spy(self, extensions, from_session_ticket=False):
 quic_connection.QuicConnection._parse_transport_parameters = spy
 
 
+class Late:
+    """Sends the second datagram later than the first."""
+
+    def __init__(self, transport):
+        self.transport, self.count = transport, 0
+
+    def __getattr__(self, name):
+        return getattr(self.transport, name)
+
+    def sendto(self, *what):
+        self.count += 1
+        delay = 0.05 if self.count == 2 else 0
+        asyncio.get_running_loop().call_later(delay, self.transport.sendto, *what)
+
+
 class Client(QuicConnectionProtocol):
     """Notes everything the server does. `raw`: opens no streams by itself."""
 
@@ -97,6 +112,9 @@ class Client(QuicConnectionProtocol):
         super().__init__(*arguments, **named)
         self.http, self.seen, self.ended, self.end = None, {}, {}, None
         self.streams, self.closed, self.sizes = {}, asyncio.Event(), []
+
+    def connection_made(self, transport):
+        super().connection_made(Late(transport) if self.late else transport)
 
     def datagram_received(self, data, address):
         self.sizes.append(len(data))
@@ -227,8 +245,14 @@ async def ids(client):
     return origin(quic._peer_cid.cid, quic.original_destination_connection_id)
 
 
-async def with_client(port, work, config=None, raw=False):
-    protocol = type("Client", (Client,), {"raw": raw})
+async def streams(client):
+    answer = await client.ask(request())
+    await asyncio.sleep(0.3)
+    return [answer, len(client.streams)]
+
+
+async def with_client(port, work, config=None, raw=False, late=False):
+    protocol = type("Client", (Client,), {"raw": raw, "late": late})
     issued, tokens = [], []
     try:
         async with asyncio.timeout(10):
@@ -405,6 +429,8 @@ REQUESTS = {
     "headers of 60 KiB": large(60 << 10),
     "headers of 60 KiB and a byte": large((60 << 10) + 1),
     "headers of 90 kB": large(90_000),
+    "headers of 90 kB and no end": (large(90_000), None, False),
+    "headers of 90 kB and a body": (large(90_000), b"a=b"),
     "method with other signs": request("!#$%&'*+.^`|~-"),
     **{f"authority with {c}": request(authority=b"a" + c.encode()) for c in SIGNS},
     **{f"path with {c}": request(path=b"/a" + c.encode()) for c in SIGNS},
@@ -525,6 +551,11 @@ UNIDIRECTIONAL = {
     "control stream is reset": [CONTROL, ("reset", 0, 0x10C)],
     "QPACK encoder stream is reset": [CONTROL, ("uni", b"\2", False), ("reset", 1, 0x10C)],
     "request is reset": [CONTROL, ("bidi", HEADERS, False), ("reset", 1, 0x10C)],
+    "half a request is reset": [CONTROL, ("bidi", HEADERS[:9], False), ("reset", 1, 0x10C)],
+    "half a request, answer not wanted": [CONTROL, ("bidi", HEADERS[:9], False),
+                                          ("stop", 1, 0x10C)],
+    "POST is reset and its answer not wanted": [CONTROL, ("bidi", POST, False),
+                                                ("reset", 1, 0x10C), ("stop", 1, 0x10C)],
     "POST is reset": [CONTROL, ("bidi", POST, False), ("reset", 1, 0x10C)],
     "answer to POST is not wanted": [CONTROL, ("bidi", POST, False), ("stop", 1, 0x10C)],
     "QPACK encoder: the end": [CONTROL, ("uni", b"\2", True)],
@@ -688,7 +719,7 @@ def udp(port, data, seconds=0.6):
 
 
 def unfinished(port):
-    """What the server sends to somebody who starts a handshake and falls silent."""
+    """What the server repeats for somebody who starts a handshake and falls silent."""
     quic = quic_client.QuicConnection(configuration=configuration())
     quic.connect(("127.0.0.1", port), 0.0)
     out, start = [], time.monotonic()
@@ -703,7 +734,7 @@ def unfinished(port):
             except OSError:
                 break
             out.append([round(time.monotonic() - start, 1), size])
-    return out
+    return [packet for packet in out if packet[0] > 0.1]
 
 
 def versions(port, size, in_order=True):
@@ -734,6 +765,8 @@ async def main(port):
     out["packet size"] = await with_client(port, packet_sizes)
     out["framing"] = await with_client(port, framing, raw=True)
     out["tickets"] = await with_client(port, tickets)
+    # The first message of the handshake does not fit into one packet.
+    out["second packet comes late"] = await with_client(port, streams, late=True)
 
     limit = asyncio.Semaphore(24)
 

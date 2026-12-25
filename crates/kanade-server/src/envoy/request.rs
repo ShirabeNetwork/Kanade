@@ -31,6 +31,8 @@ pub enum Refusal {
     Close(Fault),
     /// The stream is reset with this code.
     Reset(u64),
+    /// The stream is reset, but its end is still waited for.
+    TooLarge,
     /// It is answered without looking further.
     Answer(StatusCode),
 }
@@ -55,7 +57,10 @@ struct Pseudo {
 impl Request {
     pub fn new(fields: &[HeaderField]) -> Result<Self, Refusal> {
         let total: usize = fields.iter().map(|f| f.name.len() + f.value.len()).sum();
-        if fields.len() > MAX_FIELDS || total as u64 > MAX_FIELD_SECTION {
+        if total as u64 > MAX_FIELD_SECTION {
+            return Err(Refusal::TooLarge);
+        }
+        if fields.len() > MAX_FIELDS {
             return Err(Refusal::Reset(code::EXCESSIVE_LOAD));
         }
         // Whether every field is valid comes before how they go together.
@@ -333,7 +338,7 @@ mod tests {
             (with(same, &[GET[3]]), Refusal::Reset(0x101)),
             (with(same, &[("a", ""), GET[1]]), Refusal::Reset(0x101)),
             (with(same, &many), Refusal::Reset(0x107)),
-            (with(same, &[("a", &large)]), Refusal::Reset(0x107)),
+            (with(same, &[("a", &large)]), Refusal::TooLarge),
             (
                 with((":method", ""), &[]),
                 Refusal::Answer(StatusCode::BAD_REQUEST),

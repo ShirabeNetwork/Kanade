@@ -168,7 +168,7 @@ impl RecvStream {
         let request = match self.part().await? {
             Some(Part::Fields(block)) => Request::new(&self.decode(&block)?),
             // There is no body before that.
-            _ => Err(Refusal::Reset(code::EXCESSIVE_LOAD)),
+            _ => Err(Refusal::TooLarge),
         };
         match request {
             Ok(request) => {
@@ -179,6 +179,11 @@ impl RecvStream {
             Err(Refusal::Reset(code)) => {
                 send.reset(code);
                 self.stop(code);
+            }
+            Err(Refusal::TooLarge) => {
+                send.reset(code::EXCESSIVE_LOAD);
+                self.drain().await?;
+                return Err(close(&self.quic, Fault::no_headers()));
             }
             Err(Refusal::Answer(status)) => send.answer(status).await?,
         }
@@ -214,11 +219,22 @@ impl RecvStream {
                 () = std::future::ready(()) => None,
             };
         }
-        let ended = matches!(self.peeked, Some(None));
-        if ended && self.missing.is_some_and(|n| n > 0) {
-            return Err(WrongLength.into());
+        let missing = self.missing;
+        match &self.peeked {
+            Some(None) if missing.is_some_and(|n| n > 0) => Err(WrongLength.into()),
+            Some(Some(data)) if missing.is_some_and(|n| n < data.len() as u64) => {
+                Err(WrongLength.into())
+            }
+            peeked => Ok(matches!(peeked, Some(None))),
         }
-        Ok(ended)
+    }
+
+    /// Read to the end, for nobody.
+    pub async fn drain(&mut self) -> Result<()> {
+        let stream = self.stream.as_mut().context("no stream")?;
+        while stream.read_chunk(READ_SIZE, true).await?.is_some() {}
+        self.done = true;
+        Ok(())
     }
 
     /// Tell the client that nobody reads what it sends.

@@ -165,6 +165,7 @@ fn server_config(tls: &Tls, congestion: Congestion) -> Result<quinn::ServerConfi
         .send_window(SEND_WINDOW.into())
         .datagram_send_buffer_size(DATAGRAM_BUFFER)
         .mtu_discovery_config(None)
+        .initial_rtt(envoy::INITIAL_RTT)
         .max_idle_timeout(Some(IdleTimeout::from(VarInt::from_u32(
             envoy::IDLE_TIMEOUT_MS,
         ))))
@@ -182,8 +183,11 @@ fn server_config(tls: &Tls, congestion: Congestion) -> Result<quinn::ServerConfi
 }
 
 async fn connection(shared: Arc<Shared>, incoming: quinn::Incoming) -> Result<()> {
+    let mut connecting = endpoint::accept(incoming)?;
+    // Only then is it known that the client allows streams.
+    timeout(HANDSHAKE_TIMEOUT, connecting.handshake_data()).await??;
     // What the server says first goes out with its part of the handshake.
-    let (quic, handshake) = endpoint::accept(incoming)?
+    let (quic, handshake) = connecting
         .into_0rtt()
         .map_err(|_| anyhow::anyhow!("no connection"))?;
     let flows = Arc::new(Flows::default());
@@ -234,23 +238,22 @@ impl Shared {
         )
     }
 
+    /// One request, and what becomes of its stream if that fails: dropping
+    /// it would look like a normal end.
     async fn stream(
         &self,
         quic: &quinn::Connection,
         flows: &Flows,
-        mut stream: SendStream,
+        mut send: SendStream,
         mut recv: RecvStream,
     ) -> Result<()> {
-        let Some(mut request) = recv.request(&mut stream).await? else {
-            return Ok(());
-        };
-        let failure = match request.method {
-            Method::CONNECT => code::CONNECT_ERROR,
-            _ => code::REQUEST_REJECTED,
-        };
-        let stopped = stream.stopped();
-        let send = &mut stream;
-        let result = async move {
+        let mut is_tunnel = false;
+        let stopped = send.stopped();
+        let result = async {
+            let Some(mut request) = recv.request(&mut send).await? else {
+                return Ok(());
+            };
+            is_tunnel = request.method == Method::CONNECT;
             if request.content_length.is_some() {
                 // Fails if there is no body.
                 recv.has_ended().await?;
@@ -259,22 +262,34 @@ impl Shared {
                 let status = StatusCode::CONTINUE;
                 send.send_head(status, &HeaderMap::new()).await?;
             }
-            self.request(quic, flows, request, send, recv).await
+            self.request(quic, flows, request, &mut send, &mut recv)
+                .await
         };
         let result = tokio::select! {
             result = result => result,
             Some(code) = stopped => {
-                stream.reset(code);
-                anyhow::bail!("the client has cancelled it");
+                send.reset(code);
+                if !is_tunnel {
+                    recv.drain().await?;
+                }
+                anyhow::bail!("the client does not want the answer");
             }
         };
-        if let Err(e) = &result {
-            // Dropping the stream would look like a normal end.
-            stream.reset(if e.is::<WrongLength>() {
-                code::GENERAL_PROTOCOL_ERROR
-            } else {
-                failure
-            });
+        let Err(error) = &result else {
+            return Ok(());
+        };
+        match error.downcast_ref() {
+            Some(quinn::ReadError::Reset(_)) if !is_tunnel => {
+                // Envoy says nothing more about it.
+                let stopped = send.stopped();
+                tokio::select! {
+                    _ = quic.closed() => {}
+                    Some(code) = stopped => send.reset(code),
+                }
+            }
+            _ if error.is::<WrongLength>() => send.reset(code::GENERAL_PROTOCOL_ERROR),
+            _ if is_tunnel => send.reset(code::CONNECT_ERROR),
+            _ => send.reset(code::REQUEST_REJECTED),
         }
         result
     }
@@ -285,7 +300,7 @@ impl Shared {
         flows: &Flows,
         request: Request,
         send: &mut SendStream,
-        recv: RecvStream,
+        recv: &mut RecvStream,
     ) -> Result<()> {
         if request.method != Method::CONNECT {
             let client = quic.remote_address().ip();
@@ -342,7 +357,7 @@ impl Shared {
         target: &Target,
         headers: &HeaderMap,
         send: &mut SendStream,
-        mut recv: RecvStream,
+        recv: &mut RecvStream,
     ) -> Result<()> {
         let tcp = match tunnel::connect(target, self.allow_private).await {
             Ok(tcp) => tcp,
@@ -363,7 +378,7 @@ impl Shared {
             answer.insert(HeaderName::from_static(padding::REPLY_HEADER), chosen);
         }
         send.send_head(StatusCode::OK, &answer).await?;
-        let result = tunnel::run(send, &mut recv, tcp, padded).await;
+        let result = tunnel::run(send, recv, tcp, padded).await;
         if result.is_err() {
             recv.stop(code::CONNECT_ERROR);
         }
@@ -379,7 +394,7 @@ impl Shared {
         target: Option<&Target>,
         headers: &HeaderMap,
         send: &mut SendStream,
-        mut recv: RecvStream,
+        recv: &mut RecvStream,
     ) -> Result<()> {
         udp::check(quic)?;
         let sockets = match target {
@@ -420,7 +435,7 @@ impl Shared {
         }
         let flow = flows.open(send.index(), sockets);
         send.send_head(StatusCode::OK, &answer).await?;
-        flow.run(quic, send, &mut recv, parts).await?;
+        flow.run(quic, send, recv, parts).await?;
         send.finish()
     }
 
@@ -465,7 +480,7 @@ impl Shared {
         user: usize,
         headers: &HeaderMap,
         send: &mut SendStream,
-        mut recv: RecvStream,
+        recv: &mut RecvStream,
     ) -> Result<()> {
         let token = value(headers, pairing::TOKEN_HEADER).and_then(Token::parse);
         let proxy = token.and_then(|token| {
@@ -482,7 +497,7 @@ impl Shared {
         send.send_head(StatusCode::OK, &HeaderMap::new()).await?;
         tracing::debug!("recovery for {client} is up");
         let result = tokio::select! {
-            r = self.read_channel(&link, client, &mut recv) => r,
+            r = self.read_channel(&link, client, recv) => r,
             r = write_channel(&link, send) => r,
             () = until(|| proxy.close_reason().is_some()) => Ok(()),
             () = until(|| proxy.remote_address() != client) => Ok(()),

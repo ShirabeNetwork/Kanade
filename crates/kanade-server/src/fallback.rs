@@ -39,7 +39,7 @@ pub async fn forward(
     client: IpAddr,
     request: Request,
     send: &mut SendStream,
-    mut recv: RecvStream,
+    recv: &mut RecvStream,
 ) -> Result<()> {
     // Aborted when this function returns.
     let mut tasks = JoinSet::new();

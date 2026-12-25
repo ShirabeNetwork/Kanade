@@ -17,7 +17,7 @@
 
 use std::borrow::Cow;
 use std::fmt;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub mod endpoint;
 pub mod frames;
@@ -53,6 +53,9 @@ pub const MAX_UNIDIRECTIONAL_STREAMS: u32 = MAX_STREAMS + 3;
 pub const STREAM_WINDOW: u32 = 16 << 20;
 pub const CONNECTION_WINDOW: u32 = 24 << 20;
 pub const IDLE_TIMEOUT_MS: u32 = 300_000;
+/// What to assume about a new client. What it does not acknowledge is sent
+/// again after three times that.
+pub const INITIAL_RTT: Duration = Duration::from_millis(100);
 
 /// An error that ends the connection, in Envoy's words. The number in front
 /// of the text is the one that its QUIC library has for the error.
@@ -72,6 +75,12 @@ impl Fault {
     pub fn undecodable(id: u64, text: &str) -> Self {
         let reason = format!("126:Error decoding headers on stream {id}: {text}");
         Self::new(code::QPACK_DECOMPRESSION_FAILED, reason)
+    }
+
+    /// The request has ended without headers that could be used.
+    pub fn no_headers() -> Self {
+        let reason = "151:Received FIN before finishing receiving HTTP headers.";
+        Self::new(code::FRAME_UNEXPECTED, reason)
     }
 
     pub fn malformed_trailers() -> Self {
@@ -136,7 +145,6 @@ pub fn date(time: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn dates() {
