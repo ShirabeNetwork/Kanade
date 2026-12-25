@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use bytes::{Buf, Bytes};
 use h3::error::Code;
-use h3::ext::Protocol;
+use h3::ext::Protocol as Extended;
 use http::header::{HeaderMap, HeaderValue, PROXY_AUTHORIZATION};
 use http::{Method, Request, Response, StatusCode};
 use kanade_link::{Link, random};
@@ -257,10 +257,10 @@ impl Shared {
             // What a web server that knows no CONNECT says.
             return fallback::refuse(send, StatusCode::METHOD_NOT_ALLOWED).await;
         };
-        if let Some(protocol) = request.extensions().get::<Protocol>() {
+        if let Some(protocol) = request.extensions().get::<Extended>() {
             let target = datagram::parse_path(request.uri().path());
             return match target {
-                Some(target) if *protocol == Protocol::CONNECT_UDP => {
+                Some(target) if *protocol == Extended::CONNECT_UDP => {
                     self.udp(quic, flows, &target, headers, send, recv).await
                 }
                 _ => fallback::refuse(send, StatusCode::BAD_REQUEST).await,
