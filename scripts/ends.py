@@ -7,6 +7,7 @@ The targets listen on 127.0.0.1 in that namespace. Linux only, needs root.
 
 import ctypes
 import os
+import queue
 import socket
 import struct
 import sys
@@ -15,8 +16,9 @@ import time
 
 PROXY, NAMESPACE = int(sys.argv[1]), sys.argv[2]
 SIZE = 3_000_000
+TIMEOUT = 30
 CLONE_NEWNET = 0x40000000
-heard = {}
+heard = queue.Queue()
 
 
 def target(handler):
@@ -39,7 +41,7 @@ def target(handler):
 
 def tunnel(port):
     s = socket.create_connection(("127.0.0.1", PROXY))
-    s.settimeout(15)
+    s.settimeout(TIMEOUT)
     s.sendall(b"\5\1\0" + b"\5\1\0\1\x7f\0\0\1" + struct.pack("!H", port))
     answer = b""
     while len(answer) < 12:
@@ -63,30 +65,36 @@ def read(s):
     return n, "end"
 
 
+def target_heard():
+    try:
+        return heard.get(timeout=TIMEOUT)
+    except queue.Empty:
+        return 0, "nothing"
+
+
 def target_ends_first():
     def handler(s):
         s.sendall(b"x")
         s.shutdown(socket.SHUT_WR)
-        heard["target"] = read(s)
+        heard.put(read(s))
 
     s = tunnel(target(handler))
     first = read(s)
     s.sendall(bytes(SIZE))
     s.shutdown(socket.SHUT_WR)
-    time.sleep(1)
-    return first, heard.get("target"), (1, "end"), (SIZE, "end")
+    return first, target_heard(), (1, "end"), (SIZE, "end")
 
 
 def client_ends_first():
     def handler(s):
-        heard["target"] = read(s)
+        heard.put(read(s))
         s.sendall(bytes(SIZE))
         s.close()
 
     s = tunnel(target(handler))
     s.sendall(bytes(SIZE))
     s.shutdown(socket.SHUT_WR)
-    return read(s), heard.get("target"), (SIZE, "end"), (SIZE, "end")
+    return read(s), target_heard(), (SIZE, "end"), (SIZE, "end")
 
 
 def target_aborts():
@@ -101,19 +109,17 @@ def target_aborts():
 
 def client_aborts():
     def handler(s):
-        heard["target"] = read(s)
+        heard.put(read(s))
 
     s = tunnel(target(handler))
     s.sendall(b"half of it")
     time.sleep(0.3)
     abort(s)
-    time.sleep(1)
-    return heard.get("target", (0, None))[1], None, "ConnectionResetError", None
+    return target_heard()[1], None, "ConnectionResetError", None
 
 
 wrong = 0
 for case in (target_ends_first, client_ends_first, target_aborts, client_aborts):
-    heard.clear()
     client, there, *want = case()
     if [client, there] != want:
         wrong += 1
