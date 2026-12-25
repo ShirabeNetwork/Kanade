@@ -64,6 +64,8 @@ kanade-client --config client.toml --from-uri
 kanade-client --from-uri --print-config < link.txt
 ```
 
+With the 0.3.0 CLI, `server.ca` and `server.ip` remain local to the configured endpoint. If either is set, a link with a different name or port is rejected. Use a separate config to change hosts. Relative library and CA paths are resolved against the config directory.
+
 When using `--from-uri`, `[server]` and `[transport]` may be omitted from `client.toml`, leaving only `[cronet]` and listener sections (`[[socks5]]` / `[[forward]]` / `[[forward_udp]]`).
 
 ## 2. `kanade://` URI Specification

@@ -1,30 +1,32 @@
 # Two Envoy services on TCP and UDP 443
 
-Use these instructions on Linux with a Kanade build that supports `front`. The examples were tested with stock Envoy 1.40.2. Use the two YAML files, server and verifier from the same package or checkout. No Envoy extension or client protocol change is required.
+Use these instructions on Linux with Kanade 0.3.0 or later. The examples were tested with stock Envoy 1.40.2. Use the two YAML files, server and verifier from the same package or checkout. No Envoy extension or client protocol change is required.
 
 | Public socket | Process and configuration | Upstream |
 | --- | --- | --- |
 | TCP 443 | Envoy, `envoy-front-tcp.yaml` | HTTP/1.1 and HTTP/2 website via `127.0.0.1:8081` |
-| UDP 443 | Envoy, `envoy-front.yaml` | HTTP/3 website via the same origin. Authenticated tunnels go to Kanade on `127.0.0.1:8443`, using HTTP/2 for TCP and HTTP/3 for UDP. |
+| UDP 443 | Envoy, `envoy-front.yaml` | HTTP/3 website via the same origin. Kanade takes TCP tunnels and recovery requests over HTTP/2 on `/run/kanade/backend.sock`, and UDP flows over HTTP/3 on `127.0.0.1:8443`. |
 
 Linux gives TCP and UDP separate sockets. Each service binds its own socket directly. The HTTP/3 service enables the process-wide upstream half-close setting for tunnels. Keeping the TCP website in its own process isolates restarts and keeps the default behavior there. It does not fix a fault inside Envoy. Use [`--disable-hot-restart`](https://www.envoyproxy.io/docs/envoy/latest/operations/cli) for both services.
 
 ## 1. Prepare the host
 
-Check existing listeners with `sudo ss -lntup`. Reserve 443 on both transports, 8443 on loopback TCP and UDP, and a working HTTP/1.1 website on loopback TCP 8081. Allow only the public listeners through the firewall. The examples listen on IPv4. Check DNS and firewall rules before publishing an IPv6 address.
+Check existing listeners with `sudo ss -lntup`. Reserve 443 on both transports, UDP 8443 on loopback, and a working HTTP/1.1 website on loopback TCP 8081. Allow only the public listeners through the firewall. The examples listen on IPv4. Check DNS and firewall rules before publishing an IPv6 address.
 
-If 443 is busy, test directly on an unused port such as 25443. Change the **listener** port in each YAML, the TCP response's `Alt-Svc` to `h3=":25443"; ma=86400`, TOML `front.port`, the client's server port, and the verification command's `--tcp-port`. Leave the two backend ports alone. A directly bound high port avoids introducing a port forward into a measurement.
+If 443 is busy, test directly on an unused port such as 25443. Change the **listener** port in each YAML, the TCP response's `Alt-Svc` to `h3=":25443"; ma=86400`, TOML `front.port`, the client's server port, and the verification command's `--tcp-port`. Keep the private socket path and loopback UDP port unchanged. A directly bound high port avoids introducing a port forward into a measurement.
 
 Use three non-login service accounts with matching primary groups, `kanade`, `envoy-tcp` and `envoy-h3`. Give the latter two membership in an `envoy-front` group for the Envoy executable. Give all three a separate `kanade-tls` group for certificate access. A Debian example for a fresh host follows. Reuse existing accounts only after checking their access.
 
 ```sh
 sudo groupadd --system envoy-front
 sudo groupadd --system kanade-tls
+sudo groupadd --system kanade-h2
 for user in kanade envoy-tcp envoy-h3; do
   sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "$user"
   sudo usermod -aG kanade-tls "$user"
 done
 for user in envoy-tcp envoy-h3; do sudo usermod -aG envoy-front "$user"; done
+sudo usermod -aG kanade-h2 envoy-h3
 sudo install -d -o root -g root -m 0755 /opt/kanade/bin /etc/kanade
 sudo install -d -o root -g kanade-tls -m 0750 /etc/kanade/tls
 sudo install -o root -g envoy-front -m 0750 ./envoy /opt/kanade/bin/envoy
@@ -58,11 +60,14 @@ Keep `prefer_gro: false`. Check `ethtool -k <interface>` and the backend log for
 
 ## 3. Configure the services
 
-Make a private working copy of the examples. Install each finished config as 0600, readable by its service account. Keep backups private. Use a unique random password and a username without a colon. An example `/etc/kanade/server.toml` follows. Put both top-level settings above the first table and remove the entire `[fallback]` table.
+Make a private working copy of the examples. Install each finished config as 0600, readable by its service account. Keep backups private. Use a unique random password and a username without a colon. An example `/etc/kanade/server.toml` follows. Keep all top-level settings above the first table and remove the entire `[fallback]` table.
 
 ```toml
 listen = "127.0.0.1:8443"
-front = { port = 443 }
+front = { port = 443, socket = "/run/kanade/backend.sock", recovery = false }
+max_tunnels = 8192
+max_tunnels_per_user = 2048
+deny_targets = []
 allow_private_targets = false
 
 [tls]
@@ -75,9 +80,30 @@ password = "REPLACE_WITH_A_RANDOM_PASSWORD"
 ```
 
 - In both YAML files, set the absolute certificate and key paths above and the same website address. Install the TCP file as `/etc/kanade/envoy-front-tcp.yaml` for `envoy-tcp`.
-- In `envoy-front.yaml`, set the upstream `sni` to the server's certificate name and `trusted_ca` to the appropriate CA bundle. Replace **both** example Basic values with `Basic ` followed by the single-line Base64 encoding of the user's UTF-8 `name:password`. Copy the pair of routes for each additional user, before the final website route. Use a private editor or secret manager. Base64 is reversible. Keep passwords, links and rendered YAML out of argv, logs and version control. Install this file as `/etc/kanade/envoy-front.yaml` for `envoy-h3`.
+- Render the HTTP/3 file from the same user list. Use the certificate DNS name as the argument. Each user gets both tunnel routes, and both credentials are reversible Base64. Use a private staging directory. Never commit or log the result.
 - Keep the website [header removals](https://www.envoyproxy.io/docs/envoy/latest/api-v3/config/route/v3/route_components.proto) on the website route only. They strip `Proxy-Authorization` and `X-Kanade-Peer` while allowing the site's own `Authorization`. Both examples enable [`proxy_100_continue`](https://www.envoyproxy.io/docs/envoy/latest/api-v3/extensions/filters/network/http_connection_manager/v3/http_connection_manager.proto). The origin must handle `Expect: 100-continue`. Test uploads and 103 Early Hints with the actual origin.
-- Ordinary web requests reach the site without Kanade credentials. An unauthorized CONNECT may be rejected by Envoy. It need not return the home page.
+- Match the tunnel limits to your file descriptor budget. Include public IPs translated back to this host by NAT in `deny_targets`. Cloud firewall rules remain necessary.
+
+The generated configuration uses the shipped website address `127.0.0.1:8081` and the Debian CA bundle. Adjust these in the staged copy if needed. The upstream SNI must match a DNS SAN on the backend certificate. Run this in a private shell, replacing the DNS name. Keep the old file for rollback. The staging example assumes the default website and CA locations.
+
+```sh
+(
+  set -eu
+  umask 077
+  staged=$(mktemp)
+  trap 'rm -f "$staged"' EXIT
+  sudo -u kanade /opt/kanade/bin/kanade-server --config /etc/kanade/server.toml \
+    --render-envoy proxy.example.org >"$staged"
+  # Review the website and CA paths privately before installing.
+  sudo install -o envoy-h3 -g envoy-h3 -m 0600 "$staged" /etc/kanade/envoy-front.next.yaml
+  sudo -u envoy-h3 /opt/kanade/bin/envoy --disable-hot-restart --mode validate -c /etc/kanade/envoy-front.next.yaml
+  sudo mv /etc/kanade/envoy-front.next.yaml /etc/kanade/envoy-front.yaml
+)
+```
+
+**Migration from 0.2.0.** Existing `front = { port = 443 }` keeps loopback TCP for H2 and attempts recovery when privileged. To isolate H2, change the backend configuration, unit permissions and generated HTTP/3 YAML together. Never deploy the unrendered template with its sample credentials. Normal website requests reach the origin. Both listeners deny unmatched CONNECT requests. Keep HTTP/2 website upgrades disabled and QUIC early data disabled.
+
+**Limitations.** The private Unix socket authorizes access to H2 through filesystem permissions. UDP still uses authenticated HTTP/3 over loopback. Keep the host and service accounts trusted. Stock [Envoy 1.40.2](https://github.com/envoyproxy/envoy/blob/v1.40.2/api/envoy/config/listener/v3/quic_config.proto) has no `stateless_reset_token_key` listener field. The public connection availability risk remains. An extra YAML field cannot fix it.
 
 ## 4. Validate and start
 
@@ -96,19 +122,24 @@ After=network.target
 
 [Service]
 User=kanade
+Group=kanade-h2
+SupplementaryGroups=kanade kanade-tls
+RuntimeDirectory=kanade
+RuntimeDirectoryMode=0750
+UMask=0077
 WorkingDirectory=/etc/kanade
 ExecStart=/opt/kanade/bin/kanade-server --config /etc/kanade/server.toml
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=3
 LimitNOFILE=65536
-CapabilityBoundingSet=CAP_NET_RAW
+CapabilityBoundingSet=
 
 [Install]
 WantedBy=multi-user.target
 ```
 
-The bounding set only limits what can be granted. For a backend that never uses recovery, clear it with `CapabilityBoundingSet=`. Create `/etc/systemd/system/kanade-envoy@.service` as follows.
+For IPv4 recovery, set `front.recovery = true` in the existing front table, set `CapabilityBoundingSet=CAP_NET_RAW` in this unit and grant the file capability described above. Otherwise leave the bounding set empty and keep the backend executable free of capabilities. Only the HTTP/3 service should share `kanade-h2` with this backend. Keep the TLS group separate. Systemd creates and removes the private runtime directory. The server refuses to overwrite an existing socket or file. If starting by hand, check for a live owner before removing any stale socket. Create `/etc/systemd/system/kanade-envoy@.service` as follows.
 
 ```ini
 [Unit]
@@ -137,6 +168,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now kanade.service
 sudo systemctl enable --now kanade-envoy@tcp.service kanade-envoy@h3.service
 sudo ss -lntup
+sudo ss -lx | grep /run/kanade/backend.sock
 ```
 
 ## 5. Verify, renew and roll back
@@ -153,4 +185,4 @@ Check the final status, expected content, TCP certificate and Alt-Svc. The verif
 
 In staging, stop the TCP unit and verify HTTP/3 and existing tunnels, restart TCP, then stop HTTP/3 and verify HTTP/1.1 and HTTP/2. Restore both units. A restart of the HTTP/3 unit interrupts tunnels. Check each unit's journal and restart count separately.
 
-After certificate renewal, validate, reload `kanade.service` for TLS, then restart both Envoy instances individually. For login changes update both private files and restart the backend and HTTP/3 service in a maintenance window. On failure, stop the affected units, restore the previous matching binaries, configs and certificates, reapply necessary capabilities, validate and retest. To revoke a file capability use `sudo setcap -r /opt/kanade/bin/envoy` or the corresponding backend path and restart the affected processes.
+After certificate renewal, validate, reload `kanade.service` for TLS, then restart both Envoy instances individually. For login changes edit `server.toml`, regenerate and validate the private HTTP/3 file, then restart the backend and HTTP/3 service in a maintenance window. The static route table does not support live credential changes. On failure, stop the affected units, restore the previous matching binaries, configs and certificates, reapply necessary capabilities, validate and retest. To revoke a file capability use `sudo setcap -r /opt/kanade/bin/envoy` or the corresponding backend path and restart the affected processes.

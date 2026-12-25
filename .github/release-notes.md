@@ -1,22 +1,27 @@
-## Required server upgrade
+## Kanade 0.3.0
 
-**Do not rely on the 0.1.0 server architecture for protection against active probing. Upgrade every server to 0.2.0 or later.** A working fallback page on the old server did not prevent its public HTTP/3 behavior from identifying it. Updating only the client leaves the old server exposed.
+**Server operators should review the [Linux migration guide](https://github.com/ShirabeNetwork/Kanade/blob/v0.3.0/skills/kanade/references/dual-envoy.md) before switching services.** Upgrade every 0.1.0 server. Its website fallback cannot be relied on for protection against active probing. A client upgrade alone leaves the old server in place.
 
-This release completely reworks website fallback and how the server handles unauthenticated traffic. Existing 0.1.0 clients and `kanade://` links continue to work at the same address and port. The client still uses HTTP/3.
+### Server
 
-### Recommended on Linux — put Envoy in front
+- The Linux example puts two stock Envoy services on the public ports. The website service handles TCP. The HTTP/3 service handles UDP and sends authenticated TCP tunnels over a private Unix socket. UDP flows still use HTTP/3 on loopback. Existing 0.2.0 configurations retain their loopback TCP listener until you set `front.socket`.
+- Create the runtime directory and shared group as documented. Run `kanade-server --config server.toml --render-envoy DOMAIN` with stdout redirected to a private file. The output contains credentials. Review the origin, CA and certificate paths, then validate both services before restarting.
+- The example disables privileged recovery. To use IPv4 packet repair, enable `front.recovery` and grant the backend `CAP_NET_RAW`. The client continues to work without repair.
+- Set global and per-user tunnel limits and deny specific target IPs, including addresses translated to the host by a gateway. The public listener uses Envoy’s default QPACK settings, rejects TLS early data and denies unmatched CONNECT requests.
 
-Use [two independent stock Envoy services](https://github.com/ShirabeNetwork/Kanade/blob/v0.2.0/skills/kanade/references/dual-envoy.md). One handles TCP 443 (HTTP/1.1 and HTTP/2), the other UDP 443 (HTTP/3). Both serve the same website. Only authenticated tunnels reach the loopback Kanade backend. This limits what an unauthenticated visitor can observe about Kanade. No topology guarantees resistance to every probe or traffic analysis.
+### Client
 
-1. Back up your private configuration. Use the bundled `envoy-front-tcp.yaml` and `envoy-front.yaml` with the same site and certificate. Replace both login entries for each user in the HTTP/3 file.
-2. Set `listen = "127.0.0.1:8443"` and `front = { port = 443 }` before any TOML table. Remove `[fallback]`. **Installing the binary alone does not switch the topology.**
-3. Check the configuration with `kanade-server --config server.toml --check`. The archive includes `dual-envoy.md` and `verify-deployment.py` for the libcap setup, independent services, and checks across all three HTTP versions.
+- Both modes now use B2ON on the main connection. The experimental `recovery` mode adds a repair connection. The wire protocol and link syntax are unchanged.
+- Config-relative library loading uses absolute paths. A share link preserves local CA and IP settings for the same endpoint. Changing the host or port with either override configured requires a separate config.
+- Datagram completions release only the matching accepted buffer. The client checks batch lengths, limits relay allocation and removes sampling bias from initial TCP padding.
 
-If Kanade keeps public UDP 443, follow the [side-by-side migration instructions](https://github.com/ShirabeNetwork/Kanade/blob/v0.2.0/docs/manual.md#envoy-next-to-the-server). Use a loopback IP and port such as `127.0.0.1:8080` for `fallback.upstream`. Hostnames and public IPs are rejected. A private mesh requires `fallback.allow_private = true`. This layout still exposes Kanade's QUIC implementation.
+### Remaining limitations
+
+Stock Envoy 1.40.2 still has a public stateless reset token limitation affecting availability. No new YAML option addresses it. Traffic timing and UDP lengths remain observable. IPv6 clients can use tunnels without packet repair. See the [security notes](https://github.com/ShirabeNetwork/Kanade/blob/v0.3.0/docs/manual.md#what-strangers-see).
 
 ## Downloads
 
-`kanade-client` and `kanade-server`, ready to run. The [technical manual](https://github.com/ShirabeNetwork/Kanade/blob/v0.2.0/docs/manual.md) explains how to set them up.
+`kanade-client` and `kanade-server`, ready to run. The [technical manual](https://github.com/ShirabeNetwork/Kanade/blob/v0.3.0/docs/manual.md) explains how to set them up.
 
 | | Linux x64, arm64 | macOS arm64, x64 | Windows x64 |
 |---|:---:|:---:|:---:|
@@ -31,4 +36,4 @@ If Kanade keeps public UDP 443, follow the [side-by-side migration instructions]
 
 Check a download with `sha256sum --check --ignore-missing SHA256SUMS`, or see that this repository's workflow built it: `gh attestation verify <file> --repo ShirabeNetwork/Kanade`.
 
-kanade is source-available under [AGPL-3.0 + No Capture](https://github.com/ShirabeNetwork/Kanade/blob/v0.2.0/LICENSE), not OSI-approved open source. Every archive has its terms, and in `licenses/` those of everything that is linked into the program.
+kanade is source-available under [AGPL-3.0 + No Capture](https://github.com/ShirabeNetwork/Kanade/blob/v0.3.0/LICENSE), not OSI-approved open source. Every archive has its terms, and in `licenses/` those of everything that is linked into the program.

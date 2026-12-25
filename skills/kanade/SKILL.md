@@ -58,7 +58,7 @@ cargo build --release
 
 Identify the installed server version and who owns TCP and UDP before making changes. Use examples from the same build. Check `kanade-server --config /etc/kanade/server.toml --check` and validate each Envoy file before restarting. Keep existing services on occupied ports running until a planned cutover.
 
-- **Envoy owns both ports on Linux.** Follow [dual Envoy with libcap](references/dual-envoy.md). Run `envoy-front-tcp.yaml` for the TCP website and `envoy-front.yaml` for HTTP/3 in separate processes with `--disable-hot-restart`. Keep the half-close flag and logins in the HTTP/3 process only. Set `listen = "127.0.0.1:8443"` and `front = { port = 443 }` before any TOML table. Delete `[fallback]`. Update both login routes per user, SNI, CA, certificate paths and website. Only the two Envoys need privileged port binding. Optional IPv4 recovery requires the backend to have `CAP_NET_RAW` and share the HTTP/3 network namespace.
+- **Envoy owns both ports on Linux.** Follow [dual Envoy with libcap](references/dual-envoy.md). Run separate TCP website and HTTP/3 services. With 0.3.0, use the example’s private `front.socket` and `kanade-h2` group, loopback UDP, and no `[fallback]`. Generate private YAML from `server.toml` with `--render-envoy DOMAIN` under `umask 077`. Review SNI, CA, certificate paths and origin. Validate both services. Do not copy the template’s example credentials. Confirm the socket is 0660, its service directory 0750, and the cleartext TCP backend closed. Enable `front.recovery` and `CAP_NET_RAW` together only for IPv4 repair in the same network namespace. Set `deny_targets` for translated host addresses and size `max_tunnels` and `max_tunnels_per_user` to the service budget.
 - **Kanade owns UDP.** Follow [side-by-side Envoy](references/envoy-deployment.md). Use `envoy.yaml` for TCP 443 and the loopback HTTP/1.1 endpoint on 8080, remove `front`, and set `fallback.upstream` to that endpoint. Only this layout needs the fallback endpoint.
 
 After deployment, run the verifier from this skill directory against a known page. Use Python 3.11+ for general TOML syntax. The earlier-Python reader supports the sample tables and inline `front`.
@@ -83,7 +83,7 @@ Full config examples & URI rules in [references/client-and-uri.md](references/cl
 | `loss` | Behavior | Recommendation |
 |---|---|---|
 | `"b2on"` (default) | Chromium BBRv2 with loss-tolerant `B2ON` connection option; zero extra traffic | **Default for almost all users** (best throughput & stability) |
-| `"recovery"` | Second HTTP/3 channel rebuilds lost packets with random linear codes | **Experimental** — useful for lossy voice/gaming; slows bulk uploads |
+| `"recovery"` | The 0.3.0 CLI keeps B2ON on the main connection and adds a repair channel | Experimental. Measure upload throughput and verify actual repairs. |
 
 ### Running `kanade-client`
 

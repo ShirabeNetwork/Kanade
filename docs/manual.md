@@ -35,10 +35,10 @@ The first bytes of a tunnel are padded, because the sizes of a TLS handshake ins
 
 ### Loss
 
-A QUIC client in the style of a browser uploads slowly when packets get lost for reasons other than congestion. kanade has two answers and always uses exactly one:
+A QUIC client in the style of a browser uploads slowly when packets get lost for reasons other than congestion. The 0.3.0 client offers two modes. Both request B2ON on the main connection.
 
 - **`b2on`** (default). The client asks its own QUIC stack for the `B2ON` connection option: BBRv2, which does not take every loss for congestion. Nothing about it is visible to the server or needs its support, and it adds no traffic.
-- **`recovery`**. Each side describes the packets it sends to the other over a second HTTP/3 connection. When packets are reported lost, the sender adds repairs, and the receiver rebuilds the missing packets and hands them to its QUIC stack as if they had arrived. The proxy connection is untouched: if the second connection fails, tunnels continue without it. In this mode the client does not ask for `B2ON`.
+- **`recovery`**. Each side describes the packets it sends to the other over a second HTTP/3 connection. When packets are reported lost, the sender adds repairs, and the receiver rebuilds the missing packets and hands them to its QUIC stack as if they had arrived. The proxy connection is untouched: if the second connection fails, tunnels continue without it. The separate repair connection keeps Chromium’s default congestion control. Older clients through 0.2.0 did not request `B2ON` in this mode.
 
 **Use `b2on` unless you want to experiment**, or mainly play or talk on a network that loses packets. [Section 7](#7-measurements) shows why.
 
@@ -48,7 +48,7 @@ Downloads depend on the server's congestion control, whatever the client chooses
 
 UDP is carried by HTTP/3 requests too, but the packets travel in QUIC datagrams next to the streams. QUIC neither sends a lost datagram again nor puts datagrams in order, and neither does kanade: a packet is handed over the moment it arrives, and no packet waits for another. In a stream, every packet behind a lost one would.
 
-- *Loss.* With `b2on`, UDP loses what the network loses; congestion control only decides when packets leave. With `recovery`, most lost packets are rebuilt a few milliseconds later, but anything above a few Mbit/s is slowed down as uploads are.
+- *Loss.* With `b2on`, UDP loses what the network loses; congestion control only decides when packets leave. With `recovery`, some lost packets can be rebuilt later at the cost of extra upstream and downstream traffic.
 - *Size.* Chromium's QUIC packets have 1250 bytes and stay like that, so 1210 bytes of UDP payload fit into one, or 1190 if the server's address is IPv6. The server's packets have [1200 bytes](#what-strangers-see), enough for 1160, unless one of its users has connected from the same address within a day: then the server finds out what the network can carry, often enough for 1400. In [bound flows](#bound-flows) it is 7 bytes less, or 19 for targets with an IPv6 address. A larger packet is cut into parts, at most four, and put together at the other end. Up to 4600 bytes always work; a little more does as long as the server's own packets are not at QUIC's minimum of 1200 bytes. Still larger ones are dropped. Only that packet waits for its parts, half a second at most; if one of them is lost, the packet is. So cut packets get lost about twice as often.
 - *Congestion.* When the connection cannot keep up, packets are dropped after about one round trip, not queued. A new connection sends slowly at first, so a sudden burst of some 40 kB right at the start loses packets.
 
@@ -85,8 +85,12 @@ kanade-server --config server.toml --link proxy.example.org   # print links for 
 
 | Key | Default | Meaning |
 |---|---|---|
-| `listen` | `"[::]:443"` | UDP address. `[::]` includes IPv4. With `front`, a loopback address, for UDP and TCP. |
+| `listen` | `"[::]:443"` | UDP address. `[::]` includes IPv4. With `front`, use loopback. TCP shares the port only when `front.socket` is absent. |
 | `front.port` | none | UDP port of an [Envoy in front of the server](#envoy-in-front-of-the-server). Linux only. |
+| `front.socket` | absent | Absolute Linux Unix socket path for HTTP/2. Replaces the loopback TCP listener. See the [service permissions](../skills/kanade/references/dual-envoy.md). |
+| `front.recovery` | `true` for compatibility | Try IPv4 packet recovery when permitted. The new example explicitly disables it. |
+| `max_tunnels`, `max_tunnels_per_user` | unset | Optional simultaneous authenticated CONNECT limits (1–65535), across HTTP/2 and HTTP/3. Each TCP tunnel, UDP flow and open repair request counts once. Excess requests receive 429. |
+| `deny_targets` | `[]` | IPv4 or IPv6 addresses refused even with private access enabled, including resolved addresses and bound UDP destinations. IPv4-mapped addresses match their IPv4 equivalents. |
 | `congestion` | `"bbr"` | Congestion control for what the server sends: `"bbr"` or `"cubic"`. |
 | `allow_private_targets` | `false` | Let users reach loopback, private and reserved addresses, and every address of the server itself. The check applies to resolved addresses. |
 | `tls.certificate`, `tls.key` | required | PEM files, relative to the configuration file. |
@@ -102,7 +106,7 @@ Unknown keys are errors. `RUST_LOG=debug` shows why individual requests fail; it
 
 **UDP.** Every flow has sockets of its own. A flow for one target receives nothing from anybody else. A [bound flow](#bound-flows) has a port for IPv4 and one for IPv6, through which the client reaches all targets and anybody reaches the client; `allow_private_targets` is checked for every packet it sends. A flow ends with its request or after three minutes without a packet. Raise the limit on open files (`LimitNOFILE` in systemd) for many users.
 
-**The server's own addresses.** Connections from a machine to itself usually pass its firewall, so users could reach services that are closed to the internet. Without `allow_private_targets` the server refuses its machine's public addresses too, and with them a website on the same machine. Only [bound flows](#bound-flows) reach each other there. It cannot know addresses that only something in front of it has: a router that translates addresses, or the host of its container. Close such services there.
+**The server's own addresses.** Connections from a machine to itself usually pass its firewall, so users could reach services that are closed to the internet. Without `allow_private_targets` the server refuses its machine's public addresses too, and with them a website on the same machine. Only [bound flows](#bound-flows) reach each other there. It cannot know addresses that only something in front of it has: a router that translates addresses, or the host of its container. Include these addresses in `deny_targets`, for example `deny_targets = ["192.0.2.9"]`, and keep the gateway firewall in place. Update the list and restart the backend whenever the mapping changes.
 
 **Privileges.** Port 443 needs root or `CAP_NET_BIND_SERVICE`; prefer the capability. Nothing else does, except `recovery` behind an [Envoy in front](#envoy-in-front-of-the-server), which needs `CAP_NET_RAW`. In a systemd unit the first is `AmbientCapabilities=CAP_NET_BIND_SERVICE`, without systemd `setcap cap_net_bind_service=+ep kanade-server` after every update (`setcap` is in Debian's `libcap2-bin`).
 
@@ -139,13 +143,14 @@ See the [Linux deployment guide](../skills/kanade/references/dual-envoy.md) for 
 
 ```text
 TCP 443 ──► Envoy (TCP) ──► website, 127.0.0.1:8081
-UDP 443 ──► Envoy (H3) ─┬► website                        everybody else
-                        └► kanade-server, 127.0.0.1:8443  CONNECT with a login
+UDP 443 ──► Envoy (H3) ─┬► website
+                        ├► Kanade Unix socket (authenticated CONNECT)
+                        └► Kanade UDP 127.0.0.1:8443 (authenticated CONNECT-UDP)
 ```
 
 Run two independent services. [`envoy-front-tcp.yaml`](../examples/envoy-front-tcp.yaml) serves HTTP/1.1 and HTTP/2. [`envoy-front.yaml`](../examples/envoy-front.yaml) serves HTTP/3 and passes authenticated tunnels to kanade-server. The HTTP/3 process needs the process-wide `allow_multiplexed_upstream_half_close` setting so a target can finish sending while the client continues to upload. Separate processes keep the TCP website on the default settings and let either listener restart independently. Both serve the website directly.
 
-Use the same certificate and website address in both files. Change the server name and both login entries for each user in the HTTP/3 file. Keep that file private. If you used the combined example, copy your settings into both new files before replacing the old service. The new `envoy-front.yaml` listens only on UDP.
+Use the same certificate and website address in both services. The HTTP/3 listener uses Envoy’s default QPACK settings and rejects TLS early data. The TCP service only serves the website. Both configurations reject unmatched CONNECT requests before the website route. A protocol error can be rejected earlier by the codec.
 
 Both website routes remove `Proxy-Authorization` and `X-Kanade-Peer` and preserve the site's `Authorization`. Both examples forward interim responses such as 103 Early Hints. With `proxy_100_continue` enabled, the website must handle `Expect: 100-continue` itself.
 
@@ -156,16 +161,18 @@ envoy --disable-hot-restart -c envoy-front-tcp.yaml
 envoy --disable-hot-restart -c envoy-front.yaml
 ```
 
-Set these two values in `server.toml` and remove the entire `[fallback]` section.
+Use the Linux `server.toml` example and remove any old `[fallback]` section. For the private socket, create the runtime directory through systemd as in the deployment guide.
 
 ```toml
 listen = "127.0.0.1:8443"
-front = { port = 443 }
+front = { port = 443, socket = "/run/kanade/backend.sock", recovery = false }
 ```
+
+Generate the secret HTTP/3 file from the user list with `kanade-server --config server.toml --render-envoy proxy.example.org`. Redirect it to a new private file under `umask 077`. The renderer uses the configured backend addresses, credentials and certificate paths. Set the website and CA bundle before installation. It leaves the TCP website configuration alone. See the [deployment guide](../skills/kanade/references/dual-envoy.md) for the install procedure.
 
 The server keeps its certificate, since Envoy passes UDP on over HTTP/3. After a renewal, send it `SIGHUP` and restart both Envoy services. If you change the public UDP port, update the UDP listener, `front.port` and the `Alt-Svc` header in the TCP configuration together.
 
-Clients notice nothing: their configuration and their links stay the same.
+Existing clients and links keep the public address and port.
 
 **Which one?** Strangers talk to Envoy itself here, so how it retransmits, paces and closes is Envoy's too, and the server has [nothing to imitate](#what-strangers-see). In return,
 
@@ -173,11 +180,11 @@ Clients notice nothing: their configuration and their links stay the same.
 - Envoy's congestion control decides about downloads, not `congestion`;
 - it takes [more work](#envoy-in-front) for the same traffic.
 
-**How it works.** Envoy passes TCP tunnels on over HTTP/2 without TLS and UDP over HTTP/3, both on the loopback interface. The packets between Envoy and a client are 1200 bytes long, so UDP packets above 1160 bytes are [cut](#udp). Envoy only carries the parts; the server cuts and joins them, and none waits for another.
+**How it works.** Envoy uses HTTP/2 over the private Unix socket for TCP tunnels and repair channels. Omitting `front.socket` retains the older cleartext loopback TCP listener and requires a host where all local processes are trusted. The separate loopback HTTP/3 endpoint accepts CONNECT-UDP only and still authenticates requests. The packets between Envoy and a client are 1200 bytes long, so UDP packets above 1160 bytes are [cut](#udp). Envoy only carries the parts; the server cuts and joins them, and none waits for another.
 
 **`recovery`** needs to see and add packets of a connection that ends in Envoy. The server reads them with a packet socket and adds rebuilt ones with a raw socket. For this,
 
-- the server needs `CAP_NET_RAW`. Without it, it says so once and works, and clients that ask for `recovery` go on without;
+- set `front.recovery = true` in the existing front table and grant `CAP_NET_RAW` to the backend. With either missing the main tunnel continues without repair;
 - both programs have to be in the same network namespace, so not in containers with addresses of their own;
 - the client has to connect over IPv4. Over IPv6 it goes on without `recovery`;
 - packets must not be handed over in batches. The example switches that off for packets that arrive. For those that leave, `ethtool -k <interface>` must not show `tx-udp-segmentation: on`; `ethtool -K <interface> tx-udp-segmentation off` changes it. The server's log has a warning when it sees a batch.
@@ -188,7 +195,7 @@ This section is about a server that has UDP 443 itself. With [Envoy in front](#e
 
 Somebody who suspects a proxy can ask it questions that no browser asks, such as malformed requests and packets of connections that never existed. Every HTTP/3 implementation reacts in its own way, and one that no web server uses stands out.
 
-To everybody who is not a user, this server looks like Envoy 1.40.2 in front of the fallback website. Envoy is widely used, and it is one of few servers that can have extended CONNECT and HTTP datagrams switched on, which this server has to announce for UDP. The resemblance covers:
+This section describes the standalone listener only. It approximates Envoy 1.40.2 in front of the fallback website. Envoy is widely used, and it is one of few servers that can have extended CONNECT and HTTP datagrams switched on, which this server has to announce for UDP. The resemblance covers:
 
 - the handshake: transport parameters, session tickets, address tokens and the errors of a failed one;
 - connection IDs, stateless resets and version negotiation;
@@ -216,7 +223,7 @@ It does not compare how fast answers come, or how the servers react to loss and 
 
 The Envoy it is compared with has this configuration, apart from certificate and route: `allow_extended_connect`, `disable_qpack`, `max_concurrent_streams: 512`, `server_header_transformation: PASS_THROUGH`, `suppress_envoy_headers`, `enable_early_data: false`, and a route `timeout` of `0s`. None of Envoy's code is in this server.
 
-**What this costs.** Envoy derives the token of a stateless reset from the connection ID with a public hash. This server has to do the same, so somebody who sees the packets of a connection can end it with a single forged packet, as with every Envoy. They cannot read or change it. The client connects again.
+**Reset tokens.** The standalone backend and the [QUICHE version](https://github.com/google/quiche/blob/9e60ac2b905a435555e071f403e9418ce11c773f/quiche/quic/core/quic_utils.cc#L514) used by [Envoy 1.40.2](https://github.com/envoyproxy/envoy/blob/v1.40.2/MODULE.bazel) use public connection information to derive stateless reset tokens. This leaves an availability risk for observed connections. Stock 1.40.2 exposes no `stateless_reset_token_key` in its [QUIC listener configuration](https://github.com/envoyproxy/envoy/blob/v1.40.2/api/envoy/config/listener/v3/quic_config.proto). The backend cannot change public reset tokens when Envoy owns UDP. See [RFC 9000 section 10.3.2](https://www.rfc-editor.org/rfc/rfc9000#section-10.3.2).
 
 Envoy also never sends packets of more than 1200 bytes, so more UDP packets have to be cut. This server therefore remembers for a day, in memory, from which addresses users have authenticated, and tries larger packets on later connections from there. A stranger at such an address could notice that.
 
@@ -256,7 +263,7 @@ kanade-client --config client.toml
 
 Relative paths are relative to the configuration file. Unknown keys are errors.
 
-**Links.** With `--from-uri`, the server and the loss strategy come from a [`kanade://` link](#56-links). It replaces the sections `[server]` and `[transport]`, `ip` and `ca` included; the file may leave them out, but still has to say where libcronet is and what to listen on.
+**Links.** With `--from-uri`, the server and the loss strategy come from a [`kanade://` link](#56-links). The file may omit `[server]` and `[transport]`. If `server.ca` or `server.ip` is set, the link must match the configured name (case-insensitive) and port. The client keeps those local settings and rejects any change of endpoint. Use a separate config for another server. `--print-config` only prints the link fragment and never reads a file.
 
 ```sh
 kanade-client --config client.toml --from-uri < link.txt   # the first line of standard input
@@ -642,15 +649,17 @@ The address is that of the target on the way to the server and that of the sende
 - *The port of a bound UDP flow.* Whoever finds it can send packets to the application behind it, as with any NAT that lets peers connect. The application has to know its peers itself.
 - *The sizes of UDP packets.* They are not padded. A call looks like a call from outside.
 - *The server's own fingerprint.* Without [Envoy in front](#envoy-in-front-of-the-server), the server [imitates Envoy](#what-strangers-see), but only what the comparison asks for. How it retransmits, paces and acknowledges packets is quinn's way, not Envoy's. Few websites run an Envoy with extended CONNECT and HTTP datagrams switched on. Somebody who looks for this server in particular can still find signs of it.
-- *`recovery` mode.* Two connections with correlated traffic to the same server are not what a browser does. The mode also relays QUIC over the loopback interface, where any local process can send packets to the server from your address. It cannot read or forge the connection.
+- *`recovery` mode.* Two connections can be correlated by timing. The client checks local first-flight format and expires unanswered relay slots after 15 seconds. This does not authenticate local processes. Run the client in a trusted network namespace.
 - *Repairs as an attack.* A peer that lies on the channel can only make the other side's QUIC stack receive packets that fail authentication. It can waste traffic and time, but it is an authenticated user or your own server.
 - *You against the server's operator.* They see every target and all traffic that is not encrypted by itself.
 
-Users share one server process, and nothing limits a single user's traffic.
+Users share a process. Tunnel limits bound concurrent requests. Bandwidth, total open files and unauthenticated traffic need separate controls. A bound UDP flow can reach multiple destinations.
 
 No one has audited this code.
 
 ## 7. Measurements
+
+The tables below predate 0.3.0. In particular, results for `recovery` without B2ON do not measure the current client.
 
 These numbers come from a **prototype** of the protocol, not from the programs in this repository. It had the same record format, another relay and another server. They are small samples on synthetic paths: 15 ms of delay each way and independent random loss in both directions. They say which way to lean, not what your network will do.
 
@@ -668,7 +677,7 @@ Downloads were between 9.92 and 10.00 Mbit/s in every column, as the server's co
 
 *Cost of adding recovery to `B2ON`:* 21 % more bytes on the wire for uploads at 10 % loss, 96 % more at 30 %.
 
-**`recovery` alone**, which is what `loss = "recovery"` selects, was measured separately, on a real path with 10 % of the packets dropped on purpose: about 0.5 Mbit/s of 10 Mbit/s offered for uploads, no better than without recovery. Rebuilt packets arrive, but the default congestion control still sees too much loss and slows down.
+**`recovery` without B2ON**, the behavior through 0.2.0, was measured separately, on a real path with 10 % of the packets dropped on purpose: about 0.5 Mbit/s of 10 Mbit/s offered for uploads, no better than without recovery. Rebuilt packets arrive, but the default congestion control still sees too much loss and slows down.
 
 So `b2on` is responsible for nearly all of the gain, and it is the default. Not measured: fairness of `B2ON` towards other traffic, higher rates, bursts of loss, and reordering.
 

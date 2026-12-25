@@ -100,12 +100,12 @@ UDP travels in QUIC datagrams, so a lost packet does not hold up the ones after 
 
 *UDP packets to an echo server and back, one run. (a) Without a proxy, this network drops what exceeds its MTU; kanade carries up to 4600 bytes. (b) On a lossy path, `recovery` rebuilds most of what gets lost. (c) The first packet from a new port takes one round trip more. (d) Up to 100 new ports per second are served in full. [Method and numbers](docs/manual.md#udp-limits-large-packets-and-changing-ports).*
 
-On lossy networks, uploads are the weak side of HTTP/3 clients. kanade always uses one of two answers:
+The client offers two loss modes for HTTP/3 uploads.
 
 | `loss =` | How it works | Cost |
 |---|---|---|
 | `"b2on"` (default) | Chromium's own BBRv2 with an option that tolerates loss | no extra traffic |
-| `"recovery"` | the server and client rebuild lost packets from a second HTTP/3 connection | more traffic; **experimental**, and slow for uploads, see [the measurements](docs/manual.md#7-measurements). Good for calls and games on a lossy network |
+| `"recovery"` | the 0.3.0 client keeps B2ON on the main connection and adds a separate repair channel | experimental, extra traffic and CPU. Measure on your own path |
 
 ## Quick start
 
@@ -120,12 +120,12 @@ cargo build --release
 ```text
 TCP 443   Envoy for HTTP/1.1 and HTTP/2 ──► website
 UDP 443   Envoy for HTTP/3 ──┬────────────► same website
-                             └────────────► Kanade on loopback, authenticated tunnels only
+                             └────────────► Kanade via private H2 socket and loopback H3
 ```
 
-The server archive includes [the TCP template](examples/envoy-front-tcp.yaml), [the HTTP/3 template](examples/envoy-front.yaml), `dual-envoy.md` and `verify-deployment.py`. Edit the credentials and certificate paths, then check the backend with `kanade-server --config server.toml --check` before starting the services. The client continues to use HTTP/3.
+The server archive includes [the TCP template](examples/envoy-front-tcp.yaml), [the HTTP/3 template](examples/envoy-front.yaml), `dual-envoy.md` and `verify-deployment.py`. Set credentials in `server.toml`, generate the secret HTTP/3 file with `--render-envoy DOMAIN` and review certificate and website paths. Check the backend with `kanade-server --config server.toml --check` before starting the services. The client continues to use HTTP/3.
 
-The default [server.toml](examples/server.toml) keeps UDP 443 with Kanade. If you choose this [side-by-side layout](docs/manual.md#envoy-next-to-the-server), use [envoy.yaml](examples/envoy.yaml) on TCP and a loopback fallback address. The two configurations are mutually exclusive.
+The [Linux example](examples/server.toml) now uses a private Unix socket for HTTP/2 and loopback UDP for HTTP/3. It disables privileged packet recovery by default. Existing configurations retain their previous behavior. Follow the [migration guide](skills/kanade/references/dual-envoy.md) for service accounts, recovery, limits and rollback.
 
 **Client.** Get a libcronet for your system ([where from](docs/manual.md#3-libcronet)) and put it next to `client.toml`, from the archive or [`examples/`](examples/client.toml). Set your server there, then:
 

@@ -130,6 +130,20 @@ for _ in $(seq 100); do
     sleep 0.1
 done
 test "$(stat -c %a backend.sock)" = 660 || fail "private H2 socket"
+python3 - "$work/backend.sock" <<'PYTEST'
+import os, pwd, socket, sys
+account = pwd.getpwnam("nobody")
+os.setgroups([])
+os.setgid(account.pw_gid)
+os.setuid(account.pw_uid)
+with socket.socket(socket.AF_UNIX) as sock:
+    try:
+        sock.connect(sys.argv[1])
+    except PermissionError:
+        print("private H2 socket: unrelated uid denied")
+    else:
+        raise AssertionError("unrelated uid reached the backend")
+PYTEST
 if ip netns exec "$ns" ss -H -ltn 'sport = :8443' | grep -q .; then
     fail "unexpected cleartext TCP backend"
 fi
@@ -207,6 +221,35 @@ if curl --version | grep -qw HTTP3; then
     website 3 health --http3-only
     website_headers 3 --http3-only
 fi
+# Check a refused HTTP/3 tunnel using the same real client as the success path.
+cat >invalid.toml <<EOF
+server = { name = "$name", ip = "$address", username = "no-such-user", password = "invalid", ca = "ca.pem" }
+cronet = { library = "$library" }
+forward = [{ listen = "127.0.0.1:1082", target = "127.0.0.1:8081" }]
+EOF
+"$programs/kanade-client" --config invalid.toml >invalid.log 2>&1 &
+invalid=$!
+python3 - <<'PYTEST'
+import socket, time
+for _ in range(100):
+    try:
+        conn = socket.create_connection(("127.0.0.1", 1082), 15)
+        break
+    except ConnectionRefusedError:
+        time.sleep(0.1)
+else:
+    raise AssertionError("client did not start")
+with conn:
+    conn.sendall(b"GET /health HTTP/1.0\r\n\r\n")
+    try:
+        assert not conn.recv(1), "unauthorized stream reached the site"
+    except ConnectionResetError:
+        pass
+PYTEST
+grep -q 'status 403' invalid.log || fail "expected HTTP/3 CONNECT denial"
+echo "unauthorized HTTP/3 CONNECT: denied"
+kill "$invalid"
+wait "$invalid" || true
 for loss in b2on recovery; do
     cat >client.toml <<EOF
 server = { name = "$name", ip = "$address", username = "alice", password = "$password", ca = "ca.pem" }
