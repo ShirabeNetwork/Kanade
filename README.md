@@ -6,16 +6,20 @@
 > - **NaiveProxy**: Copyright 2015 The Chromium Authors, all rights reserved. BSD 3-Clause, [full text](licenses/naiveproxy-BSD-3-Clause.txt). The use of Chromium's network stack as the client, HTTP CONNECT as the tunnel and the padding protocol come from it. The padding is implemented anew here and stays compatible.
 > - **tsubasa**: copyright by its authors. PolyForm Noncommercial 1.0.0, [full text](licenses/tsubasa-PolyForm-Noncommercial-1.0.0.txt). The idea of rebuilding lost packets with random linear codes, outside the transport's own loss handling, comes from it. This repository contains no tsubasa code, and its protocol is a different one.
 >
-> kanade itself: Copyright (C) 2026 The kanade authors, [AGPL-3.0](LICENSE).
+> kanade itself: Copyright (C) 2026 The kanade authors, [AGPL-3.0 + No Capture](LICENSE) (incorporating unmodified [AGPL-3.0](COPYING) for Non-Excluded Parties; source-available, not OSI-compatible).
 
-## A declaration comes with this project
+## License, No-Capture Exclusion, and Moral Declaration
 
 > [!IMPORTANT]
-> **The text below is a moral declaration. It is not limited to the law, and it is addressed to everyone who uses, studies or builds on this project, including those who develop, own or operate AI systems.**
+> **This project is source-available, NOT OSI-compatible.** Please do not describe it as OSI-approved open source.
 >
-> **Legal disputes** are governed by the [GNU Affero General Public License, version 3](LICENSE), and by nothing else.
+> **1. Legally binding terms — [AGPL-3.0 + No Capture](LICENSE) + [COPYING](COPYING):**
+> - **Non-Excluded Parties** (individuals, researchers, startups, companies, and AI labs that do neither conduct below) receive full unmodified [GNU Affero General Public License, version 3](COPYING) rights and obligations (including Section 13 remote network source disclosure).
+> - **Legally binding No-Capture Exclusion & TDM reservation (EU 2019/790 Art. 4(3)):** No license right is granted to an **Excluded Party**—an entity whose Controlled Group trains/post-trains/commissions a general-purpose or foundation AI model on publicly available third-party works **and**, for that model/family/successor, engages in either **(i) Asymmetric Research Restriction** (blocking or materially degrading lawful scientific, software, defensive security, or AI/ML research for the public while keeping internal/privileged models unrestricted) or **(ii) Asymmetric VIP Gating** (offering frontier capabilities externally to an invitation-only, vetted, government-selected, or exclusive partner group while withholding equivalent access from the public on fair published terms).
+> - **Explicit safe harbors & your AI tools still work:** Open-weight releases, narrow lawful safeguards (CSAM, CBRN, unauthorized active cyberattacks/malware), mandatory law/sanctions, one 90-day pre-release/red-team window per model family, narrow non-VIP-gating exceptions while public frontier access remains open, and published pricing/quotas/waitlists are unaffected. Independent Non-Excluded users may still paste kanade into any third-party AI tool for ephemeral session inference (zero retention/training/evaluation/distillation rights for the service). Good-faith dealings are protected; there is **no blacklist or registry**, and 30 consecutive days of publicly verifiable cure automatically restores prospective rights.
 >
-> **This project is not OSI-compatible.** It asks for something beyond the AGPL, and the Open Source Definition leaves no room for that. Please do not describe it as OSI-approved open source.
+> **2. Moral declaration (no legal effect — unchanged):**
+> The text below is a moral declaration. Unlike the legally binding No-Capture Exclusion above, it adds no legal restrictions and does not by itself terminate legal rights; its moral demand stands independently, addressed to everyone who uses, studies or builds on this project, including those who develop, own or operate AI systems.
 >
 > > The sovereignty of this project belongs to all of humanity.
 > >

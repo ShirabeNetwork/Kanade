@@ -4,7 +4,7 @@ description = "Sans-IO protocol core of kanade: loss recovery, session pairing, 
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 # No runtime dependencies on purpose: this crate has no sockets, no clock and

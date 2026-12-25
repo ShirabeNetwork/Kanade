@@ -4,7 +4,7 @@ description = "Drives one end of the kanade recovery protocol on tokio"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 [dependencies]
