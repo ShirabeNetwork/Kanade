@@ -110,13 +110,13 @@ The [releases](https://github.com/ShirabeNetwork/Kanade/releases) have the clien
 cargo build --release
 ```
 
-**Server.** Take `server.toml` from the archive or [`examples/`](examples/server.toml), set a certificate, a user and a fallback website, then:
+**Server.** Take `server.toml` from the archive or [`examples/`](examples/server.toml), set a certificate and a user, then:
 
 ```sh
 kanade-server --config server.toml
 ```
 
-It listens on UDP 443. Let your usual web server listen on TCP 443 for the same name and send `Alt-Svc: h3=":443"`, as any site with HTTP/3 does.
+It listens on UDP 443. Run [Envoy](docs/manual.md#envoy-next-to-the-server) next to it for the same website on TCP 443; [`envoy.yaml`](examples/envoy.yaml) is a configuration for both.
 
 **Client.** Get a libcronet for your system ([where from](docs/manual.md#3-libcronet)) and put it next to `client.toml`, from the archive or [`examples/`](examples/client.toml). Set your server there, then:
 

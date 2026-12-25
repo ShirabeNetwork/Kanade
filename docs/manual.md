@@ -76,7 +76,8 @@ kanade-server --config server.toml --link proxy.example.org   # print links for 
 | `allow_private_targets` | `false` | Let users reach loopback, private and reserved addresses, and every address of the server itself. The check applies to resolved addresses. |
 | `tls.certificate`, `tls.key` | required | PEM files, relative to the configuration file. |
 | `users[].name`, `users[].password` | required | At least one user. Names must not contain a colon. |
-| `fallback.upstream` | none | `host:port` of a plain HTTP/1.1 server. Without it, visitors get an empty 404. See [below](#what-strangers-see). |
+| `fallback.upstream` | none | Address and port of a plain HTTP/1.1 server, on a loopback address. It should be [Envoy](#envoy-next-to-the-server). Without it, visitors get an empty 404. |
+| `fallback.allow_private` | `false` | Allow an address in a private network too, for an Envoy [on another machine](#envoy-next-to-the-server). |
 
 Unknown keys are errors. `RUST_LOG=debug` shows why individual requests fail; it also shows the targets users connect to.
 
@@ -84,23 +85,42 @@ Unknown keys are errors. `RUST_LOG=debug` shows why individual requests fail; it
 
 **Certificate.** Any tool that writes PEM files will do. On Unix, send the server `SIGHUP` after a renewal. Existing connections stay, and if the new files are unusable the server keeps the old certificate.
 
-**TCP 443.** The server only speaks HTTP/3, over UDP. A site that answers on UDP 443 and not on TCP 443 is unusual. Run a web server for the same name on TCP 443, let it send `Alt-Svc: h3=":443"; ma=86400`, and use the same content as the fallback. The best choice is Envoy, because that is what the server [looks like](#what-strangers-see); [`examples/envoy.yaml`](../examples/envoy.yaml) is a complete configuration.
-
 **UDP.** Every flow has sockets of its own. A flow for one target receives nothing from anybody else. A [bound flow](#bound-flows) has a port for IPv4 and one for IPv6, through which the client reaches all targets and anybody reaches the client; `allow_private_targets` is checked for every packet it sends. A flow ends with its request or after three minutes without a packet. Raise the limit on open files (`LimitNOFILE` in systemd) for many users.
-
-**Fallback.** Requests go to `fallback.upstream` with the original path, headers and body, plus `X-Forwarded-For` and `X-Forwarded-Proto: https`. Connection-specific headers are removed. A request with a body that does not say how long it is arrives with `Transfer-Encoding: chunked`.
 
 **The server's own addresses.** Connections from a machine to itself usually pass its firewall, so users could reach services that are closed to the internet. Without `allow_private_targets` the server refuses its machine's public addresses too, and with them a website on the same machine. Only [bound flows](#bound-flows) reach each other there. It cannot know addresses that only something in front of it has: a router that translates addresses, or the host of its container. Close such services there.
 
-**Privileges.** Port 443 needs root or `CAP_NET_BIND_SERVICE`. Nothing else does; prefer the capability.
+**Privileges.** Port 443 needs root or `CAP_NET_BIND_SERVICE`. Nothing else does; prefer the capability. In a systemd unit that is `AmbientCapabilities=CAP_NET_BIND_SERVICE`, without systemd `setcap cap_net_bind_service=+ep kanade-server` after every update (`setcap` is in Debian's `libcap2-bin`).
 
 **Socket buffers.** The server asks for 4 MiB each way. On Linux, `net.core.rmem_max` and `net.core.wmem_max` limit what it gets.
+
+### Envoy next to the server
+
+For real use, run [Envoy](https://www.envoyproxy.io) on the same machine. The server only speaks HTTP/3, over UDP, and to strangers it [looks like Envoy](#what-strangers-see). A site that answers on UDP 443 and not on TCP 443 is unusual, and so is one where another web server answers there.
+
+```text
+TCP 443 ─────────────────────────────► Envoy ──► website, 127.0.0.1:8081
+UDP 443 ──► kanade-server ──► 127.0.0.1:8080 ─┘
+```
+
+[`examples/envoy.yaml`](../examples/envoy.yaml) is a complete configuration for this. Envoy has the certificate that the server has, sends `Alt-Svc: h3=":443"; ma=86400`, and offers the same website to the server at `127.0.0.1:8080`, which is `fallback.upstream`. It must not listen on UDP 443 itself.
+
+**Where the fallback may be.** Requests go to it in plain text, and a website that does not belong to the server would contradict what the server looks like. So the server only accepts a loopback address: `127.0.0.0/8` or `::1`. If Envoy runs on another machine, a private network has to connect the two, such as a VPC, WireGuard or Tailscale. Then set `fallback.allow_private = true`, which adds `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` and `fc00::/7`. The same goes for containers that have addresses of their own. If only the internet connects the two, build a tunnel first. Public addresses and names, `localhost` included, are always errors, and the server does not start:
+
+```text
+fallback.upstream 192.0.2.1:80 is neither on this machine nor in a private network. Run Envoy on this machine and use its loopback address, such as "127.0.0.1:8080"
+fallback.upstream 10.0.0.2:8080 is not a loopback address. If Envoy runs on another machine and a private network connects the two, set fallback.allow_private = true
+fallback.upstream "localhost:8080" is not an IP address with a port, such as "127.0.0.1:8080"
+```
+
+The server does not check that it is Envoy that answers there.
+
+**What it gets.** Requests arrive with the original path, headers and body, plus `X-Forwarded-For` and `X-Forwarded-Proto: https`. Connection-specific headers are removed. A request with a body that does not say how long it is arrives with `Transfer-Encoding: chunked`.
 
 ### What strangers see
 
 Somebody who suspects a proxy can ask it questions that no browser asks, such as malformed requests and packets of connections that never existed. Every HTTP/3 implementation reacts in its own way, and one that no web server uses stands out.
 
-To everybody who is not a user, this server looks like [Envoy](https://www.envoyproxy.io) 1.40.2 in front of the fallback website. Envoy is widely used, and it is one of few servers that can have extended CONNECT and HTTP datagrams switched on, which this server has to announce for UDP. The resemblance covers:
+To everybody who is not a user, this server looks like Envoy 1.40.2 in front of the fallback website. Envoy is widely used, and it is one of few servers that can have extended CONNECT and HTTP datagrams switched on, which this server has to announce for UDP. The resemblance covers:
 
 - the handshake: transport parameters, session tickets, address tokens and the errors of a failed one;
 - connection IDs, stateless resets and version negotiation;
@@ -116,7 +136,7 @@ To everybody who is not a user, this server looks like [Envoy](https://www.envoy
 | CONNECT without valid credentials | an empty 404 |
 | extended CONNECT without valid credentials | an empty 403, or an empty 404 without a fallback |
 
-`scripts/envoy.py` puts some 400 questions to this server and to a real Envoy, with a website, with one that is down, and with none. CI runs it for every change and fails if an answer differs that is not on this list:
+`scripts/envoy.py` puts some 400 questions to this server and to a real Envoy, with a website, with one that is down, and with none, and also with [`examples/envoy.yaml`](../examples/envoy.yaml) between this server and the website. CI runs it for every change and fails if an answer differs that is not on this list:
 
 - the first packets of the handshake have other sizes, because Envoy sends an acknowledgement on its own first;
 - the connection ID that a client gets in reserve is random, not a hash of the first one;

@@ -2,7 +2,7 @@
 
 use std::convert::Infallible;
 use std::future::pending;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -35,7 +35,7 @@ const HOP_BY_HOP: [HeaderName; 8] = [
 
 /// Let `upstream` answer `request`.
 pub async fn forward(
-    upstream: &str,
+    upstream: SocketAddr,
     client: IpAddr,
     request: Request,
     send: &mut SendStream,
@@ -83,7 +83,7 @@ pub async fn forward(
 type Body = Either<Empty<Bytes>, Channel<Bytes, Infallible>>;
 
 async fn exchange(
-    upstream: &str,
+    upstream: SocketAddr,
     request: http::Request<Body>,
     tasks: &mut JoinSet<()>,
 ) -> Result<Response<Incoming>> {

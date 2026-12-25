@@ -44,7 +44,7 @@ const ADDRESS_CHECK: Duration = Duration::from_secs(1);
 
 struct Shared {
     users: Vec<Credentials>,
-    fallback: Option<String>,
+    fallback: Option<SocketAddr>,
     allow_private: bool,
     tap: Arc<Tap>,
     tokens: Mutex<Tokens<quinn::Connection>>,
@@ -85,7 +85,7 @@ impl Server {
         )?;
         let shared = Shared {
             users: config.credentials()?,
-            fallback: config.fallback.upstream,
+            fallback: config.fallback.address()?,
             allow_private: config.allow_private_targets,
             tap,
             tokens: Mutex::default(),
@@ -341,7 +341,7 @@ impl Shared {
     ) -> Result<()> {
         if request.method != Method::CONNECT {
             let client = quic.remote_address().ip();
-            return match &self.fallback {
+            return match self.fallback {
                 Some(upstream) => fallback::forward(upstream, client, request, send, recv).await,
                 None => send.answer(StatusCode::NOT_FOUND).await,
             };

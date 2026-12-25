@@ -3,9 +3,10 @@
     python3 scripts/envoy.py <kanade-server> [directory for results]
 
 For Linux; needs openssl and aioquic, and downloads Envoy.
-Both servers are asked everything in scripts/probe.py, three times: in front of a website,
-in front of one that is down, and with nothing behind them. Prints the differences and
-fails if there is one that is not in KNOWN.
+Both servers are asked everything in scripts/probe.py, in front of a website, in front of
+one that is down, and with nothing behind them. For the websites kanade-server is asked
+twice: with the website as the fallback, and with examples/envoy.yaml in between, as the
+manual wants it. Prints the differences and fails if there is one that is not in KNOWN.
 """
 
 import hashlib
@@ -15,6 +16,7 @@ import platform
 import secrets
 import socket
 import socketserver
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -30,6 +32,8 @@ ENVOY = {
     "x86_64": "1d64506e25c1844f146162ddb2ece7010fa4e784faddb40a079021491f1f03cc",
     "aarch64": "b9d6d1e06dd5838a3506de9f4deebad3de9a2ce6cadb87cd76222ca286213baf",
 }
+EXAMPLE = pathlib.Path(__file__).resolve().parent.parent / "examples/envoy.yaml"
+BETWEEN = ", Envoy in between"
 KNOWN = {
     # Envoy sends an acknowledgement on its own first.
     ("handshake", "datagrams"),
@@ -134,6 +138,28 @@ def address(port, **more):
     return {"socket_address": {"address": "127.0.0.1", "port_value": port, **more}}
 
 
+def example(website):
+    """examples/envoy.yaml with other ports, and the ports: the public and the inner one."""
+    text = EXAMPLE.read_text()
+    ports = free_port(socket.SOCK_STREAM), free_port(socket.SOCK_STREAM)
+    for theirs, ours in zip((443, 8080, 8081), (*ports, website)):
+        theirs = f"port_value: {theirs}"
+        assert text.count(theirs) == 1, theirs
+        text = text.replace(theirs, f"port_value: {ours}")
+    return text, *ports
+
+
+def same_page(public, inner):
+    """TCP 443 has to say the same as the fallback."""
+    anybody = ssl._create_unverified_context()
+    answers = []
+    for url in (f"https://127.0.0.1:{public}/", f"http://127.0.0.1:{inner}/"):
+        request = urllib.request.Request(url, headers={"Host": "kanade.test"})
+        with urllib.request.urlopen(request, context=anybody) as response:
+            answers.append((response.status, response.getheaders(), response.read()))
+    assert answers[0] == answers[1] and "alt-svc" in dict(answers[0][1]), answers
+
+
 def configuration(sites, ports):
     """Envoy as docs/manual.md describes it, once for each site."""
     extensions = "type.googleapis.com/envoy.extensions."
@@ -145,6 +171,11 @@ def configuration(sites, ports):
             clusters.append({"name": name, "load_assignment": {
                 "cluster_name": name, "endpoints": [{"lb_endpoints": [endpoint]}]}})
             routes = [{"match": {"prefix": "/"}, "route": {"cluster": name, "timeout": "0s"}}]
+        host = {"name": name, "domains": ["*"], "routes": routes}
+        if name.endswith(BETWEEN):
+            # As in the example.
+            host["response_headers_to_add"] = [
+                {"header": {"key": "alt-svc", "value": 'h3=":443"; ma=86400'}}]
         router = {"@type": extensions + "filters.http.router.v3.Router",
                   "suppress_envoy_headers": True}
         manager = {
@@ -154,8 +185,7 @@ def configuration(sites, ports):
             "server_header_transformation": "PASS_THROUGH",
             "http3_protocol_options": {"allow_extended_connect": True, "disable_qpack": True},
             "http_filters": [{"name": "envoy.filters.http.router", "typed_config": router}],
-            "route_config": {"virtual_hosts": [{"name": name, "domains": ["*"],
-                                                "routes": routes}]},
+            "route_config": {"virtual_hosts": [host]},
         }
         certificate = {"certificate_chain": {"filename": "cert.pem"},
                        "private_key": {"filename": "key.pem"}}
@@ -192,6 +222,8 @@ def run(program, work, results):
     site = Listener(("127.0.0.1", 0), Site)
     threading.Thread(target=site.serve_forever, daemon=True).start()
     sites = {"site": site.server_address[1], "no answer": free_port(socket.SOCK_STREAM)}
+    fallbacks = dict(sites)
+    sites |= {name + BETWEEN: port for name, port in sites.items()}
     ports = {(who, name): free_port(socket.SOCK_DGRAM)
              for who in ("envoy", "kanade") for name in (*sites, "no site")}
     running = []
@@ -206,13 +238,16 @@ def run(program, work, results):
     # The example for users has the names of its files.
     for name, file in (("fullchain.pem", "cert.pem"), ("privkey.pem", "key.pem")):
         (work / name).symlink_to(file)
-    example = pathlib.Path(__file__).resolve().parent.parent / "examples/envoy.yaml"
-    subprocess.run([theirs, "--mode", "validate", "-c", example], cwd=work, check=True,
-                   stderr=subprocess.DEVNULL)
-    start("envoy", theirs, "-c", "envoy.json", "--concurrency", "1", "--disable-hot-restart")
+    options = "--concurrency", "1", "--disable-hot-restart"
+    public = {}
+    for name in sites.keys() - fallbacks.keys():
+        text, public[name], fallbacks[name] = example(sites[name])
+        (work / f"{name}.yaml").write_text(text)
+        start(name, theirs, "-c", f"{name}.yaml", *options)
+    start("envoy", theirs, "-c", "envoy.json", *options)
     for (who, name), port in ports.items():
         if who == "kanade":
-            fallback = f'upstream = "127.0.0.1:{sites[name]}"' if name in sites else ""
+            fallback = f'upstream = "127.0.0.1:{fallbacks[name]}"' if name in sites else ""
             (work / f"{name}.toml").write_text(f"""
 listen = "127.0.0.1:{port}"
 tls = {{ certificate = "cert.pem", key = "key.pem" }}
@@ -224,6 +259,7 @@ fallback = {{ {fallback} }}
         time.sleep(3)
         for process in running:
             assert process.poll() is None, process.args
+        same_page(public["site" + BETWEEN], fallbacks["site" + BETWEEN])
         prober = pathlib.Path(__file__).with_name("probe.py")
         probes = {key: subprocess.Popen([sys.executable, prober, str(port)],
                                         stdout=open(work / f"{key[0]}, {key[1]}.json", "wb"))

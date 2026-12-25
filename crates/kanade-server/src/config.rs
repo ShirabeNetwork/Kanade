@@ -1,10 +1,10 @@
 //! The configuration file.
 
 use std::fmt;
-use std::net::{Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use kanade_proto::basic::Credentials;
 use serde::Deserialize;
 
@@ -51,9 +51,57 @@ impl fmt::Debug for User {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Fallback {
-    /// `host:port` of a plain HTTP/1.1 server that answers every request
-    /// that is not an authenticated tunnel. Without one, those get a 404.
+    /// IP address and port of a plain HTTP/1.1 server that answers every
+    /// request that is not an authenticated tunnel. Without one, those get a
+    /// 404. It has to be on this machine.
     pub upstream: Option<String>,
+    /// Or on another one in a private network.
+    #[serde(default)]
+    pub allow_private: bool,
+}
+
+impl Fallback {
+    /// [`upstream`](Self::upstream), if it is where it may be. Requests go
+    /// there in plain text, so never across the internet. No names: what
+    /// they stand for can change later.
+    pub(crate) fn address(&self) -> Result<Option<SocketAddr>> {
+        let Some(upstream) = &self.upstream else {
+            return Ok(None);
+        };
+        let address: SocketAddr = upstream.parse().ok().with_context(|| {
+            format!(
+                "fallback.upstream {upstream:?} is not an IP address with a port, \
+                 such as \"127.0.0.1:8080\""
+            )
+        })?;
+        let ip = address.ip().to_canonical();
+        if !ip.is_loopback() {
+            ensure!(
+                is_private(ip),
+                "fallback.upstream {address} is neither on this machine nor in a private \
+                 network. Run Envoy on this machine and use its loopback address, such as \
+                 \"127.0.0.1:8080\""
+            );
+            if !self.allow_private {
+                bail!(
+                    "fallback.upstream {address} is not a loopback address. If Envoy runs on \
+                     another machine and a private network connects the two, set \
+                     fallback.allow_private = true"
+                );
+            }
+        }
+        Ok(Some(address))
+    }
+}
+
+/// Addresses that organizations, overlay networks and containers use among
+/// themselves (RFC 1918, 6598 and 4193). No link-local ones: clouds have
+/// their metadata there.
+fn is_private(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_private() || matches!(ip.octets(), [100, 64..128, ..]),
+        IpAddr::V6(ip) => ip.is_unique_local(),
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -81,6 +129,7 @@ impl Config {
             }
         }
         config.credentials()?;
+        config.fallback.address()?;
         Ok(config)
     }
 
@@ -141,6 +190,77 @@ mod tests {
             let text = MINIMAL.replace(r#"[{ name = "a", password = "b" }]"#, users);
             let config: Config = toml::from_str(&text).unwrap();
             assert!(config.credentials().is_err(), "{users}");
+        }
+    }
+
+    #[test]
+    fn the_fallback_is_near() {
+        let address = |upstream: &str, allow_private| {
+            let upstream = Some(upstream.to_owned());
+            Fallback {
+                upstream,
+                allow_private,
+            }
+            .address()
+            .map_err(|e| e.to_string())
+        };
+        assert_eq!(Fallback::default().address().unwrap(), None);
+        for here in [
+            "127.0.0.1:8080",
+            "127.1.2.3:80",
+            "[::1]:8080",
+            "[::ffff:127.0.0.1]:80",
+        ] {
+            for allow_private in [false, true] {
+                let expected = here.parse().unwrap();
+                assert_eq!(address(here, allow_private), Ok(Some(expected)));
+            }
+        }
+        for private in [
+            "10.0.0.1:80",
+            "172.16.0.1:80",
+            "172.31.255.255:80",
+            "192.168.1.1:80",
+            "100.64.0.1:80",
+            "100.127.255.255:80",
+            "[fd00::1]:80",
+            "[::ffff:10.0.0.1]:80",
+        ] {
+            let expected = private.parse().unwrap();
+            assert_eq!(address(private, true), Ok(Some(expected)));
+            let error = address(private, false).unwrap_err();
+            assert!(error.contains("fallback.allow_private = true"), "{error}");
+        }
+        for elsewhere in [
+            "8.8.8.8:80",
+            "172.15.0.1:80",
+            "172.32.0.1:80",
+            "100.63.0.1:80",
+            "100.128.0.1:80",
+            "169.254.169.254:80",
+            "0.0.0.0:80",
+            "224.0.0.1:80",
+            "255.255.255.255:80",
+            "[::]:80",
+            "[fe80::1]:80",
+            "[2001:4860:4860::8888]:80",
+            "[::ffff:8.8.8.8]:80",
+        ] {
+            for allow_private in [false, true] {
+                let error = address(elsewhere, allow_private).unwrap_err();
+                assert!(error.contains("neither on this machine"), "{error}");
+            }
+        }
+        for no_address in [
+            "",
+            "127.0.0.1",
+            ":8080",
+            "localhost:8080",
+            "example.org:80",
+            "http://127.0.0.1:8080",
+        ] {
+            let error = address(no_address, true).unwrap_err();
+            assert!(error.contains("is not an IP address"), "{error}");
         }
     }
 

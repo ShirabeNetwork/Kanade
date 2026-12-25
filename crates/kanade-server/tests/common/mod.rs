@@ -59,6 +59,7 @@ pub fn server(fallback: Option<SocketAddr>, allow_private_targets: bool) -> Runn
         }],
         fallback: Fallback {
             upstream: fallback.map(|a| a.to_string()),
+            allow_private: false,
         },
         congestion: Congestion::Bbr,
         allow_private_targets,

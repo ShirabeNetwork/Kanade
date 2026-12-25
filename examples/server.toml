@@ -19,8 +19,12 @@ key = "privkey.pem"
 name = "alice"
 password = "replace me with something long and random"
 
-# A plain HTTP/1.1 server that answers everybody who is not a user.
-# Without it, they get an empty 404. envoy.yaml puts the same website on
-# TCP 443.
+# Answers everybody who is not a user, over plain HTTP/1.1: an Envoy on this
+# machine that has the same website on TCP 443, see envoy.yaml. Without it,
+# they get an empty 404. Public addresses and names are refused.
 [fallback]
 upstream = "127.0.0.1:8080"
+
+# If Envoy runs on another machine, a private network (a VPC, WireGuard,
+# Tailscale) has to connect the two. This allows its addresses.
+allow_private = false
