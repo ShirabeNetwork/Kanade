@@ -70,7 +70,7 @@ python3 scripts/verify-deployment.py --config /etc/kanade/server.toml \
 
 Set `--connect-ip` to an operator-provided address to preserve SNI before DNS cutover. For nonstandard ports, set `--tcp-port`. UDP follows `front.port` or `listen` unless explicitly overridden. Check the actual site status and content too. Equal 404s do not establish that a site works. A skipped protocol is unverified. Report failures and skips separately.
 
-Exercise a real client against controlled targets. Check a bidirectional TCP transfer, small UDP echoes, then datagrams above the path MTU up to 4600 B over SOCKS5 with changing ports. Record rate, sends, arrivals, unique replies, corruption and port continuity. Repeat with `loss = "recovery"` if used and verify the channel is active. Keep `allow_private_targets = false` on public deployments. See the dual Envoy guide for isolation, renewal and rollback.
+Exercise a real client against controlled targets. Check a bidirectional TCP transfer, small UDP echoes, then datagrams above the path MTU up to 4600 B over SOCKS5 with changing ports. Record rate, sends, arrivals, unique replies, corruption and port continuity. Repeat with `loss = "recovery"` if used and check the rebuild counters on both sides under controlled loss. An active channel alone does not establish that repair works. Keep `allow_private_targets = false` on public deployments. See the dual Envoy guide for isolation, renewal and rollback.
 
 For share links, set `umask 077`, use a fresh private destination, and redirect `kanade-server --config /etc/kanade/server.toml --link proxy.example.org` there. Add `--loss recovery` only when explicitly selected.
 
@@ -118,7 +118,7 @@ Shirabe (desktop app) and Kirika Core include a wire-compatible native Kanade cl
 ## 4. Quick Troubleshooting Checklist
 
 - **Client fails to load `libcronet`:** verify `[cronet] library` points to the exact `libcronet.dylib` / `libcronet.so` / `libcronet.dll` matching CPU architecture; on macOS clear quarantine with `xattr -d com.apple.quarantine`.
-- **Front mode:** check the website on 8081 and both backend protocols on loopback 8443. Check both Envoy units, the CA and SNI, and file capabilities after upgrades.
+- **Front mode.** Check the website on TCP 8081 and loopback HTTP/3 on UDP 8443. For HTTP/2 check `front.socket` and the HTTP/3 service’s group access. Only older configurations without `front.socket` need TCP 8443. Check both Envoy units, the CA and SNI, and file capabilities after upgrades.
 - **Side-by-side mode, visitors get `503` or startup fails:** confirm local Envoy is listening on loopback HTTP/1.1 (`127.0.0.1:8080`) and `fallback.upstream` is a loopback `ip:port` (never a name, not even `localhost`, and never a public address).
 - **TLS handshake fails:** confirm `server.name` matches the certificate SAN (never an IP literal with `--from-uri` or `loss=recovery`), and both UDP 443 and TCP 443 are open in host/cloud firewalls.
 - **UDP stops or drops at >1500 B:** confirm `libcronet` is `v154.0.8037.49-2`+; check whether the client path traverses a 1500-MTU TUN vs SOCKS5; check server `LimitNOFILE` and `allow_private_targets = false` if testing against RFC1918/loopback targets.

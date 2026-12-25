@@ -154,7 +154,7 @@ Use the same certificate and website address in both services. The HTTP/3 listen
 
 Both website routes remove `Proxy-Authorization` and `X-Kanade-Peer` and preserve the site's `Authorization`. Both examples forward interim responses such as 103 Early Hints. With `proxy_100_continue` enabled, the website must handle `Expect: 100-continue` itself.
 
-Run each command in its own service, with the certificate paths relative to its working directory. For hot restart, use [distinct base IDs](https://www.envoyproxy.io/docs/envoy/latest/operations/cli#cmdoption-base-id) in place of `--disable-hot-restart`.
+Generate and validate the private HTTP/3 configuration as described below before starting either service. Run each command in its own service. Use absolute certificate paths or resolve them relative to its working directory. For hot restart, use [distinct base IDs](https://www.envoyproxy.io/docs/envoy/latest/operations/cli#cmdoption-base-id) in place of `--disable-hot-restart`.
 
 ```sh
 envoy --disable-hot-restart -c envoy-front-tcp.yaml
@@ -655,8 +655,6 @@ The address is that of the target on the way to the server and that of the sende
 
 Users share a process. Tunnel limits bound concurrent requests. Bandwidth, total open files and unauthenticated traffic need separate controls. A bound UDP flow can reach multiple destinations.
 
-No one has audited this code.
-
 ## 7. Measurements
 
 The tables below predate 0.3.0. In particular, results for `recovery` without B2ON do not measure the current client.
@@ -769,7 +767,7 @@ Envoy and the server together took about twice the processor time of the server 
 
 An implementation of your own needs `kanade-proto` and, for recovery, a way to see the UDP datagrams of a QUIC connection and to add some. The server does it with a socket wrapper for quinn (`crates/kanade-server/src/tap.rs`), and behind an Envoy with a packet socket (`front.rs`). Chromium has no such hook, so the client puts a UDP relay on the loopback interface in between (`crates/kanade-client/src/relay.rs`) and points Chromium at it with a host resolver rule. TLS still runs from Chromium to the server; the relay handles only encrypted packets.
 
-`cargo test --workspace` needs neither libcronet nor a network: the end-to-end tests replace Chromium with quinn and drop packets on purpose. `scripts/loopback.py` runs both programs with a real libcronet on any system, `scripts/interop.sh` on Linux across a link that loses packets. Both need a libcronet that carries UDP. `scripts/front.sh` also checks the two front services together and separately, including TLS negotiation and tunnel half-close. `scripts/envoy.py` compares the server with Envoy. `scripts/udp_limits.py` made [these measurements](#udp-limits-large-packets-and-changing-ports).
+`cargo test --workspace` needs neither libcronet nor a network: the end-to-end tests replace Chromium with quinn and drop packets on purpose. `scripts/loopback.py` runs both programs with a real libcronet on any system, `scripts/interop.sh` on Linux across a link that loses packets. Both need a libcronet that carries UDP. `scripts/front.sh` checks the front services together and separately, including website content over all three HTTP versions, tunnel denials, socket permissions and half-close. Its fourth argument is the absolute path to Python with `aioquic` and `h2` installed as in CI. `scripts/envoy.py` compares the server with Envoy. `scripts/udp_limits.py` made [these measurements](#udp-limits-large-packets-and-changing-ports).
 
 ## 9. Inspiration and licences
 

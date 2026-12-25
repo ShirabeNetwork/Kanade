@@ -9,7 +9,7 @@
 # to come back with recovery.
 #
 # Linux only. Needs root for a network namespace, and curl, ethtool,
-# iptables, openssl and python3. Leaves nothing behind.
+# iptables, openssl, setpriv and python3. Leaves nothing behind.
 set -euo pipefail
 
 library=$(realpath "$1")
@@ -128,6 +128,7 @@ certificate = "fullchain.pem"
 key = "privkey.pem"
 EOF
 RUST_LOG=debug ip netns exec "$ns" "$programs/kanade-server" --config server.toml >server.log 2>&1 &
+backend=$!
 
 "$programs/kanade-server" --config server.toml --render-envoy "$name" |
     sed 's|/etc/ssl/certs/ca-certificates.crt|ca.pem|' >h3.yaml
@@ -301,6 +302,32 @@ EOF
     wait "$client" || true
     echo "$loss: ok"
 done
+
+# Restart only the backend with the example's unprivileged recovery setting.
+# A recovery client must still transfer the entire file over the main tunnel.
+kill "$backend"
+wait "$backend" || fail "backend shutdown"
+test ! -e backend.sock || fail "stale backend socket"
+sed 's/front = { port/front = { recovery = false, port/' server.toml >unprivileged.toml
+ip netns exec "$ns" setpriv --bounding-set=-net_raw "$programs/kanade-server" \
+    --config unprivileged.toml >unprivileged.log 2>&1 &
+for _ in $(seq 100); do
+    test -S backend.sock && break
+    sleep 0.1
+done
+test -S backend.sock || fail "backend restart without CAP_NET_RAW"
+"$programs/kanade-client" --config client.toml >no-repair.log 2>&1 &
+client=$!
+fetch --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:1081/ | cmp - data ||
+    fail "main tunnel without recovery"
+for _ in $(seq 100); do
+    grep -q 'status 501' no-repair.log && break
+    sleep 0.1
+done
+grep -q 'status 501' no-repair.log || fail "expected an explicit refusal of recovery"
+kill "$client"
+wait "$client" || true
+echo "recovery disabled: repair declined, main tunnel OK"
 
 # Restart TCP and stop HTTP/3. Neither service may own the other's port.
 start_envoy tcp

@@ -3,10 +3,10 @@
 #     envoy --disable-hot-restart -c envoy-front.yaml
 #     envoy --disable-hot-restart -c envoy-front-tcp.yaml
 #
-# server.toml needs `listen = "127.0.0.1:8443"` and `front = { port = 443 }`.
-# Or generate with kanade-server --config server.toml --render-envoy DOMAIN.
-# To change here: the logins (two places for each user), the server's name
-# (`sni`), the certificate, and the website's address.
+# Template only. Never deploy the sample login. The unrendered example shows
+# the legacy loopback TCP endpoint. For server.toml with a private front.socket,
+# redirect kanade-server --config server.toml --render-envoy DOMAIN to a
+# private file. Review the website, certificate and CA paths before use.
 layered_runtime:
   layers:
     - name: static
