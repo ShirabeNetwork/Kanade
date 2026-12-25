@@ -88,6 +88,8 @@ def main(program, triple, target):
     if system in LIBRARY:
         example = example.replace("libcronet.so", LIBRARY[system])
     (out / config).write_text(example, "utf-8")
+    if program == "kanade-server":
+        shutil.copy(ROOT / "examples" / "envoy.yaml", out)
     print(shutil.make_archive(str(out), "zip" if windows else "gztar", out.parent, name))
 
 

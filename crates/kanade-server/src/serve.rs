@@ -1,7 +1,7 @@
 //! Connections and requests.
 
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -13,7 +13,9 @@ use kanade_proto::pairing::{self, Token, Tokens};
 use kanade_proto::recovery::Role;
 use kanade_proto::{bound, datagram, padding, target::Target};
 use quinn::congestion::{BbrConfig, ControllerFactory, CubicConfig};
-use quinn::{Endpoint, IdleTimeout, Runtime, TokioRuntime, TransportConfig, VarInt};
+use quinn::{
+    Endpoint, IdleTimeout, MtuDiscoveryConfig, Runtime, TokioRuntime, TransportConfig, VarInt,
+};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -24,6 +26,7 @@ use crate::config::{Config, Congestion, Tls};
 use crate::envoy::request::Request;
 use crate::envoy::{self, code, endpoint, tls};
 use crate::http3::{self, RecvStream, SendStream, WrongLength, dated};
+use crate::known::Known;
 use crate::tap::Tap;
 use crate::udp::{self, Bound, Flows, Sockets};
 use crate::{fallback, tunnel};
@@ -45,6 +48,9 @@ struct Shared {
     allow_private: bool,
     tap: Arc<Tap>,
     tokens: Mutex<Tokens<quinn::Connection>>,
+    known: Known,
+    /// For connections from known addresses.
+    known_config: Mutex<Arc<quinn::ServerConfig>>,
 }
 
 /// A bound server.
@@ -66,7 +72,7 @@ impl std::fmt::Debug for Server {
 impl Server {
     /// Load the certificate and bind the socket. Needs a tokio runtime.
     pub fn bind(config: Config) -> Result<Self> {
-        let server_config = server_config(&config.tls, config.congestion)?;
+        let [server_config, known_config] = server_configs(&config.tls, config.congestion)?;
         let runtime = Arc::new(TokioRuntime);
         let socket = udp_socket(config.listen)
             .with_context(|| format!("cannot listen on {}", config.listen))?;
@@ -83,6 +89,8 @@ impl Server {
             allow_private: config.allow_private_targets,
             tap,
             tokens: Mutex::default(),
+            known: Known::default(),
+            known_config: Mutex::new(Arc::new(known_config)),
         };
         Ok(Self {
             endpoint,
@@ -98,8 +106,9 @@ impl Server {
 
     /// Read the certificate again, for connections from now on.
     pub fn reload_certificate(&self) -> Result<()> {
-        let config = server_config(&self.tls, self.congestion)?;
+        let [config, known_config] = server_configs(&self.tls, self.congestion)?;
         self.endpoint.set_server_config(Some(config));
+        *self.shared.known_config() = Arc::new(known_config);
         Ok(())
     }
 
@@ -141,7 +150,8 @@ fn udp_socket(listen: SocketAddr) -> Result<std::net::UdpSocket> {
     Ok(socket.into())
 }
 
-fn server_config(tls: &Tls, congestion: Congestion) -> Result<quinn::ServerConfig> {
+/// How to treat strangers, and how known addresses.
+fn server_configs(tls: &Tls, congestion: Congestion) -> Result<[quinn::ServerConfig; 2]> {
     let certificates = CertificateDer::pem_file_iter(&tls.certificate)
         .and_then(Iterator::collect::<Result<Vec<_>, _>>)
         .with_context(|| format!("certificate {}", tls.certificate.display()))?;
@@ -156,6 +166,17 @@ fn server_config(tls: &Tls, congestion: Congestion) -> Result<quinn::ServerConfi
     tls.alpn_protocols = vec![b"h3".to_vec()];
     tls::issue_tickets(&mut tls)?;
 
+    let crypto = Arc::new(tls::Config::new(tls)?);
+    let mut config = quinn::ServerConfig::new(crypto, endpoint::token_key());
+    endpoint::issue_tokens(&mut config);
+    let mut known = config.clone();
+    config.transport_config(Arc::new(transport(congestion, None)));
+    let discovery = MtuDiscoveryConfig::default();
+    known.transport_config(Arc::new(transport(congestion, Some(discovery))));
+    Ok([config, known])
+}
+
+fn transport(congestion: Congestion, discovery: Option<MtuDiscoveryConfig>) -> TransportConfig {
     let mut transport = TransportConfig::default();
     transport
         .max_concurrent_bidi_streams(envoy::MAX_STREAMS.into())
@@ -164,7 +185,7 @@ fn server_config(tls: &Tls, congestion: Congestion) -> Result<quinn::ServerConfi
         .receive_window(envoy::CONNECTION_WINDOW.into())
         .send_window(SEND_WINDOW.into())
         .datagram_send_buffer_size(DATAGRAM_BUFFER)
-        .mtu_discovery_config(None)
+        .mtu_discovery_config(discovery)
         .initial_rtt(envoy::INITIAL_RTT)
         .max_idle_timeout(Some(IdleTimeout::from(VarInt::from_u32(
             envoy::IDLE_TIMEOUT_MS,
@@ -175,15 +196,15 @@ fn server_config(tls: &Tls, congestion: Congestion) -> Result<quinn::ServerConfi
             }
             Congestion::Cubic => Arc::new(CubicConfig::default()),
         });
-    let crypto = Arc::new(tls::Config::new(tls)?);
-    let mut config = quinn::ServerConfig::new(crypto, endpoint::token_key());
-    config.transport_config(Arc::new(transport));
-    endpoint::issue_tokens(&mut config);
-    Ok(config)
+    transport
 }
 
 async fn connection(shared: Arc<Shared>, incoming: quinn::Incoming) -> Result<()> {
-    let mut connecting = endpoint::accept(incoming)?;
+    let config = shared
+        .known
+        .contains(Instant::now(), incoming.remote_address().ip())
+        .then(|| Arc::clone(&shared.known_config()));
+    let mut connecting = endpoint::accept(incoming, config)?;
     // Only then is it known that the client allows streams.
     timeout(HANDSHAKE_TIMEOUT, connecting.handshake_data()).await??;
     // What the server says first goes out with its part of the handshake.
@@ -225,6 +246,11 @@ fn value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 }
 
 impl Shared {
+    fn known_config(&self) -> MutexGuard<'_, Arc<quinn::ServerConfig>> {
+        let config = self.known_config.lock();
+        config.unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The user a request comes from. Looks at all of them, so that the time
     /// it takes does not tell which names exist.
     fn authenticate(&self, headers: &HeaderMap) -> Option<usize> {
@@ -327,6 +353,8 @@ impl Shared {
             };
             return send.answer(status).await;
         };
+        self.known
+            .insert(Instant::now(), quic.remote_address().ip());
         if let Some(protocol) = &request.protocol {
             let bind = value(headers, bound::BIND_HEADER) == Some(bound::BIND_VALUE);
             let target = match datagram::parse_path(&request.path) {

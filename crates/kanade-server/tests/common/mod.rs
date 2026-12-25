@@ -81,12 +81,14 @@ struct Connection {
     requests: Requests,
     quic: quinn::Connection,
     flows: Arc<std::sync::Mutex<HashMap<u64, Received>>>,
+    datagrams: Arc<AtomicUsize>,
 }
 
 impl Connection {
     /// Hand every datagram to its flow.
     async fn read_datagrams(self) {
         while let Ok(datagram) = self.quic.read_datagram().await {
+            self.datagrams.fetch_add(1, Ordering::Relaxed);
             let (id, payload) = take_varint(&datagram).unwrap();
             if let Some(flow) = self.flows.lock().unwrap().get(&id) {
                 let _ = flow.send(datagram.slice_ref(payload));
@@ -132,6 +134,8 @@ pub struct H3 {
     connection: Mutex<Option<Connection>>,
     /// Pass on requests for bound UDP flows as such.
     pub bind: bool,
+    /// How many datagrams have come.
+    pub datagrams: Arc<AtomicUsize>,
 }
 
 impl H3 {
@@ -156,6 +160,7 @@ impl H3 {
             address,
             connection: Mutex::new(None),
             bind: true,
+            datagrams: Arc::default(),
         }
     }
 
@@ -181,6 +186,7 @@ impl H3 {
             requests,
             quic,
             flows: Arc::default(),
+            datagrams: Arc::clone(&self.datagrams),
         };
         tokio::spawn(new.clone().read_datagrams());
         connection.insert(new).clone()

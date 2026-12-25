@@ -4,6 +4,7 @@ mod common;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use common::{H3, Running, USER, echo, lossy, server};
@@ -308,6 +309,28 @@ async fn udp_packets_of_every_size() {
     }
     while let Some(done) = senders.join_next().await {
         done.unwrap();
+    }
+}
+
+/// Strangers never get larger packets than from Envoy.
+#[tokio::test(flavor = "multi_thread")]
+async fn users_get_larger_packets_the_second_time() {
+    let server = server(None, true);
+    let echo = udp_echo().await;
+    for pieces in [2, 1] {
+        let h3 = H3::new(&server, server.address);
+        let datagrams = Arc::clone(&h3.datagrams);
+        let credentials = Credentials::new(USER.0, USER.1).unwrap();
+        let client = Arc::new(Client::new(h3, credentials));
+        let socket = udp_socket(forward_udp(echo, &client)).await;
+        socket.send(b"hello").await.unwrap();
+        receive(&socket).await;
+        // For trying which packets arrive.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let before = datagrams.load(Ordering::Relaxed);
+        socket.send(&[7; 1300]).await.unwrap();
+        assert_eq!(receive(&socket).await, [7; 1300]);
+        assert_eq!(datagrams.load(Ordering::Relaxed) - before, pieces);
     }
 }
 

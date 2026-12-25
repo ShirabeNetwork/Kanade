@@ -1,3 +1,5 @@
+**New in 0.2.0:** whoever probes the server without being a user now finds [Envoy](https://github.com/ShirabeNetwork/Kanade/blob/main/docs/manual.md#what-strangers-see) in front of a website: the same handshake, headers, errors and resets as Envoy 1.40.2, compared with the real one for every change. Update the server for it; clients and servers of 0.1.0 and 0.2.0 work together.
+
 `kanade-client` and `kanade-server`, ready to run. The [technical manual](https://github.com/ShirabeNetwork/Kanade/blob/main/docs/manual.md) explains how to set them up.
 
 | | Linux x64, arm64 | macOS arm64, x64 | Windows x64 |

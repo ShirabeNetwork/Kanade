@@ -12,6 +12,7 @@ pub mod config;
 mod envoy;
 mod fallback;
 mod http3;
+mod known;
 pub mod link;
 mod reach;
 mod serve;

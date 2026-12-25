@@ -73,6 +73,8 @@ pub async fn forward(
         }
     };
     tokio::select! {
+        // A body of the wrong length matters more than any answer.
+        biased;
         r = upload => r,
         r = answer => r,
     }

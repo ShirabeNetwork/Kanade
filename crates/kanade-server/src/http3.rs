@@ -25,7 +25,7 @@ const READ_SIZE: usize = 64 * 1024;
 /// `quinn` sends frames about streams before the data of streams, and what
 /// is waiting when a stream is reset it does not send at all. After this
 /// time, everything has left that could.
-const FLUSH_TIME: Duration = Duration::from_millis(2);
+const FLUSH_TIME: Duration = Duration::from_millis(5);
 
 fn varint(code: u64) -> VarInt {
     VarInt::from_u64(code).unwrap_or(VarInt::MAX)
@@ -236,14 +236,11 @@ impl RecvStream {
                 () = std::future::ready(()) => None,
             };
         }
-        let missing = self.missing;
-        match &self.peeked {
-            Some(None) if missing.is_some_and(|n| n > 0) => Err(WrongLength.into()),
-            Some(Some(data)) if missing.is_some_and(|n| n < data.len() as u64) => {
-                Err(WrongLength.into())
-            }
-            peeked => Ok(matches!(peeked, Some(None))),
+        let ended = matches!(self.peeked, Some(None));
+        if ended && self.missing.is_some_and(|n| n > 0) {
+            return Err(WrongLength.into());
         }
+        Ok(ended)
     }
 
     /// Read to the end, for nobody.

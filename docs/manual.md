@@ -42,7 +42,7 @@ Downloads depend on the server's congestion control, whatever the client chooses
 UDP is carried by HTTP/3 requests too, but the packets travel in QUIC datagrams next to the streams. QUIC neither sends a lost datagram again nor puts datagrams in order, and neither does kanade: a packet is handed over the moment it arrives, and no packet waits for another. In a stream, every packet behind a lost one would.
 
 - *Loss.* With `b2on`, UDP loses what the network loses; congestion control only decides when packets leave. With `recovery`, most lost packets are rebuilt a few milliseconds later, but anything above a few Mbit/s is slowed down as uploads are.
-- *Size.* Chromium's QUIC packets have 1250 bytes and stay like that, so 1210 bytes of UDP payload fit into one, or 1190 if the server's address is IPv6. In [bound flows](#bound-flows) it is 7 bytes less, or 19 for targets with an IPv6 address. A larger packet is cut into parts, at most four, and put together at the other end. Up to 4600 bytes always work; a little more does as long as the server's own packets are not at QUIC's minimum of 1200 bytes. Still larger ones are dropped. Only that packet waits for its parts, half a second at most; if one of them is lost, the packet is. So cut packets get lost about twice as often.
+- *Size.* Chromium's QUIC packets have 1250 bytes and stay like that, so 1210 bytes of UDP payload fit into one, or 1190 if the server's address is IPv6. The server's packets have [1200 bytes](#what-strangers-see), enough for 1160, unless one of its users has connected from the same address within a day: then the server finds out what the network can carry, often enough for 1400. In [bound flows](#bound-flows) it is 7 bytes less, or 19 for targets with an IPv6 address. A larger packet is cut into parts, at most four, and put together at the other end. Up to 4600 bytes always work; a little more does as long as the server's own packets are not at QUIC's minimum of 1200 bytes. Still larger ones are dropped. Only that packet waits for its parts, half a second at most; if one of them is lost, the packet is. So cut packets get lost about twice as often.
 - *Congestion.* When the connection cannot keep up, packets are dropped after about one round trip, not queued. A new connection sends slowly at first, so a sudden burst of some 40 kB right at the start loses packets.
 
 **Browsers.** The HTTP/3 of a website fits through, but every full packet a browser sends is cut in two, and a second congestion control runs inside the first. In [the measurements](#udp-1) TCP through the same tunnel was faster in every case. Whatever sends a browser's traffic here should therefore block UDP port 443, so that the browser uses TCP. Browsers that use this client as their SOCKS5 proxy do that by themselves: none of them sends UDP over SOCKS5 today.
@@ -104,6 +104,7 @@ To everybody who is not a user, this server looks like [Envoy](https://www.envoy
 
 - the handshake: transport parameters, session tickets, address tokens and the errors of a failed one;
 - connection IDs, stateless resets and version negotiation;
+- the size of packets, and what is repeated for a client that falls silent during the handshake;
 - the control stream, and how headers and packets are written;
 - what happens to malformed frames, headers and requests, down to the error codes and texts.
 
@@ -121,6 +122,8 @@ KNOWN
 The Envoy it is compared with has this configuration, apart from certificate and route: `allow_extended_connect`, `disable_qpack`, `max_concurrent_streams: 512`, `server_header_transformation: PASS_THROUGH`, `suppress_envoy_headers`, `enable_early_data: false`, and a route `timeout` of `0s`. None of Envoy's code is in this server.
 
 **What this costs.** Envoy derives the token of a stateless reset from the connection ID with a public hash. This server has to do the same, so somebody who sees the packets of a connection can end it with a single forged packet, as with every Envoy. They cannot read or change it. The client connects again.
+
+Envoy also never sends packets of more than 1200 bytes, so more UDP packets have to be cut. This server therefore remembers for a day, in memory, from which addresses users have authenticated, and tries larger packets on later connections from there. A stranger at such an address could notice that.
 
 ## 3. libcronet
 

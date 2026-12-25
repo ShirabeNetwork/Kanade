@@ -64,10 +64,17 @@ pub fn token_key() -> Arc<dyn HandshakeTokenKey> {
     Arc::new(TokenKey(random()))
 }
 
-/// Start a connection, with an ID that comes from the client's.
-pub fn accept(incoming: Incoming) -> Result<Connecting, ConnectionError> {
+/// Start a connection, with an ID that comes from the client's. `config` is
+/// used instead of the endpoint's.
+pub fn accept(
+    incoming: Incoming,
+    config: Option<Arc<ServerConfig>>,
+) -> Result<Connecting, ConnectionError> {
     NEXT.set(Some(derived(&incoming.orig_dst_cid())));
-    let connecting = incoming.accept();
+    let connecting = match config {
+        Some(config) => incoming.accept_with(config),
+        None => incoming.accept(),
+    };
     NEXT.set(None);
     connecting
 }
