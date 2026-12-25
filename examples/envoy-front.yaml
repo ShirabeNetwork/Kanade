@@ -71,13 +71,22 @@ static_resources:
                             headers:
                               - name: proxy-authorization
                                 string_match: { exact: "Basic YWxpY2U6c2VjcmV0" }
+                              - { name: upgrade, present_match: true }
+                          route:
+                            cluster: kanade-udp
+                            timeout: 0s
+                            idle_timeout: 0s
+                            upgrade_configs: [{ upgrade_type: CONNECT-UDP }]
+                        - match:
+                            connect_matcher: {}
+                            headers:
+                              - name: proxy-authorization
+                                string_match: { exact: "Basic YWxpY2U6c2VjcmV0" }
                           route:
                             cluster: kanade
                             timeout: 0s
                             idle_timeout: 0s
-                            upgrade_configs:
-                              - upgrade_type: CONNECT
-                              - upgrade_type: CONNECT-UDP
+                            upgrade_configs: [{ upgrade_type: CONNECT }]
                           request_headers_to_add:
                             - header: { key: x-kanade-peer, value: "%DOWNSTREAM_REMOTE_ADDRESS%" }
                               append_action: OVERWRITE_IF_EXISTS_OR_ADD
@@ -122,9 +131,25 @@ static_resources:
         endpoints:
           - lb_endpoints:
               - endpoint: { address: { socket_address: { address: 127.0.0.1, port_value: 8080 } } }
+    # HTTP/2 without TLS: all that stays on this machine and needs neither
+    # encryption nor small packets.
     - name: kanade
       load_assignment:
         cluster_name: kanade
+        endpoints:
+          - lb_endpoints:
+              - endpoint: { address: { socket_address: { address: 127.0.0.1, port_value: 8443 } } }
+      typed_extension_protocol_options:
+        envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+          "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+          explicit_http_config:
+            http2_protocol_options:
+              allow_connect: true
+              initial_stream_window_size: 8388608
+              initial_connection_window_size: 134217728
+    - name: kanade-udp
+      load_assignment:
+        cluster_name: kanade-udp
         endpoints:
           - lb_endpoints:
               - endpoint: { address: { socket_address: { address: 127.0.0.1, port_value: 8443 } } }

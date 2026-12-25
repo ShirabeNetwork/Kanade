@@ -1,5 +1,6 @@
-//! One CONNECT tunnel between an HTTP/3 stream and a TCP connection.
+//! One CONNECT tunnel between an HTTP stream and a TCP connection.
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -19,6 +20,35 @@ use crate::reach::{Access, access};
 
 pub type SendStream = RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
 pub type RecvStream = RequestStream<h3_quinn::RecvStream, Bytes>;
+
+/// What the client sends in a stream.
+pub trait Source: Send {
+    /// The next piece, or `None` at a proper end.
+    fn next(&mut self) -> impl Future<Output = Result<Option<impl Buf + Send>>> + Send;
+}
+
+/// The other direction. Whoever drops it without an [`end`](Self::end) has to
+/// reset the stream.
+pub trait Sink: Send {
+    fn data(&mut self, data: Bytes) -> impl Future<Output = Result<()>> + Send;
+    fn end(&mut self) -> impl Future<Output = Result<()>> + Send;
+}
+
+impl Source for RecvStream {
+    async fn next(&mut self) -> Result<Option<impl Buf + Send>> {
+        Ok(self.recv_data().await?)
+    }
+}
+
+impl Sink for SendStream {
+    async fn data(&mut self, data: Bytes) -> Result<()> {
+        Ok(self.send_data(data).await?)
+    }
+
+    async fn end(&mut self) -> Result<()> {
+        Ok(self.finish().await?)
+    }
+}
 
 /// For all addresses of a target together.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -54,8 +84,8 @@ pub async fn connect(target: &Target, allow_private: bool) -> Result<TcpStream> 
 
 /// Copy both ways until both directions have ended or one has failed.
 pub async fn run(
-    send: &mut SendStream,
-    recv: &mut RecvStream,
+    send: &mut impl Sink,
+    recv: &mut impl Source,
     tcp: TcpStream,
     padded: bool,
 ) -> Result<()> {
@@ -77,11 +107,11 @@ pub async fn run(
 }
 
 async fn upload(
-    recv: &mut RecvStream,
+    recv: &mut impl Source,
     target: &mut WriteHalf<'_>,
     mut unpadder: Option<Unpadder>,
 ) -> Result<()> {
-    while let Some(mut data) = recv.recv_data().await? {
+    while let Some(mut data) = recv.next().await? {
         while data.has_remaining() {
             let chunk = data.chunk();
             let len = chunk.len();
@@ -107,7 +137,7 @@ async fn upload(
 
 async fn download(
     target: &mut ReadHalf<'_>,
-    send: &mut SendStream,
+    send: &mut impl Sink,
     mut padder: Option<Padder>,
 ) -> Result<()> {
     let mut buf = BytesMut::new();
@@ -130,8 +160,7 @@ async fn download(
             }
             None => buf.split().freeze(),
         };
-        send.send_data(data).await?;
+        send.data(data).await?;
     }
-    send.finish().await?;
-    Ok(())
+    send.end().await
 }

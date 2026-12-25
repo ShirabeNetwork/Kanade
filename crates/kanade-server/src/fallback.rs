@@ -42,8 +42,8 @@ impl fmt::Display for Aborted {
 
 impl std::error::Error for Aborted {}
 
-/// Send a response without a body.
-pub async fn refuse(send: &mut SendStream, status: StatusCode) -> Result<()> {
+/// A response without a body.
+pub fn refusal(status: StatusCode) -> Response<()> {
     let mut response = Response::new(());
     *response.status_mut() = status;
     let headers = response.headers_mut();
@@ -51,7 +51,11 @@ pub async fn refuse(send: &mut SendStream, status: StatusCode) -> Result<()> {
     if status == StatusCode::METHOD_NOT_ALLOWED {
         headers.insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
     }
-    send.send_response(response).await?;
+    response
+}
+
+pub async fn refuse(send: &mut SendStream, status: StatusCode) -> Result<()> {
+    send.send_response(refusal(status)).await?;
     send.finish().await?;
     Ok(())
 }

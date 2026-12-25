@@ -13,6 +13,8 @@ mod fallback;
 #[cfg(target_os = "linux")]
 mod front;
 pub mod link;
+#[cfg(target_os = "linux")]
+mod plain;
 mod reach;
 mod serve;
 mod tap;

@@ -29,8 +29,10 @@ use crate::config::{Config, Congestion, Tls};
 use crate::fallback;
 #[cfg(target_os = "linux")]
 use crate::front::{Front, PEER_HEADER};
+#[cfg(target_os = "linux")]
+use crate::plain::{self, FromFront, ToFront};
 use crate::tap::{ConnectionIds, Tap};
-use crate::tunnel::{self, RecvStream, SendStream};
+use crate::tunnel::{self, RecvStream, SendStream, Sink, Source};
 use crate::udp::{self, Bound, Flows, Sockets};
 
 /// Tunnels per connection. A client opens one connection for all of them.
@@ -81,6 +83,8 @@ struct Shared {
 pub struct Server {
     endpoint: Endpoint,
     shared: Arc<Shared>,
+    #[cfg(target_os = "linux")]
+    plain: Option<tokio::net::TcpListener>,
     tls: Tls,
     congestion: Congestion,
 }
@@ -109,6 +113,14 @@ impl Server {
             Arc::clone(&tap) as _,
             runtime,
         )?;
+        #[cfg(target_os = "linux")]
+        let plain = match &config.front {
+            Some(_) => Some(
+                plain::listen(config.listen)
+                    .with_context(|| format!("cannot listen on {}, TCP", config.listen))?,
+            ),
+            None => None,
+        };
         let shared = Shared {
             users: config.credentials()?,
             fallback: config.fallback.upstream,
@@ -124,6 +136,8 @@ impl Server {
         Ok(Self {
             endpoint,
             shared: Arc::new(shared),
+            #[cfg(target_os = "linux")]
+            plain,
             tls: config.tls,
             congestion: config.congestion,
         })
@@ -142,6 +156,35 @@ impl Server {
 
     /// Serve until [`close`](Self::close).
     pub async fn run(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some(plain) = &self.plain {
+            tokio::select! {
+                () = self.http3() => {}
+                () = self.http2(plain) => {}
+            }
+            return;
+        }
+        self.http3().await;
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn http2(&self, listener: &tokio::net::TcpListener) {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                // Too many open files, for example. That can pass.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            };
+            let shared = Arc::clone(&self.shared);
+            tokio::spawn(async move {
+                if let Err(e) = front_connection(shared, tcp).await {
+                    tracing::debug!("connection from the front: {e:#}");
+                }
+            });
+        }
+    }
+
+    async fn http3(&self) {
         while let Some(incoming) = self.endpoint.accept().await {
             let shared = Arc::clone(&self.shared);
             tokio::spawn(async move {
@@ -250,6 +293,22 @@ async fn connection(shared: Arc<Shared>, incoming: quinn::Incoming) -> Result<()
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+async fn front_connection(shared: Arc<Shared>, tcp: tokio::net::TcpStream) -> Result<()> {
+    let mut http =
+        plain::handshake(tcp, 4 * MAX_STREAMS, STREAM_WINDOW, 4 * CONNECTION_WINDOW).await?;
+    while let Some(request) = http.accept().await {
+        let (request, respond) = request?;
+        let shared = Arc::clone(&shared);
+        tokio::spawn(async move {
+            if let Err(e) = shared.front_request(request, respond).await {
+                tracing::debug!("request from the front: {e:#}");
+            }
+        });
+    }
+    Ok(())
+}
+
 fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name)?.to_str().ok()
 }
@@ -329,17 +388,8 @@ impl Shared {
                 return fallback::refuse(send, StatusCode::BAD_GATEWAY).await;
             }
         };
-        let padded = padding::choose(
-            header(headers, padding::REQUEST_HEADER),
-            headers.contains_key(padding::PADDING_HEADER),
-        );
-        let mut response = Response::builder();
-        if padded {
-            response = response
-                .header(padding::PADDING_HEADER, padding::header_value(random()))
-                .header(padding::REPLY_HEADER, "1");
-        }
-        send.send_response(response.body(())?).await?;
+        let (response, padded) = accept(headers)?;
+        send.send_response(response).await?;
         let result = tunnel::run(send, &mut recv, tcp, padded).await;
         if result.is_err() {
             recv.stop_sending(Code::H3_CONNECT_ERROR);
@@ -426,9 +476,23 @@ impl Shared {
         send: &mut SendStream,
     ) -> Result<()> {
         let (proxy, flow) = self.proxy(quic, headers);
+        send.send_response(self.offer(proxy, flow, user, headers)?)
+            .await?;
+        send.finish().await?;
+        Ok(())
+    }
+
+    /// The answer to a client that wants recovery.
+    fn offer(
+        &self,
+        proxy: Proxy,
+        flow: Option<Flow>,
+        user: usize,
+        headers: &HeaderMap,
+    ) -> Result<Response<()>> {
         let (Some(pairing::VERSION), Some(flow)) = (header(headers, pairing::VERSION_HEADER), flow)
         else {
-            return fallback::refuse(send, StatusCode::NOT_IMPLEMENTED).await;
+            return Ok(fallback::refusal(StatusCode::NOT_IMPLEMENTED));
         };
         let token = Token::new(random());
         self.tokens
@@ -442,9 +506,14 @@ impl Shared {
             .header(pairing::TOKEN_HEADER, secret)
             .header(pairing::FLOW_HEADER, flow.to_hex())
             .body(())?;
-        send.send_response(response).await?;
-        send.finish().await?;
-        Ok(())
+        Ok(response)
+    }
+
+    /// The connection that a client's token is for.
+    fn redeem(&self, user: usize, headers: &HeaderMap) -> Option<(Token, Proxy)> {
+        let token = header(headers, pairing::TOKEN_HEADER).and_then(Token::parse)?;
+        let mut tokens = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
+        Some((token, tokens.redeem(&token, user, Instant::now())?))
     }
 
     /// Turn this stream into the recovery channel of another connection.
@@ -455,17 +524,27 @@ impl Shared {
         send: &mut SendStream,
         mut recv: RecvStream,
     ) -> Result<()> {
-        let token = header(headers, pairing::TOKEN_HEADER).and_then(Token::parse);
-        let proxy = token.and_then(|token| {
-            let mut tokens = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
-            Some((token, tokens.redeem(&token, user, Instant::now())?))
-        });
-        let Some((token, proxy)) = proxy else {
+        let Some((token, proxy)) = self.redeem(user, headers) else {
             return fallback::refuse(send, StatusCode::FORBIDDEN).await;
         };
-        let link = Arc::new(Link::new(Role::Server));
         send.send_response(Response::new(())).await?;
-        let result = match proxy {
+        let result = self.channel(&token, proxy, send, &mut recv).await;
+        recv.stop_sending(Code::H3_NO_ERROR);
+        result?;
+        send.finish().await?;
+        Ok(())
+    }
+
+    /// Recovery for `proxy`, until that or the channel ends.
+    async fn channel(
+        &self,
+        token: &Token,
+        proxy: Proxy,
+        send: &mut impl Sink,
+        recv: &mut impl Source,
+    ) -> Result<()> {
+        let link = Arc::new(Link::new(Role::Server));
+        match proxy {
             Proxy::Ours(proxy) => {
                 let client = proxy.remote_address();
                 let attached = self.tap.attach(client, Arc::clone(&link));
@@ -498,20 +577,98 @@ impl Shared {
                 drop(attached);
                 result
             }
+        }
+    }
+}
+
+/// The answer to a client that gets its tunnel, and whether that is padded.
+fn accept(headers: &HeaderMap) -> Result<(Response<()>, bool)> {
+    let padded = padding::choose(
+        header(headers, padding::REQUEST_HEADER),
+        headers.contains_key(padding::PADDING_HEADER),
+    );
+    let mut response = Response::builder();
+    if padded {
+        response = response
+            .header(padding::PADDING_HEADER, padding::header_value(random()))
+            .header(padding::REPLY_HEADER, "1");
+    }
+    Ok((response.body(())?, padded))
+}
+
+#[cfg(target_os = "linux")]
+impl Shared {
+    /// A request for a TCP tunnel or for recovery, passed on by the front.
+    async fn front_request(
+        &self,
+        request: Request<h2::RecvStream>,
+        mut respond: h2::server::SendResponse<Bytes>,
+    ) -> Result<()> {
+        let (head, body) = request.into_parts();
+        let headers = &head.headers;
+        let authority = head.uri.authority().map_or("", |a| a.as_str());
+        let mut refuse = |status| -> Result<()> {
+            respond.send_response(fallback::refusal(status), true)?;
+            Ok(())
         };
-        recv.stop_sending(Code::H3_NO_ERROR);
-        result?;
-        send.finish().await?;
-        Ok(())
+        if head.method != Method::CONNECT || head.extensions.get::<h2::ext::Protocol>().is_some() {
+            return refuse(StatusCode::NOT_IMPLEMENTED);
+        }
+        let Some(user) = self.authenticate(headers) else {
+            return refuse(StatusCode::METHOD_NOT_ALLOWED);
+        };
+        let mut recv = FromFront::new(body);
+        let mut send;
+        let result = match authority {
+            pairing::PAIR_AUTHORITY => {
+                let client = header(headers, PEER_HEADER).and_then(|a| a.parse().ok());
+                let (Some(front), Some(client)) = (&self.front, client) else {
+                    return refuse(StatusCode::NOT_IMPLEMENTED);
+                };
+                let answer = self.offer(Proxy::Front(client), front.flow(client), user, headers)?;
+                respond.send_response(answer, true)?;
+                return Ok(());
+            }
+            pairing::JOIN_AUTHORITY => {
+                let Some((token, proxy)) = self.redeem(user, headers) else {
+                    return refuse(StatusCode::FORBIDDEN);
+                };
+                send = ToFront(respond.send_response(Response::new(()), false)?);
+                let result = self.channel(&token, proxy, &mut send, &mut recv).await;
+                match result {
+                    Ok(()) => send.end().await,
+                    Err(e) => Err(e),
+                }
+            }
+            _ => {
+                let Ok(target) = authority.parse::<Target>() else {
+                    return refuse(StatusCode::BAD_REQUEST);
+                };
+                let tcp = match tunnel::connect(&target, self.allow_private).await {
+                    Ok(tcp) => tcp,
+                    Err(e) => {
+                        tracing::debug!("{target}: {e:#}");
+                        return refuse(StatusCode::BAD_GATEWAY);
+                    }
+                };
+                let (response, padded) = accept(headers)?;
+                send = ToFront(respond.send_response(response, false)?);
+                tunnel::run(&mut send, &mut recv, tcp, padded).await
+            }
+        };
+        if result.is_err() {
+            send.abort();
+        }
+        result
     }
 }
 
 async fn read_channel(
     link: &Link,
     inject: impl Fn(Vec<Vec<u8>>),
-    recv: &mut RecvStream,
+    recv: &mut impl Source,
 ) -> Result<()> {
-    while let Some(mut data) = recv.recv_data().await? {
+    while let Some(mut data) = recv.next().await? {
         while data.has_remaining() {
             let chunk = data.chunk();
             let len = chunk.len();
@@ -522,10 +679,10 @@ async fn read_channel(
     Ok(())
 }
 
-async fn write_channel(link: &Link, send: &mut SendStream) -> Result<()> {
+async fn write_channel(link: &Link, send: &mut impl Sink) -> Result<()> {
     loop {
         let records = link.next_write().await;
-        send.send_data(records.into()).await?;
+        send.data(records.into()).await?;
     }
 }
 
