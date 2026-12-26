@@ -5,6 +5,8 @@
 > [!WARNING]
 > **Breaking change in 0.3.0.** Upgrade both endpoints, replace old configurations and regenerate all links. Do not rely on the 0.1.0 server for protection against active probing.
 >
+> **Shirabe users** should wait for a client release that explicitly supports Kanade 0.3.0 before switching servers. The standalone `kanade-client` and `kanade-server` from this release work together. See the [migration notes](https://github.com/ShirabeNetwork/Kanade/releases/tag/v0.3.0).
+>
 > Only [Envoy in front on Linux](skills/kanade/references/dual-envoy.md) is supported. Both TOML files must start with `min_version = "0.3.0"` before any table. All successful tunnels require the 0.3.0 protocol revision. No deployment guarantees that a proxy cannot be identified.
 
 > [!IMPORTANT]

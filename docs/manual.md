@@ -35,8 +35,8 @@ The first bytes of a tunnel are padded, because the sizes of a TLS handshake ins
 
 A QUIC client in the style of a browser uploads slowly when packets get lost for reasons other than congestion. The 0.3.0 client offers two modes. All connections request B2ON, including the optional repair connection.
 
-- **`b2on`** (default). The client asks its own QUIC stack for the `B2ON` connection option: BBRv2, which does not take every loss for congestion. Nothing about it is visible to the server or needs its support, and it adds no traffic.
-- **`b2on+recovery`**. Each side describes the packets it sends to the other over a second HTTP/3 connection. When packets are reported lost, the sender adds repairs, and the receiver rebuilds the missing packets and hands them to its QUIC stack as if they had arrived. The proxy connection is untouched: if the second connection fails, tunnels continue without it. The separate repair connection keeps Chromium’s default congestion control. Older clients through 0.2.0 did not request `B2ON` in this mode.
+- **`b2on`** (default). The client asks its own QUIC stack for the `B2ON` connection option: BBRv2, which does not take every loss for congestion. This mode needs no separate repair connection. The server cannot verify which congestion controller a peer actually uses.
+- **`b2on+recovery`**. Each side describes the packets it sends to the other over a second HTTP/3 connection. When packets are reported lost, the sender adds repairs, and the receiver rebuilds the missing packets and hands them to its QUIC stack as if they had arrived. The proxy connection is untouched: if the second connection fails, tunnels continue without it. Both connections request `B2ON`. Clients through 0.2.0 omitted `B2ON` in the old `recovery` mode.
 
 **Use `b2on` unless you want to experiment**, or mainly play or talk on a network that loses packets. [Section 7](#7-measurements) shows why.
 
@@ -68,7 +68,7 @@ The client needs [libcronet](#3-libcronet) in addition. On macOS the files have 
 
 ## 2. Running the server
 
-**Breaking upgrade.** Upgrade both endpoints and regenerate share links. Only the [Linux Envoy deployment](#envoy-in-front-of-the-server) is supported. Remove `[fallback]` entirely, including any empty table. Stage both Envoy configurations, the private HTTP/2 socket and the loopback HTTP/3 endpoint together. Use a separate public port for staging if clients cannot move at once.
+**Breaking upgrade.** Check all clients before changing a server. The standalone 0.3.0 programs work together. For Shirabe, wait for a build that explicitly supports the 0.3.0 wire format. Upgrade both endpoints and regenerate share links. Only the [Linux Envoy deployment](#envoy-in-front-of-the-server) is supported. Remove `[fallback]` entirely, including any empty table. Stage both Envoy configurations, the private HTTP/2 socket and the loopback HTTP/3 endpoint together. Use a separate public port for staging if clients cannot move at once.
 
 Both TOML files require the top-level string `min_version = "0.3.0"` before the first table. Specify a stable SemVer triple without leading zeroes, prerelease suffix or build metadata. The minimum cannot predate the compatibility floor (0.3.0) or exceed the installed version. A version declaration alone cannot enable an obsolete topology.
 
@@ -158,7 +158,7 @@ Upgrade clients and regenerate links together with the server and its Envoy conf
 
 - set `front.recovery = true` in the existing front table and grant `CAP_NET_RAW` to the backend. With either missing the main tunnel continues without repair;
 - both programs have to be in the same network namespace, so not in containers with addresses of their own;
-- the client has to connect over IPv4. Over IPv6 it goes on without `b2on+recovery`;
+- the client must connect over IPv4 for packet repair. Over IPv6 the main tunnel keeps B2ON and runs without repair.
 - packets must not be handed over in batches. The example switches that off for packets that arrive. For those that leave, `ethtool -k <interface>` must not show `tx-udp-segmentation: on`; `ethtool -K <interface> tx-udp-segmentation off` changes it. The server's log has a warning when it sees a batch.
 
 ### What strangers see
@@ -587,7 +587,7 @@ The address is that of the target on the way to the server and that of the sende
 
 ## 6. What it protects against, and what not
 
-**Trust boundary.** TLS 1.3 protects tunnel contents, targets and credentials up to the public HTTP/3 endpoint. That endpoint is Envoy. It can read the credentials and tunnel data. The HTTP/2 hop to the backend is plaintext and must stay on trusted loopback. Keep the HTTP/3 YAML private.
+**Trust boundary.** TLS 1.3 protects tunnel contents, targets and credentials up to the public HTTP/3 endpoint. That endpoint is Envoy. It can read the credentials and tunnel data. Envoy sends plaintext HTTP/2 over a private Unix socket for TCP tunnels and recovery requests. Restrict access to the backend and the HTTP/3 Envoy service. The loopback HTTP/3 hop carries CONNECT-UDP. Keep the HTTP/3 YAML private.
 
 **Active probing.** The 0.1.0 server could be identified even when its fallback returned the expected page. The 0.3.0 deployment uses Envoy for both public listeners. Site configuration, errors and traffic patterns can still reveal information.
 
