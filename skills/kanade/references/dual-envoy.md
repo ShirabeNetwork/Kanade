@@ -104,7 +104,7 @@ The generated configuration uses the shipped website address `127.0.0.1:8081` an
 
 **Migration from older releases.** Provision a new private Unix socket and the service groups below. A private TCP port no longer works for HTTP/2. Remove `[fallback]` even if it is empty. Set the top-level `min_version = "0.3.0"` in both TOML files and regenerate the secret HTTP/3 YAML and every link. Never install sample credentials. The backend and clients require `kanade-version: 0.3.0` on CONNECT, CONNECT-UDP and both repair requests, including their successful responses.
 
-Use `--loss b2on` or `--loss b2on+recovery` when issuing links. A link includes `min_version=0.3.0`, and a plus is encoded as `%2B`. Old links and `loss=recovery` fail. Test the new clients before cutover. Roll back both endpoints, configuration and links together.
+Use `--loss b2on` or `--loss b2on+recovery` when issuing links. A link includes `min_version=0.3.0`, and a plus is encoded as `%2B`. Old links and `loss=recovery` fail. Require padded UDP format 2 and version 2 recovery records on native clients. Verify small and four-part UDP echoes before cutover. Roll back both endpoints, configuration and links together.
 
 **Limitations.** The private Unix socket authorizes access to H2 through filesystem permissions. UDP still uses authenticated HTTP/3 over loopback. Keep the host and service accounts trusted. Stock [Envoy 1.40.2](https://github.com/envoyproxy/envoy/blob/v1.40.2/api/envoy/config/listener/v3/quic_config.proto) has no `stateless_reset_token_key` listener field. The public connection availability risk remains. An extra YAML field cannot fix it.
 

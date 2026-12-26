@@ -27,8 +27,7 @@ kanade-client ── HTTP/3 CONNECT ────► UDP Envoy ─┬─ H2 ─�
 
 The HTTP/2 tunnel hop exists only between the HTTP/3 Envoy and the local backend. The client always uses HTTP/3, including for a TCP target. UDP payloads use HTTP/3 datagrams on both hops.
 
-The client does not imitate a browser's HTTP/3. It loads libcronet, which is Chromium's network stack as a library, and asks it for one CONNECT tunnel per TCP connection. TLS, QUIC, congestion control and connection reuse are Chromium's.
-
+The client loads libcronet, which is Chromium's network stack as a library, and asks it for one CONNECT tunnel per TCP connection. TLS, QUIC, congestion control and connection reuse are Chromium's.
 
 The first bytes of a tunnel are padded, because the sizes of a TLS handshake inside another TLS connection are easy to recognize.
 
@@ -48,7 +47,7 @@ Downloads depend on the server's congestion control, whatever the client chooses
 UDP is carried by HTTP/3 requests too, but the packets travel in QUIC datagrams next to the streams. QUIC neither sends a lost datagram again nor puts datagrams in order, and neither does kanade: a packet is handed over the moment it arrives, and no packet waits for another. In a stream, every packet behind a lost one would.
 
 - *Loss.* With `b2on`, UDP loses what the network loses; congestion control only decides when packets leave. With `b2on+recovery`, some lost packets can be rebuilt later at the cost of extra upstream and downstream traffic.
-- *Size.* Chromium's QUIC packets have 1250 bytes and stay like that, so 1210 bytes of UDP payload fit into one, or 1190 if the server's address is IPv6. The server's packets have [1200 bytes](#what-strangers-see), enough for 1160, unless one of its users has connected from the same address within a day: then the server finds out what the network can carry, often enough for 1400. In [bound flows](#bound-flows) it is 7 bytes less, or 19 for targets with an IPv6 address. A larger packet is cut into parts, at most four, and put together at the other end. Up to 4600 bytes always work; a little more does as long as the server's own packets are not at QUIC's minimum of 1200 bytes. Still larger ones are dropped. Only that packet waits for its parts, half a second at most; if one of them is lost, the packet is. So cut packets get lost about twice as often.
+- *Size.* Each datagram carries a two-byte padding envelope and up to 63 zero bytes. Padding stops at the smaller of the next 64-byte boundary and the transport budget. A bound address takes 7 bytes for IPv4 or 19 for IPv6. Larger packets use up to four parts, each with its own envelope. A missing part loses just that packet after at most half a second. The practical limit depends on the path and the HTTP/3 stream ID. CI exercises 4600-byte echoes in both directions.
 - *Congestion.* When the connection cannot keep up, packets are dropped after about one round trip, not queued. A new connection sends slowly at first, so a sudden burst of some 40 kB right at the start loses packets.
 
 **Browsers.** The HTTP/3 of a website fits through, but every full packet a browser sends is cut in two, and a second congestion control runs inside the first. In [the measurements](#udp-1) TCP through the same tunnel was faster in every case. Whatever sends a browser's traffic here should therefore block UDP port 443, so that the browser uses TCP. Browsers that use this client as their SOCKS5 proxy do that by themselves: none of them sends UDP over SOCKS5 today.
@@ -124,7 +123,7 @@ Run two independent services. [`envoy-front-tcp.yaml`](../examples/envoy-front-t
 
 Use the same certificate and website address in both services. The HTTP/3 listener uses Envoy’s default QPACK settings and rejects TLS early data. The TCP service only serves the website. Both configurations reject unmatched CONNECT requests before the website route. A protocol error can be rejected earlier by the codec.
 
-Both website routes remove `Proxy-Authorization` and `X-Kanade-Peer` and preserve the site's `Authorization`. Both examples forward interim responses such as 103 Early Hints. With `proxy_100_continue` enabled, the website must handle `Expect: 100-continue` itself.
+Both website routes remove `Proxy-Authorization`, `X-Kanade-Peer` and `Kanade-Version` and preserve the site's `Authorization`. Both examples forward interim responses such as 103 Early Hints. With `proxy_100_continue` enabled, the website must handle `Expect: 100-continue` itself.
 
 Generate and validate the private HTTP/3 configuration as described below before starting either service. Run each command in its own service. Use absolute certificate paths or resolve them relative to its working directory. For hot restart, use [distinct base IDs](https://www.envoyproxy.io/docs/envoy/latest/operations/cli#cmdoption-base-id) in place of `--disable-hot-restart`.
 
@@ -270,25 +269,22 @@ Only in `b2on+recovery` mode. *A* is the proxy connection, *B* the second connec
         200                                  kanade-version: 0.3.0
 ```
 
-- The names cannot exist (RFC 6761), so a server without recovery fails the first request like any other unreachable target. The client then continues without recovery and asks again later.
+- The reserved names are under `.invalid`. When packet repair is disabled or unsupported for the peer address, the backend refuses pairing. The client keeps B2ON on the main connection.
 - `kanade-flow` is the connection ID in the packets the client sends on A. The client uses it to find A among its own connections.
 - A token is valid for ten seconds, once, and only for the user it was given to.
 - The first eight bytes of the token are the channel's **epoch**.
-- The channel is not padded.
+- Both endpoints use version 2 recovery records. There is no negotiation of version 1.
 
 ### 5.4 Channel
 
-The channel carries records in both directions. All integers are big-endian.
+The channel carries version 2 records in both directions. Integers are big-endian.
 
 ```text
- 0        2      3      4           5       6             14             22
- +--------+------+------+-----------+-------+-------------+--------------+-- - -
- | length | ver  | type | direction | 0     | epoch (u64) | number (u64) | body
- | (u16)  | = 1  |      |           |       |             |              |
- +--------+------+------+-----------+-------+-------------+--------------+-- - -
+ length (u16) | 02 | type (u8) | direction (u8) | pad (u8)
+ epoch (u64)  | number (u64) | zero bytes (pad) | body
 ```
 
-`length` counts what follows it, 20 to 4094 bytes; any other value means that the position in the stream is lost, and the channel must be closed. `direction` says which way the described packets travel: 0 to the server, 1 to the client. Records with an unknown version, type or epoch are skipped.
+`length` counts the bytes after the two-byte prefix. A value outside 20 to 4094 ends the channel. The encoder rounds the full record, including the prefix, up to a multiple of 64 bytes. It inserts `pad` zero bytes (0 to 63) **before** the body. Records with a bad alignment, invalid padding, or an unknown version, type or epoch are skipped. Direction 0 describes packets to the server and 1 describes packets to the client. Padding does not delay a record or change the reporting interval.
 
 | Type | Body | Sent by |
 |---|---|---|
@@ -317,17 +313,17 @@ Records, with the length prefix:
 ```text
 generation, to the server, epoch 0x0102030405060708, number 9, S = 40,
 tags 16 × aa and 16 × bb:
-  0038 01 01 00 00 0102030405060708 0000000000000009 02 00 0028
+  003e 02 01 00 06 0102030405060708 0000000000000009 000000000000 02 00 0028
   aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 
 repair, to the client, epoch 5, number 6, S = 34, coefficients 0 and 7,
 34 × cc:
-  003c 01 02 01 00 0000000000000005 0000000000000006 02 00 0022 00 07
+  003e 02 02 01 02 0000000000000005 0000000000000006 0000 02 00 0022 00 07
   cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 
 report, about packets to the server, epoch 5, number 7, window 200 ms,
 delay 50 ms, 80 expected, 72 arrived, 8 missing, 1 late, 6 rebuilt:
-  0030 01 03 00 00 0000000000000005 0000000000000007
+  003e 02 03 00 0e 0000000000000005 0000000000000007 0000000000000000000000000000
   000000c8 00000032 00000050 00000048 00000008 00000001 00000006
 ```
 
@@ -355,7 +351,7 @@ kanade://user:password@host[:port][/]?min_version=0.3.0[&loss=b2on|b2on%2Brecove
 |---|---|---|
 | `min_version` | required | Stable version using the TOML compatibility rules. |
 | `loss` | `b2on` | `b2on` or `b2on%2Brecovery`. A literal plus in this parameter is accepted. |
-| `padding` | `1` | `1` or `true`: offer padding; `0` or `false`: do not |
+| `padding` | `1` | `1` or `true` offers initial TCP padding. This setting never disables UDP or recovery padding. |
 | `extra-headers` | none | Headers for every CONNECT request, as NaiveProxy's `--extra-headers`: `Name: value` lines separated by CRLF or LF. Blank lines and white space around values are dropped. Names are HTTP tokens and must not repeat in any case; values have no control characters but tabs. At most 32 headers, 8192 bytes of names and values, and 16384 bytes of text |
 
 A client that cannot turn padding off or send extra headers still checks these parameters, then ignores them and tells the user. It must not refuse the link.
@@ -523,13 +519,21 @@ A flow is an extended CONNECT request (RFC 9220) as in RFC 9298, "Proxying UDP i
 | `kanade-version` | `0.3.0` |
 | `proxy-authorization` | as for tunnels |
 | `capsule-protocol` | `?1` |
-| `kanade-udp-parts` | `1`: the client can put packets together |
+| `kanade-udp-parts` | `2`, mandatory in both directions |
 
-A versioned 200 response opens the flow. `kanade-udp-parts: 1` in it says that the server can put packets together too; only then may either end send parts. Without the parts header, the flow carries only unfragmented RFC 9298 datagrams. The version handshake is still mandatory. Both ends ignore the capsules in the body, except in [bound flows](#bound-flows). The end of the body is the end of the flow.
+A versioned 200 response with a single `kanade-udp-parts: 2` header opens the flow. Missing, duplicate or older formats fail. Only [bound flows](#bound-flows) process capsules in the body. The end of the body closes the flow.
 
 The server announces `SETTINGS_ENABLE_CONNECT_PROTOCOL` and `SETTINGS_H3_DATAGRAM`; a server that does not has no UDP. The public Envoy routes reject CONNECT requests that lack valid credentials or the required revision with 403. The private backend independently verifies both before parsing the target and refuses a forbidden or unresolvable target with 502.
 
-An HTTP datagram (RFC 9297) of a flow starts with a context ID:
+Both directions use a Kanade-specific HTTP datagram context. Every datagram, including every fragment, has this envelope after the quarter stream ID.
+
+```text
+ 06 | pad (u8) | inner packet or part | zero bytes (pad)
+```
+
+`06` is a single byte. The encoder rounds the envelope including both header bytes up to the next multiple of 64 or the negotiated maximum payload size, whichever is smaller. It never pads past the datagram budget. The receiver discards an unknown outer context, padding longer than 63 bytes, nonzero padding or a missing inner context. For example, the payload `aa bb` with inner context 0 is encoded as `06 3b 00 aa bb` followed by 59 zero bytes when at least 64 bytes fit. The URI's `padding` preference applies only to initial TCP framing.
+
+Inside that envelope a single-target flow uses these contexts.
 
 ```text
  whole packet:  00 | UDP payload
@@ -541,7 +545,7 @@ An HTTP datagram (RFC 9297) of a flow starts with a context ID:
 - A packet is complete when all parts up to the last are there, in whatever order they came. This implementation cuts into at most 4 parts and remembers at most 64 incomplete packets for at most 500 ms. A new part of an old number does not extend that.
 - Datagrams with another context ID are dropped.
 
-*Example.* The packet number 5 with the payload `aa bb cc dd ee`, cut after three bytes:
+*Example.* The inner parts, before padding, for packet number 5 with payload `aa bb cc dd ee`, cut after three bytes:
 
 ```text
  02 0005 00 aa bb cc
@@ -567,14 +571,14 @@ What a context ID means is agreed in capsules (RFC 9297) in the bodies of the re
 - A second assignment without an address, an acknowledgement of nothing and a malformed capsule end the flow. Capsules of other types are skipped.
 
 ```text
- whole packet:  04 | address | UDP payload
+ inner packet:  04 | address | UDP payload
  part:          02 | packet number (u16) | position (u8) | bytes
  address:       IP version (u8, 4 or 6) | IP address | port (u16)
 ```
 
 The address is that of the target on the way to the server and that of the sender on the way back. Parts are put together to address and payload. The server drops packets for targets that are not allowed.
 
-*Example.* The capsule, and a packet with the payload `aa bb` for 192.0.2.1, port 53:
+*Example.* The capsule, and an inner packet before padding with payload `aa bb` for 192.0.2.1, port 53:
 
 ```text
  11 02 04 00
@@ -590,9 +594,9 @@ The address is that of the target on the way to the server and that of the sende
 **Not protected.**
 
 - *The server's name.* It is in the TLS handshake in the clear unless the domain uses Encrypted Client Hello.
-- *Traffic analysis.* Padding covers the first eight frames, not the volume or timing of a whole connection.
+- *Traffic analysis.* TCP padding ends after eight frames in each direction. UDP and recovery padding leave activity, volume and timing observable.
 - *The port of a bound UDP flow.* Whoever finds it can send packets to the application behind it, as with any NAT that lets peers connect. The application has to know its peers itself.
-- *The sizes of UDP packets.* They are not padded. A call looks like a call from outside.
+- *UDP sizes.* Observers can still distinguish size ranges and fragmentation. Padding ends at the proxy, so the destination sees the original datagrams.
 - *Server configuration.* Extended CONNECT and HTTP datagrams remain visible to peers.
 - *`b2on+recovery` mode.* Two connections can be correlated by timing. The client checks local first-flight format and expires unanswered relay slots after 15 seconds. This does not authenticate local processes. Run the client in a trusted network namespace.
 - *Repairs as an attack.* A peer that lies on the channel can only make the other side's QUIC stack receive packets that fail authentication. It can waste traffic and time, but it is an authenticated user or your own server.
@@ -604,7 +608,7 @@ Users share a process. Tunnel limits bound concurrent requests. Bandwidth, total
 
 The tables below predate 0.3.0. In particular, results for `recovery` without B2ON do not measure the current client.
 
-These numbers come from a **prototype** of the protocol, not from the programs in this repository. It had the same record format, another relay and another server. They are small samples on synthetic paths: 15 ms of delay each way and independent random loss in both directions. They say which way to lean, not what your network will do.
+The following prototype used version 1 records, a different relay and a different server. These small samples used synthetic paths with 15 ms of delay each way and independent random loss in both directions.
 
 *Upload goodput with 10 Mbit/s offered, median of three runs of 15 s:*
 
@@ -708,9 +712,9 @@ Envoy and the server together took about twice the processor time of the server 
 | `kanade-proto` | Padding, credentials, targets, links, SOCKS5, UDP datagrams, pairing, recovery | none: no sockets, clock, threads or random generator; time and randomness are arguments |
 | `kanade-link` | A recovery engine behind a lock, with a clock and a wake-up | clock only |
 | `kanade-client` | Cronet binding, relay, supervisor, listeners | all |
-| `kanade-server` | Linux backend. HTTP/2 on a Unix socket and HTTP/3 on loopback behind Envoy. |
+| `kanade-server` | Linux backend behind Envoy | Private HTTP/2 Unix socket, loopback HTTP/3 and target connections |
 
-An implementation of your own needs `kanade-proto` and, for recovery, a way to see the UDP datagrams of a QUIC connection and to add some. The server does it with a socket wrapper for quinn (`crates/kanade-server/src/tap.rs`), and behind an Envoy with a packet socket (`front.rs`). Chromium has no such hook, so the client puts a UDP relay on the loopback interface in between (`crates/kanade-client/src/relay.rs`) and points Chromium at it with a host resolver rule. TLS still runs from Chromium to the server; the relay handles only encrypted packets.
+The production backend observes the public IPv4 packets for optional recovery in `crates/kanade-server/src/front.rs`. The client uses a loopback UDP relay (`crates/kanade-client/src/relay.rs`) for this job. TLS runs from Chromium to the HTTP/3 Envoy service. The relay handles only encrypted packets.
 
 `cargo test --workspace` covers the protocol and local sockets. `scripts/loopback.py` uses the test binary built by CI and real libcronet. The direct test peer binds only loopback and is excluded from distribution. `scripts/policy.py` checks the actual CLI and rejects stale configurations. `scripts/front.sh` exercises both Envoy services, website content on HTTP/1.1, HTTP/2 and HTTP/3, TCP and UDP tunnels, packet repair and independent restarts. Its fourth argument is an absolute Python path with `aioquic` and `h2` installed as in CI.
 

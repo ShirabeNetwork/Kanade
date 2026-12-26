@@ -103,7 +103,7 @@ curl --proxy socks5h://127.0.0.1:1080 https://example.org/
 ### UDP Capabilities & Limits
 
 - **Automatic over QUIC datagrams:** requires `libcronet` from `Kanade-Cronet` `v154.0.8037.49-2` or newer (older `libcronet` falls back to TCP-only). There is no separate UDP enable switch.
-- **Payload size:** up to ~1210 B (IPv4) / ~1190 B (IPv6) fits in one datagram; with Envoy in front, budget 1160 B on the return path. Larger payloads use up to four parts (about 4600 B over SOCKS5). Losing any part can lose the whole datagram. TUN MTU can impose a smaller limit.
+- Require `kanade-udp-parts: 2` for UDP and version 2 records for recovery. Both use 64-byte buckets. UDP caps padding at the datagram budget. The limit depends on the path and addressing. Test up to four parts (about 4600 B over SOCKS5). Losing any part can lose the whole packet.
 - **Full-cone NAT:** numeric IP targets share one server-side outbound UDP port per client source port (friendly to voice/games/WebRTC unless server sits behind external NAT/firewall).
 - **Browsers:** block UDP 443 for proxied browser traffic so browsers use TCP inside the HTTP/3 tunnel instead of double-nested QUIC congestion control.
 

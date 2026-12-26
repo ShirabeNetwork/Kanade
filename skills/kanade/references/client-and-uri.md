@@ -85,7 +85,7 @@ Rules for the 0.3.0 CLI
 - **Query parameters:**
   - `min_version` is required. Regenerate all pre-0.3.0 links.
   - `loss` accepts `b2on` (default) or `b2on+recovery`. Write the plus as `%2B`. Reject `recovery`.
-  - `padding`: `1`/`true` (default) or `0`/`false`.
+  - `padding` controls initial TCP framing only. UDP and recovery padding are mandatory.
   - `extra-headers`: optional NaiveProxy-compatible `Name: value` lines (CRLF/LF separated).
 - **Fragment (`#name`):** display name (defaults to `host:port` if omitted).
 
@@ -93,4 +93,4 @@ Treat `kanade://` links like plaintext passwords.
 
 ## 3. Other clients
 
-Before importing into Shirabe or Kirika Core, verify explicit support for the 0.3.0 wire revision, `min_version` and the new loss names. Previous native clients require an upgrade. Never remove the version or rewrite the loss strategy to force an import.
+Before importing into Shirabe or Kirika Core, verify explicit support for the 0.3.0 wire revision, `min_version`, the new loss names, padded UDP format 2 and version 2 recovery records. Previous native clients require an upgrade. Never remove the version or rewrite the loss strategy to force an import.

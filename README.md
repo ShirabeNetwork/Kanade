@@ -94,11 +94,13 @@ A proxy protocol that looks like Chromium talking HTTP/3 to a website, because i
 - `kanade-server`, a Linux backend for authenticated TCP and UDP tunnels behind Envoy.
 - `kanade-proto`, the protocol without any I/O, for other implementations.
 
+The 0.3.0 wire format requires padded UDP datagrams and version 2 recovery records. Each uses 64-byte buckets. UDP padding is capped by the available datagram space. Sizes are less precise, but timing and traffic volume remain visible.
+
 UDP travels in QUIC datagrams, so a lost packet does not hold up the ones after it. This is for calls, games and DNS. For websites a browser is better off with TCP, [here is why](docs/manual.md#udp).
 
 ![Four charts of UDP through kanade 0.1.0; the manual describes them.](docs/udp-limits.svg)
 
-*UDP packets to an echo server and back, one run. (a) Without a proxy, this network drops what exceeds its MTU; kanade carries up to 4600 bytes. (b) On a lossy path, `recovery` rebuilds most of what gets lost. (c) The first packet from a new port takes one round trip more. (d) Up to 100 new ports per second are served in full. [Method and numbers](docs/manual.md#udp-limits-large-packets-and-changing-ports).*
+*Historical 0.1.0 UDP results from one run to an echo server and back. (a) Without a proxy, this network drops what exceeds its MTU; kanade carries up to 4600 bytes. (b) On a lossy path, `recovery` rebuilds most of what gets lost. (c) The first packet from a new port takes one round trip more. (d) Up to 100 new ports per second are served in full. [Method and numbers](docs/manual.md#udp-limits-large-packets-and-changing-ports).*
 
 The client offers two loss modes for HTTP/3 uploads.
 

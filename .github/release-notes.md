@@ -18,11 +18,12 @@
 
 - Use `b2on` (default) or `b2on+recovery`. Every Cronet engine requests B2ON. The old `recovery` value is rejected in TOML, CLI flags and links. Canonical links use `loss=b2on%2Brecovery`.
 - Config-relative library loading uses absolute paths. A share link preserves local CA and IP settings for the same endpoint. Changing the host or port with either override configured requires a separate config.
+- UDP requires `kanade-udp-parts: 2` and a padded envelope for every packet or part. Recovery uses version 2 records. Both directions use 64-byte buckets. Existing clients must implement both the version handshake and the new formats.
 - Datagram completions release only the matching accepted buffer. The client checks batch lengths, limits relay allocation and removes sampling bias from initial TCP padding.
 
 ### Remaining limitations
 
-Stock Envoy 1.40.2 still has a public stateless reset token limitation affecting availability. No new YAML option addresses it. Traffic timing and UDP lengths remain observable. IPv6 clients can use tunnels without packet repair. See the [security notes](https://github.com/ShirabeNetwork/Kanade/blob/v0.3.0/docs/manual.md#what-strangers-see).
+Stock Envoy 1.40.2 still has a public stateless reset token limitation affecting availability. No new YAML option addresses it. Traffic timing, UDP size ranges and fragment counts remain observable. IPv6 clients can use tunnels without packet repair. See the [security notes](https://github.com/ShirabeNetwork/Kanade/blob/v0.3.0/docs/manual.md#what-strangers-see).
 
 ## Downloads
 
