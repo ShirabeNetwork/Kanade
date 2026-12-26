@@ -68,6 +68,15 @@ users = [{{ name = "alice", password = "test" }}]
         assert link.endswith("?min_version=0.3.0&loss=" + mode.replace("+", "%2B"))
         fragment = run(*read, stdin=link)
         assert fragment.startswith(version) and f'loss = "{mode}"' in fragment
+    # An address needs the name in the certificate, and a reserved ech is no error.
+    run(server, "--link", "192.0.2.1:8443", "--loss", "b2on+recovery", reject=True)
+    run(server, "--sni", "proxy.example.org", reject=True)
+    run(server, "--link", "192.0.2.1:8443", "--sni", "192.0.2.1", reject=True)
+    relayed = run(server, "--link", "192.0.2.1:8443", "--sni", "Proxy.example.org",
+                  "--loss", "b2on+recovery")
+    assert relayed.endswith("@192.0.2.1:8443?min_version=0.3.0&loss=b2on%2Brecovery&sni=proxy.example.org")
+    fragment = run(*read, stdin=relayed + "&ech=1")
+    assert 'sni = "proxy.example.org"\nech = true\n' in fragment
     for query in ["loss=recovery", "loss=b2on", "min_version=0.3.0&loss=recovery",
                   "min_version=0.2.0&loss=b2on", "min_version=1.0.0&loss=b2on"]:
         run(*read, stdin="kanade://alice:test@proxy.example.org?" + query, reject=True)

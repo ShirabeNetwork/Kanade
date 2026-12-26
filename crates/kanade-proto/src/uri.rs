@@ -1,8 +1,11 @@
 //! `kanade://` links: a server and a login in one line of text.
 //!
 //! ```text
-//! kanade://user:password@host[:port][/][?loss=…][&padding=…][&extra-headers=…][#name]
+//! kanade://user:password@host[:port][/][?loss=…][&sni=…][&ech=…][&padding=…][&extra-headers=…][#name]
 //! ```
+//!
+//! `host` is where clients connect to. It is also the name in TLS, in the
+//! certificate and in HTTP, unless `sni` gives another one for all three.
 //!
 //! Section 5.6 of the manual is the specification, and the tests here read
 //! their vectors from it. A link contains the password, so errors never
@@ -83,11 +86,17 @@ fn ensure(ok: bool, otherwise: &'static str) -> Result<(), InvalidUri> {
 pub struct KanadeUri {
     pub username: String,
     pub password: String,
-    /// Names are in lower case.
+    /// Where to connect to. Names are in lower case.
     pub host: Host,
     pub port: u16,
     pub loss: Loss,
     pub min_version: String,
+    /// The name in TLS, in the certificate and in HTTP, if it is not the
+    /// host. In lower case.
+    pub sni: Option<String>,
+    /// Whether the link asks for Encrypted Client Hello. Reserved: it is kept
+    /// and has no effect, because the servers cannot do it yet.
+    pub ech: bool,
     /// Whether to offer padding.
     pub padding: bool,
     /// Headers for every CONNECT request.
@@ -105,6 +114,8 @@ impl fmt::Debug for KanadeUri {
             .field("host", &self.host)
             .field("port", &self.port)
             .field("loss", &self.loss)
+            .field("sni", &self.sni)
+            .field("ech", &self.ech)
             .field("padding", &self.padding)
             .field("name", &self.name)
             .finish_non_exhaustive()
@@ -120,6 +131,7 @@ impl KanadeUri {
         host: Host,
         port: u16,
         loss: Loss,
+        sni: Option<&str>,
     ) -> Result<Self, InvalidUri> {
         for part in [username, password] {
             ensure(!part.is_empty(), "user name or password missing")?;
@@ -131,14 +143,20 @@ impl KanadeUri {
         }
         ensure(!username.contains(':'), "colon in the user name")?;
         ensure(port != 0, "invalid port")?;
+        ensure(
+            sni.is_none_or(is_server_name),
+            "sni must be a host name, without a port or a dot at the end",
+        )?;
         let host = match host {
             Host::Name(name) => {
                 ensure(is_domain_name(&name), "invalid host")?;
                 Host::Name(name.to_ascii_lowercase())
             }
             // The client's relay needs a name to tell its connections apart.
-            Host::Ip(_) if loss == Loss::B2onRecovery => {
-                return Err(InvalidUri("recovery needs a host name, not an address"));
+            Host::Ip(_) if loss == Loss::B2onRecovery && sni.is_none() => {
+                return Err(InvalidUri(
+                    "recovery needs a host name or an sni, not only an address",
+                ));
             }
             ip => ip,
         };
@@ -149,11 +167,27 @@ impl KanadeUri {
             port,
             loss,
             min_version: version::MINIMUM.to_owned(),
+            sni: sni.map(str::to_ascii_lowercase),
+            ech: false,
             padding: true,
             extra_headers: Vec::new(),
             name: None,
             unknown: Vec::new(),
         })
+    }
+
+    /// The name in TLS, in the certificate and in HTTP: the `sni`, or else
+    /// the host.
+    pub fn identity(&self) -> String {
+        self.sni.clone().unwrap_or_else(|| self.host_text())
+    }
+
+    /// The host, without brackets.
+    fn host_text(&self) -> String {
+        match &self.host {
+            Host::Name(name) => name.clone(),
+            Host::Ip(ip) => ip.to_string(),
+        }
     }
 
     /// The name, or `host:port`.
@@ -183,6 +217,13 @@ impl KanadeUri {
         encode(&mut out, &self.min_version);
         out.push_str("&loss=");
         encode(&mut out, self.loss.as_str());
+        if let Some(sni) = &self.sni {
+            out.push_str("&sni=");
+            encode(&mut out, sni);
+        }
+        if self.ech {
+            out.push_str("&ech=1");
+        }
         if !self.padding {
             out.push_str("&padding=0");
         }
@@ -206,17 +247,20 @@ impl KanadeUri {
     /// configuration file. Contains the password.
     ///
     /// The client has no setting for padding, extra headers or the name, and
-    /// it only takes a server with a domain name.
+    /// a server without a domain name needs an `sni`.
     pub fn to_client_toml_fragment(&self) -> String {
-        let host = match &self.host {
-            Host::Name(name) => name.clone(),
-            Host::Ip(ip) => ip.to_string(),
-        };
+        let mut tls = String::new();
+        if let Some(sni) = &self.sni {
+            _ = writeln!(tls, "sni = {}", toml_string(sni));
+        }
+        if self.ech {
+            tls.push_str("ech = true\n");
+        }
         format!(
-            "min_version = {}\n\n[server]\nname = {}\nport = {}\nusername = {}\npassword = {}\n\n\
+            "min_version = {}\n\n[server]\nname = {}\nport = {}\n{tls}username = {}\npassword = {}\n\n\
              [transport]\nloss = {}\n",
             toml_string(&self.min_version),
-            toml_string(&host),
+            toml_string(&self.host_text()),
             self.port,
             toml_string(&self.username),
             toml_string(&self.password),
@@ -258,10 +302,12 @@ impl FromStr for KanadeUri {
             host,
             port.unwrap_or(DEFAULT_PORT),
             options.loss.unwrap_or_default(),
+            options.sni.as_deref(),
         )?;
         uri.min_version = options
             .min_version
             .ok_or(InvalidUri("missing min_version; regenerate the link"))?;
+        uri.ech = options.ech.unwrap_or(false);
         uri.padding = options.padding.unwrap_or(true);
         uri.extra_headers = options.extra_headers.unwrap_or_default();
         uri.unknown = options.unknown;
@@ -318,10 +364,18 @@ fn is_domain_name(name: &str) -> bool {
     name.len() <= 253 && !number && name.split('.').all(|l| (1..=63).contains(&l.len()))
 }
 
+/// Whether this can be the `sni` of a server: a host name as TLS carries it,
+/// so no address, no port and no dot at the end.
+pub fn is_server_name(name: &str) -> bool {
+    !name.ends_with('.') && matches!(Host::parse(name), Ok(Host::Name(_))) && is_domain_name(name)
+}
+
 #[derive(Default)]
 struct Options {
     min_version: Option<String>,
     loss: Option<Loss>,
+    sni: Option<String>,
+    ech: Option<bool>,
     padding: Option<bool>,
     extra_headers: Option<Vec<(String, String)>>,
     unknown: Vec<String>,
@@ -343,12 +397,13 @@ impl Options {
                     options.min_version.replace(value).is_none()
                 }
                 "loss" => options.loss.replace(value.parse()?).is_none(),
+                "sni" => options.sni.replace(value).is_none(),
+                "ech" => {
+                    let ech = parse_switch(&value, "ech must be 1, 0, true or false")?;
+                    options.ech.replace(ech).is_none()
+                }
                 "padding" => {
-                    let padding = match value.as_str() {
-                        "1" | "true" => true,
-                        "0" | "false" => false,
-                        _ => return Err(InvalidUri("padding must be 1, 0, true or false")),
-                    };
+                    let padding = parse_switch(&value, "padding must be 1, 0, true or false")?;
                     options.padding.replace(padding).is_none()
                 }
                 "extra-headers" => options
@@ -363,6 +418,14 @@ impl Options {
             ensure(first, "parameter given twice")?;
         }
         Ok(options)
+    }
+}
+
+fn parse_switch(value: &str, otherwise: &'static str) -> Result<bool, InvalidUri> {
+    match value {
+        "1" | "true" => Ok(true),
+        "0" | "false" => Ok(false),
+        _ => Err(InvalidUri(otherwise)),
     }
 }
 
@@ -474,20 +537,19 @@ mod tests {
             };
             let text = all("uri")[0];
             let uri: KanadeUri = text.parse().unwrap_or_else(|e| panic!("{text}: {e}"));
-            let host = match &uri.host {
-                Host::Name(name) => name.clone(),
-                Host::Ip(ip) => ip.to_string(),
-            };
             let headers: Vec<_> = uri
                 .extra_headers
                 .iter()
                 .map(|(name, value)| format!("{name}: {value}"))
                 .collect();
-            assert_eq!([host.as_str()], *all("host"), "{text}");
+            assert_eq!([uri.host_text()], *all("host"), "{text}");
             assert_eq!([uri.port.to_string()], *all("port"), "{text}");
             assert_eq!([uri.username.as_str()], *all("username"), "{text}");
             assert_eq!([uri.password.as_str()], *all("password"), "{text}");
             assert_eq!([uri.loss.as_str()], *all("loss"), "{text}");
+            // Only links that say so have these lines.
+            assert_eq!(uri.sni.as_deref(), all("sni").first().copied(), "{text}");
+            assert_eq!(uri.ech, all("ech") == ["true"], "{text}");
             assert_eq!([uri.padding.to_string()], *all("padding"), "{text}");
             assert_eq!([uri.label()], *all("node"), "{text}");
             assert_eq!(headers, all("header"), "{text}");
@@ -501,7 +563,7 @@ mod tests {
             };
             assert_eq!(again, known, "{text}");
         }
-        assert_eq!(count, 10);
+        assert_eq!(count, 14);
     }
 
     #[test]
@@ -511,7 +573,7 @@ mod tests {
             .filter_map(|l| l.strip_prefix("invalid "))
             .map(str::trim_start)
             .collect();
-        assert_eq!(links.len(), 34);
+        assert_eq!(links.len(), 52);
         for link in links {
             let error = link.parse::<KanadeUri>().expect_err(link).to_string();
             assert!(
@@ -579,7 +641,7 @@ mod tests {
     fn building_a_link_checks_its_parts() {
         let name = || Host::Name("Proxy.example".into());
         let new = |user, password, host, port, loss| {
-            KanadeUri::new(user, password, host, port, loss).map(|u| u.to_uri())
+            KanadeUri::new(user, password, host, port, loss, None).map(|u| u.to_uri())
         };
         assert_eq!(
             new("a", "b c", name(), 8443, Loss::B2onRecovery).unwrap(),
@@ -592,6 +654,100 @@ mod tests {
         assert!(new("a", "", name(), 443, Loss::B2on).is_err());
         assert!(new("a", "b", name(), 0, Loss::B2on).is_err());
         assert!(new("a", "b", Host::Name("127.1".into()), 443, Loss::B2on).is_err());
+
+        let with_sni = |sni| KanadeUri::new("a", "b", ip(), 443, Loss::B2onRecovery, Some(sni));
+        assert_eq!(
+            with_sni("Proxy.example").unwrap().to_uri(),
+            "kanade://a:b@192.0.2.1?min_version=0.3.0&loss=b2on%2Brecovery&sni=proxy.example"
+        );
+        assert!(with_sni("").is_err() && with_sni("192.0.2.1").is_err());
+    }
+
+    #[test]
+    fn server_names() {
+        let longest = [
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61),
+        ]
+        .join(".");
+        for good in [
+            "proxy.example.org",
+            "Proxy",
+            "xn--p1ai",
+            "_a-1.b",
+            longest.as_str(),
+        ] {
+            assert!(is_server_name(good), "{good}");
+        }
+        for bad in [
+            "",
+            " ",
+            "\t",
+            ".",
+            "192.0.2.1",
+            "127.1",
+            "0x7f.1",
+            "2001:db8::1",
+            "[2001:db8::1]",
+            "proxy.example.org:443",
+            "proxy.example.org.",
+            ".example.org",
+            "proxy..example.org",
+            "*.example.org",
+            "https://proxy.example.org",
+            " proxy.example.org",
+            "proxy.example.org\n",
+            "proxy\0.example.org",
+            "a, MAP * b",
+            "\u{6771}.example",
+            &"a".repeat(64),
+            &format!("{longest}e"),
+        ] {
+            assert!(!is_server_name(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_sni_is_separate_from_the_host() {
+        let parse = |rest: &str| format!("kanade://a:b@{rest}").parse::<KanadeUri>().unwrap();
+        let plain = parse("h.example?min_version=0.3.0");
+        assert_eq!((plain.sni.as_deref(), plain.ech), (None, false));
+        assert_eq!(plain.identity(), "h.example");
+        assert!(!plain.to_uri().contains("sni") && !plain.to_uri().contains("ech"));
+
+        let link = parse("192.0.2.1:8443?min_version=0.3.0&loss=b2on+recovery&sni=P.example");
+        assert_eq!(link.host, Host::Ip([192, 0, 2, 1].into()));
+        assert_eq!(link.identity(), "p.example");
+        assert_eq!(link.label(), "192.0.2.1:8443");
+        assert_eq!(
+            link.to_client_toml_fragment(),
+            "min_version = \"0.3.0\"\n\n[server]\nname = \"192.0.2.1\"\nport = 8443\n\
+             sni = \"p.example\"\nusername = \"a\"\npassword = \"b\"\n\n\
+             [transport]\nloss = \"b2on+recovery\"\n"
+        );
+    }
+
+    #[test]
+    fn ech_is_kept_but_not_reported_as_unknown() {
+        let parse = |ech: &str| {
+            format!("kanade://a:b@h.example?min_version=0.3.0&ech={ech}")
+                .parse::<KanadeUri>()
+                .unwrap()
+        };
+        for on in ["1", "true"] {
+            let link = parse(on);
+            assert!(link.ech && link.unknown.is_empty());
+            assert!(link.to_uri().ends_with("&loss=b2on&ech=1"));
+            assert!(link.to_client_toml_fragment().contains("\nech = true\n"));
+        }
+        for off in ["0", "false"] {
+            let link = parse(off);
+            assert!(!link.ech && link.unknown.is_empty());
+            assert!(link.to_uri().ends_with("&loss=b2on"));
+            assert!(!link.to_client_toml_fragment().contains("ech"));
+        }
     }
 
     #[test]

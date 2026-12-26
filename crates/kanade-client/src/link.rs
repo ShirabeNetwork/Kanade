@@ -31,8 +31,9 @@ pub fn read(argument: &str, variable: Option<String>, input: impl BufRead) -> Re
 /// What the link asks for and this client does not do.
 pub fn unsupported(link: &KanadeUri) -> Vec<String> {
     let mut notes = Vec::new();
-    if matches!(link.host, Host::Ip(_)) {
-        notes.push("the server is an address, but this client needs a domain name".into());
+    if matches!(link.host, Host::Ip(_)) && link.sni.is_none() {
+        notes
+            .push("the server is an address, but this client needs a domain name or an sni".into());
     }
     if !link.padding {
         notes.push("padding=0 ignored: this client always offers padding".into());
@@ -79,5 +80,8 @@ mod tests {
         );
         assert_eq!(all.len(), 4);
         assert!(!all.concat().contains("hunter2"));
+        // Both are known parameters, and an address with an sni will do.
+        let address = "192.0.2.1?min_version=0.3.0&sni=h.example&ech=1&loss=b2on%2Brecovery";
+        assert!(notes(address).is_empty());
     }
 }

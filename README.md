@@ -70,7 +70,7 @@ kanade-client --config client.toml
 curl --proxy socks5h://127.0.0.1:1080 https://example.org/
 ```
 
-**Links.** Regenerate links with the new server. Versionless links and `loss=recovery` are rejected. Use `--loss b2on+recovery` to request repair. The generated link encodes the plus sign as `%2B`. Keep link files private.
+**Links.** Regenerate links with the new server. Versionless links and `loss=recovery` are rejected. Use `--loss b2on+recovery` to request repair. The generated link encodes the plus sign as `%2B`. If clients connect through a relay or a forwarded port, pass its address to `--link` and add `--sni` with the name in the server's certificate (`server.sni` in `client.toml`). The certificate is always checked. `ech` is a reserved setting without effect until Envoy supports Encrypted Client Hello. Keep link files private.
 
 ```sh
 umask 077

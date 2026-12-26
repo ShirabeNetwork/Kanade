@@ -85,7 +85,9 @@ unsafe impl Send for Engine {}
 unsafe impl Sync for Engine {}
 
 impl Engine {
-    /// `connect_to`: the address to use for the server's name.
+    /// `connect_to`: the address to connect to. Without one, Chromium
+    /// resolves `server.name`. Either way the certificate has to be for the
+    /// server's identity, and nothing here can turn that check off.
     pub fn start(
         library: Library,
         server: &Server,
@@ -96,9 +98,13 @@ impl Engine {
             roots,
             datagrams,
         } = library;
-        let host = CString::new(server.name.as_str())?;
+        // Chromium takes the names for TLS, the certificate and HTTP from the
+        // URL. Only its resolver learns that the server is somewhere else.
+        let identity = server.identity();
+        let host = CString::new(identity)?;
         let port = i32::from(server.port);
-        let options = CString::new(experimental_options(&server.name, connect_to))?;
+        let destination = destination(server, connect_to);
+        let options = CString::new(experimental_options(identity, destination.as_deref()))?;
         let trusted = match (&server.ca, roots) {
             (None, _) => None,
             (Some(_), None) => anyhow::bail!("this libcronet does not support server.ca"),
@@ -143,7 +149,7 @@ impl Engine {
             api,
             streams,
             datagrams,
-            url: format!("https://{}:{}", server.name, server.port),
+            url: format!("https://{identity}:{port}"),
         })
     }
 }
@@ -175,13 +181,24 @@ impl Transport for Engine {
     }
 }
 
-/// Chromium's experimental options, as JSON. `name` is a checked host name,
-/// so nothing needs escaping.
-fn experimental_options(name: &str, connect_to: Option<SocketAddr>) -> String {
+/// What Chromium has to resolve instead of the server's identity, as
+/// `host:port`, if that is something else.
+fn destination(server: &Server, connect_to: Option<SocketAddr>) -> Option<String> {
+    if let Some(address) = connect_to {
+        return Some(address.to_string());
+    }
+    let same = server.identity().eq_ignore_ascii_case(&server.name);
+    (!same).then(|| format!("{}:{}", server.name, server.port))
+}
+
+/// Chromium's experimental options, as JSON. `name` and the host in
+/// `destination` are checked host names or addresses, so nothing needs
+/// escaping.
+fn experimental_options(name: &str, destination: Option<&str>) -> String {
     // The main connection and the optional repair connection always request B2ON.
     let quic = r#""allow_server_migration":false,"client_connection_options":"B2ON""#;
-    let resolver = connect_to.map_or_else(String::new, |address| {
-        format!(r#","HostResolverRules":{{"host_resolver_rules":"MAP {name} {address}"}}"#)
+    let resolver = destination.map_or_else(String::new, |destination| {
+        format!(r#","HostResolverRules":{{"host_resolver_rules":"MAP {name} {destination}"}}"#)
     });
     format!(r#"{{"QUIC":{{{quic}}}{resolver}}}"#)
 }
@@ -225,15 +242,49 @@ fn net_error(code: i32) -> io::Error {
 mod tests {
     use super::*;
 
+    fn server(keys: &str) -> Server {
+        toml::from_str(&format!("username = 'a'\npassword = 'b'\n{keys}")).unwrap()
+    }
+
+    #[test]
+    fn only_the_resolver_learns_the_destination() {
+        let address = Some("127.0.0.1:9".parse().unwrap());
+        // As ever: nothing to say about a name that Chromium resolves itself.
+        let plain = server("name = 'a.example'\nport = 8443");
+        assert_eq!(destination(&plain, None), None);
+        assert_eq!(destination(&plain, address).unwrap(), "127.0.0.1:9");
+
+        let relay = server("name = 'relay.example'\nport = 8443\nsni = 'a.example'");
+        assert_eq!(destination(&relay, None).unwrap(), "relay.example:8443");
+        assert_eq!(destination(&relay, address).unwrap(), "127.0.0.1:9");
+        assert_eq!(
+            experimental_options(relay.identity(), destination(&relay, None).as_deref()),
+            r#"{"QUIC":{"allow_server_migration":false,"client_connection_options":"B2ON"},"HostResolverRules":{"host_resolver_rules":"MAP a.example relay.example:8443"}}"#
+        );
+
+        let same = server("name = 'a.example'\nsni = 'A.example'");
+        assert_eq!(destination(&same, None), None);
+        let v6 = server("name = '2001:db8::1'\nsni = 'a.example'");
+        assert_eq!(destination(&v6, v6.address()).unwrap(), "[2001:db8::1]:443");
+    }
+
+    #[test]
+    fn ech_does_not_reach_chromium() {
+        let options = |ech: bool| {
+            let server = server(&format!("name = 'a.example'\nech = {ech}"));
+            experimental_options(server.identity(), destination(&server, None).as_deref())
+        };
+        assert_eq!(options(true), options(false));
+    }
+
     #[test]
     fn options() {
         assert_eq!(
             experimental_options("a.example", None),
             r#"{"QUIC":{"allow_server_migration":false,"client_connection_options":"B2ON"}}"#
         );
-        let relay = "127.0.0.1:9".parse().unwrap();
         assert_eq!(
-            experimental_options("a.example", Some(relay)),
+            experimental_options("a.example", Some("127.0.0.1:9")),
             r#"{"QUIC":{"allow_server_migration":false,"client_connection_options":"B2ON"},"HostResolverRules":{"host_resolver_rules":"MAP a.example 127.0.0.1:9"}}"#
         );
     }

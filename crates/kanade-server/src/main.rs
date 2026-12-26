@@ -29,6 +29,10 @@ struct Args {
     /// Loss strategy for new links, b2on (default) or b2on+recovery.
     #[arg(long, requires = "link")]
     loss: Option<Loss>,
+    /// Name in the server's certificate for new links, if ADDRESS is another
+    /// host, such as a relay, or an IP address.
+    #[arg(long, value_name = "NAME", requires = "link")]
+    sni: Option<String>,
 }
 
 #[tokio::main]
@@ -51,7 +55,8 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     if let Some(address) = &args.link {
-        for link in link::links(&config, address, args.loss.unwrap_or_default())? {
+        let loss = args.loss.unwrap_or_default();
+        for link in link::links(&config, address, loss, args.sni.as_deref())? {
             println!("{link}");
         }
         return Ok(());

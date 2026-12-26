@@ -3,13 +3,18 @@ min_version = "0.3.0"
 # kanade-client --config client.toml
 
 [server]
-# The domain name in the server's certificate.
+# Where to connect, and the domain name in the server's certificate.
 name = "proxy.example.org"
 port = 443
 username = "alice"
 password = "replace me with something long and random"
 # Connect to this address instead of resolving the name.
 # ip = "192.0.2.1"
+# The name in the certificate, if `name` is another host, such as a relay.
+# With this, `name` may also be an IP address.
+# sni = "proxy.example.org"
+# Reserved for Encrypted Client Hello. Accepted, but it has no effect yet.
+# ech = false
 # Trust only the root certificates in this PEM file.
 # ca = "ca.pem"
 

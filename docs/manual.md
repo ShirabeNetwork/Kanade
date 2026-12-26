@@ -94,7 +94,7 @@ kanade-server --config server.toml --link proxy.example.org   # print links for 
 
 Unknown keys are errors. `RUST_LOG=debug` shows why individual requests fail; it also shows the targets users connect to.
 
-**Links.** `--link HOST[:PORT]` prints one secret link per user. The port defaults to `front.port`. Use `--loss b2on` (default) or `--loss b2on+recovery`. Regenerate every old link, including links for the same host and login.
+**Links.** `--link HOST[:PORT]` prints one secret link per user. The port defaults to `front.port`. Use `--loss b2on` (default) or `--loss b2on+recovery`. If clients reach the server through a relay or a forwarded port, give the relay's address to `--link` and the name in the certificate to `--sni`. Regenerate every old link, including links for the same host and login.
 
 **Certificate.** Any tool that writes PEM files will do. On Unix, send the server `SIGHUP` after a renewal. Existing connections stay, and if the new files are unusable the server keeps the old certificate.
 
@@ -190,9 +190,11 @@ kanade-client --config client.toml
 | Key | Default | Meaning |
 |---|---|---|
 | `min_version` | required | `"0.3.0"`, including when using `--from-uri`. |
-| `server.name` | required | Domain name in the server certificate. |
+| `server.name` | required | Domain name to connect to. It must be in the server's certificate unless `server.sni` is set. With `server.sni`, an IP address will do. |
 | `server.port` | `443` | |
 | `server.ip` | resolve the name | Address to connect to. |
+| `server.sni` | `server.name` | Name in the server's certificate, if it differs from `server.name`. See **Relays** below. |
+| `server.ech` | `false` | Reserved for Encrypted Client Hello. `true` is accepted and has no effect. |
 | `server.username`, `server.password` | required | |
 | `server.ca` | the system's or Chromium's | PEM file with the only roots to trust. Needs a libcronet with `Cronet_CreateCertVerifierWithRootCerts`. |
 | `transport.loss` | `"b2on"` | `"b2on"` or `"b2on+recovery"`. The old `"recovery"` value is rejected. |
@@ -204,7 +206,7 @@ kanade-client --config client.toml
 
 Relative paths are relative to the configuration file. Unknown keys are errors.
 
-**Links.** With `--from-uri`, the server and the loss strategy come from a [`kanade://` link](#56-links). The file may omit `[server]` and `[transport]`. If `server.ca` or `server.ip` is set, the link must match the configured name (case-insensitive) and port. The client keeps those local settings and rejects any change of endpoint. Use a separate config for another server. `--print-config` only prints the link fragment and never reads a file.
+**Links.** With `--from-uri`, the server and the loss strategy come from a [`kanade://` link](#56-links). The file may omit `[server]` and `[transport]`. If `server.ca` or `server.ip` is set, the link must match the configured name, `sni` (both case-insensitive) and port. The client keeps those local settings and rejects any change of endpoint. Use a separate config for another server. `--print-config` only prints the link fragment and never reads a file.
 
 ```sh
 kanade-client --config client.toml --from-uri < link.txt   # the first line of standard input
@@ -213,7 +215,20 @@ kanade-client --from-uri 'kanade://...'                    # shows the password 
 kanade-client --from-uri --print-config < link.txt         # print the two sections and exit
 ```
 
-`KANADE_URI` alone does nothing without `--from-uri`. This client always offers padding, sends no extra headers and has no use for the name: it warns about `padding=0`, `extra-headers` and unknown parameters, and goes on. It cannot use a link with an IP address, since `server.name` must be a domain name.
+`KANADE_URI` alone does nothing without `--from-uri`. This client always offers padding, sends no extra headers and has no use for the name: it warns about `padding=0`, `extra-headers` and unknown parameters, and goes on. A link with an IP address needs an `sni`.
+
+**Relays.** Set `server.sni` if the client reaches the server at a host that is not in its certificate, such as a relay, a forwarded port or a bare address:
+
+```toml
+[server]
+name = "192.0.2.1"          # connect to this host and port
+port = 8443
+sni = "proxy.example.org"   # expect this server
+```
+
+The client connects to `server.name` (or `server.ip`) and `server.port`. It uses `server.sni` for everything else: the name in the TLS handshake, the one it demands in the certificate, and the `:authority` of its requests to the server itself. Both connections of `b2on+recovery` do the same. The certificate is always checked, so a relay cannot read the traffic or pose as the server. `server.sni` must be a host name, without a port or a dot at the end, and not an address.
+
+`server.ech = true` and `ech=1` in links are for later. Envoy, which [ends TLS in front of the server](#envoy-in-front-of-the-server), cannot do Encrypted Client Hello yet, so the client ignores the setting, and the server's name stays readable in the handshake.
 
 SOCKS5 supports CONNECT and UDP ASSOCIATE, not BIND. Applications should send names, not addresses (`socks5h` in curl), or their DNS requests leave the tunnel. The SOCKS5 reply is sent after the server has connected to the target, so failures are reported as such, at the cost of one round trip.
 
@@ -334,14 +349,14 @@ The tests in `crates/kanade-proto` check the same bytes.
 A link holds what a client needs to know about a server:
 
 ```text
-kanade://user:password@host[:port][/]?min_version=0.3.0[&loss=b2on|b2on%2Brecovery][&padding=1|0|true|false][&extra-headers=...][#name]
+kanade://user:password@host[:port][/]?min_version=0.3.0[&loss=b2on|b2on%2Brecovery][&sni=name][&ech=1|0|true|false][&padding=1|0|true|false][&extra-headers=...][#name]
 ```
 
 **Reading.** At most 64 KiB, without spaces and ASCII control characters. Percent-encoding must be valid and decode to UTF-8 everywhere.
 
 - *Scheme:* `kanade`, in any case.
 - *User name and password:* required, neither empty, at most 1024 bytes each, no ASCII control characters, no colon in the user name. The last `@` ends them and the first `:` separates them, both before decoding. `+` is a plus sign.
-- *Host:* a domain name (labels of 1 to 63 letters, digits, `-` and `_`, at most 253 bytes, one dot at the end allowed), an IPv4 address, or an IPv6 address in brackets. Names are read in lower case, addresses in their usual short form. A name whose last label is a number (`127.1`, `0x7f.1`) is an error. With `loss=b2on%2Brecovery`, the host must be a name.
+- *Host:* a domain name (labels of 1 to 63 letters, digits, `-` and `_`, at most 253 bytes, one dot at the end allowed), an IPv4 address, or an IPv6 address in brackets. Names are read in lower case, addresses in their usual short form. A name whose last label is a number (`127.1`, `0x7f.1`) is an error. With `loss=b2on%2Brecovery`, an address needs an `sni`.
 - *Port:* 1 to 65535, at most five digits. A missing or empty port is 443.
 - *Path:* nothing or `/`.
 - *Parameters:* at most 32, form-encoded (`+` is a space except in `loss`). Names and values are case-sensitive. Those in the table may appear once; others are ignored, and the user is told.
@@ -351,18 +366,24 @@ kanade://user:password@host[:port][/]?min_version=0.3.0[&loss=b2on|b2on%2Brecove
 |---|---|---|
 | `min_version` | required | Stable version using the TOML compatibility rules. |
 | `loss` | `b2on` | `b2on` or `b2on%2Brecovery`. A literal plus in this parameter is accepted. |
+| `sni` | the host | The server's name in TLS, in its certificate and in HTTP, if clients connect to another host, such as a relay. A host name as above, but without a dot at the end. Never an address or a port. Read in lower case. |
+| `ech` | `0` | `1` or `true` asks for Encrypted Client Hello. Reserved: no server can do it yet, so it has no effect. |
 | `padding` | `1` | `1` or `true` offers initial TCP padding. This setting never disables UDP or recovery padding. |
 | `extra-headers` | none | Headers for every CONNECT request, as NaiveProxy's `--extra-headers`: `Name: value` lines separated by CRLF or LF. Blank lines and white space around values are dropped. Names are HTTP tokens and must not repeat in any case; values have no control characters but tabs. At most 32 headers, 8192 bytes of names and values, and 16384 bytes of text |
 
 A client that cannot turn padding off or send extra headers still checks these parameters, then ignores them and tells the user. It must not refuse the link.
 
-**Writing.** In this order: `kanade://`, user name, `:`, password, `@`, host, the port unless it is 443, `?min_version=0.3.0&loss=` with either encoded value, `&padding=0` if padding is off, `&extra-headers=` if there are any (`Name: value`, joined by CRLF), and `#` with the name if there is one. Everything except letters, digits, `-`, `.`, `_` and `~` is percent-encoded with upper-case digits.
+With `sni`, a client still connects to `host:port`, with both connections of `b2on+recovery`. It checks the certificate against `sni` instead of the host, and there is no parameter that turns this check off. Clients from before this parameter call it unknown and check the certificate against the host. They fail to connect rather than accept a wrong name.
+
+A client keeps `ech` when it writes the link again. It must neither refuse the link nor warn, and must not claim that the server's name is encrypted.
+
+**Writing.** In this order: `kanade://`, user name, `:`, password, `@`, host, the port unless it is 443, `?min_version=0.3.0&loss=` with either encoded value, `&sni=` if there is one, `&ech=1` if it is on, `&padding=0` if padding is off, `&extra-headers=` if there are any (`Name: value`, joined by CRLF), and `#` with the name if there is one. Everything except letters, digits, `-`, `.`, `_` and `~` is percent-encoded with upper-case digits.
 
 A link contains the password in the clear. Treat it like one.
 
 ### 5.7 Link test vectors
 
-`uri` is the link as given and `canonical` as written again; `node` is the name or its replacement. Lines with `invalid` are links that must be refused.
+`uri` is the link as given and `canonical` as written again; `node` is the name or its replacement. `sni` and `ech` only appear where a link has them. Lines with `invalid` are links that must be refused.
 
 ```text
 uri       kanade://alice:secret@proxy.example.org?min_version=0.3.0
@@ -469,6 +490,53 @@ ignored   Loss
 node      n
 canonical kanade://alice:secret@proxy.example.org?min_version=0.3.0&loss=b2on%2Brecovery#n
 
+uri       kanade://alice:secret@relay.example.net:8443?min_version=0.3.0&sni=Proxy.Example.ORG
+host      relay.example.net
+port      8443
+username  alice
+password  secret
+sni       proxy.example.org
+loss      b2on
+padding   true
+node      relay.example.net:8443
+canonical kanade://alice:secret@relay.example.net:8443?min_version=0.3.0&loss=b2on&sni=proxy.example.org
+
+uri       kanade://alice:secret@192.0.2.1?min_version=0.3.0&ech=true&sni=proxy%2Eexample.org&loss=b2on%2Brecovery#Relay
+host      192.0.2.1
+port      443
+username  alice
+password  secret
+sni       proxy.example.org
+ech       true
+loss      b2on+recovery
+padding   true
+node      Relay
+canonical kanade://alice:secret@192.0.2.1?min_version=0.3.0&loss=b2on%2Brecovery&sni=proxy.example.org&ech=1#Relay
+
+uri       kanade://alice:secret@[2001:db8::1]:8443?min_version=0.3.0&extra-headers=A%3A1&padding=0&ech=1&sni=proxy.example.org&loss=b2on%2Brecovery
+host      2001:db8::1
+port      8443
+username  alice
+password  secret
+sni       proxy.example.org
+ech       true
+loss      b2on+recovery
+padding   false
+header    A: 1
+node      [2001:db8::1]:8443
+canonical kanade://alice:secret@[2001:db8::1]:8443?min_version=0.3.0&loss=b2on%2Brecovery&sni=proxy.example.org&ech=1&padding=0&extra-headers=A%3A%201
+
+uri       kanade://alice:secret@proxy.example.org?min_version=0.3.0&ech=0&SNI=other.example.org
+host      proxy.example.org
+port      443
+username  alice
+password  secret
+loss      b2on
+padding   true
+ignored   SNI
+node      proxy.example.org:443
+canonical kanade://alice:secret@proxy.example.org?min_version=0.3.0&loss=b2on
+
 invalid   https://alice:secret@proxy.example.org?min_version=0.3.0
 invalid   kanade:alice:secret@proxy.example.org?min_version=0.3.0
 invalid   kanade://proxy.example.org?min_version=0.3.0
@@ -502,6 +570,24 @@ invalid   kanade://alice:secret@proxy.example.org?min_version=0.3.0&extra-header
 invalid   kanade://alice:secret@proxy.example.org?min_version=0.3.0&extra-headers=X-Foo%3A%00
 invalid   kanade://alice:secret@proxy.example.org?min_version=0.3.0&extra-headers=X-Foo%3A1%0D%0Ax-foo%3A2
 invalid   kanade://alice:secret@proxy.example.org?min_version=0.3.0&extra-headers=A%3A1&extra-headers=B%3A2
+invalid   kanade://alice:secret@proxy.example.org?min_version=0.3.0&sni=
+invalid   kanade://alice:secret@proxy.example.org?min_version=0.3.0&sni=%20
+invalid   kanade://alice:secret@proxy.example.org?min_version=0.3.0&sni=192.0.2.1
+invalid   kanade://alice:secret@proxy.example.org?min_version=0.3.0&sni=127.1
+invalid   kanade://alice:secret@proxy.example.org?min_version=0.3.0&sni=2001:db8::1
+invalid   kanade://alice:secret@proxy.example.org?min_version=0.3.0&sni=%5B2001:db8::1%5D
+invalid   kanade://alice:secret@proxy.example.org?min_version=0.3.0&sni=proxy.example.org:443
+invalid   kanade://alice:secret@proxy.example.org?min_version=0.3.0&sni=proxy.example.org.
+invalid   kanade://alice:secret@proxy.example.org?min_version=0.3.0&sni=proxy..example.org
+invalid   kanade://alice:secret@proxy.example.org?min_version=0.3.0&sni=*.example.org
+invalid   kanade://alice:secret@proxy.example.org?min_version=0.3.0&sni=proxy.example.org%0A
+invalid   kanade://alice:secret@proxy.example.org?min_version=0.3.0&sni=proxy%2Fexample.org
+invalid   kanade://alice:secret@proxy.example.org?min_version=0.3.0&sni=%E6%9D%B1.example
+invalid   kanade://alice:secret@proxy.example.org?min_version=0.3.0&sni=proxy.example.org&sni=proxy.example.org
+invalid   kanade://alice:secret@proxy.example.org?min_version=0.3.0&ech=
+invalid   kanade://alice:secret@proxy.example.org?min_version=0.3.0&ech=yes
+invalid   kanade://alice:secret@proxy.example.org?min_version=0.3.0&ech=TRUE
+invalid   kanade://alice:secret@proxy.example.org?min_version=0.3.0&ech=1&ech=1
 invalid   kanade://alice:secret@proxy.example.org?min_version=0.3.0#%zz
 ```
 

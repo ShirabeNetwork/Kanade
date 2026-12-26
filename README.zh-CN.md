@@ -70,7 +70,7 @@ kanade-client --config client.toml
 curl --proxy socks5h://127.0.0.1:1080 https://example.org/
 ```
 
-**分享链接。** 请使用新服务端重新生成链接。无版本号链接与 `loss=recovery` 会被拒绝；需要修复时使用 `--loss b2on+recovery`（生成链接中的加号会编码为 `%2B`）。请妥善保管链接文件：
+**分享链接。** 请使用新服务端重新生成链接。无版本号链接与 `loss=recovery` 会被拒绝；需要修复时使用 `--loss b2on+recovery`（生成链接中的加号会编码为 `%2B`）。若客户端经中转或端口转发连接，请把中转地址传给 `--link`，并用 `--sni` 指定服务端证书中的域名（对应 `client.toml` 的 `server.sni`）；证书始终会被校验。`ech` 为预留设置，在 Envoy 支持 Encrypted Client Hello 之前不起作用。请妥善保管链接文件：
 
 ```sh
 umask 077

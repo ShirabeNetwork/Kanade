@@ -70,13 +70,15 @@ pub async fn run(config: Config) -> Result<()> {
         );
         tracing::warn!("this libcronet has no datagrams: no UDP over SOCKS5");
     }
+    if config.server.ech {
+        tracing::info!("server.ech has no effect yet: Encrypted Client Hello is not in use");
+    }
     let engine = |connect_to| Engine::start(library, &config.server, connect_to);
     let mut tasks = JoinSet::new();
     let client = match config.transport.loss {
         Loss::B2on => {
             // Without an address, Chromium resolves the name.
-            let address = config.server.ip.map(|ip| (ip, config.server.port).into());
-            Arc::new(Client::new(engine(address)?, credentials))
+            Arc::new(Client::new(engine(config.server.address())?, credentials))
         }
         Loss::B2onRecovery => {
             let relay = Relay::bind(config.server.upstream()).await?;

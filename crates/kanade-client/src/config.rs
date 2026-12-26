@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use kanade_proto::target::{Host, Target};
-use kanade_proto::uri::KanadeUri;
+use kanade_proto::uri::{KanadeUri, is_server_name};
 use serde::Deserialize;
 
 use crate::relay::Upstream;
@@ -31,12 +31,19 @@ pub struct Config {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Server {
-    /// The name in the server's certificate.
+    /// Where to connect. Also the name in the server's certificate, unless
+    /// there is an `sni`; only then may it be an address.
     pub name: String,
     #[serde(default = "default_port")]
     pub port: u16,
     /// Where to connect instead of resolving the name.
     pub ip: Option<IpAddr>,
+    /// The name in the server's certificate, if it is not `name`.
+    pub sni: Option<String>,
+    /// Encrypted Client Hello. Reserved: it has no effect, because the
+    /// servers cannot do it yet.
+    #[serde(default)]
+    pub ech: bool,
     pub username: String,
     pub password: String,
     /// PEM file with the only root certificates to trust, for servers with a
@@ -50,14 +57,27 @@ impl fmt::Debug for Server {
             .field("name", &self.name)
             .field("port", &self.port)
             .field("ip", &self.ip)
+            .field("sni", &self.sni)
+            .field("ech", &self.ech)
             .finish_non_exhaustive()
     }
 }
 
 impl Server {
+    /// The name for TLS, for the certificate and for HTTP.
+    pub(crate) fn identity(&self) -> &str {
+        self.sni.as_deref().unwrap_or(&self.name)
+    }
+
+    /// Where to connect, if that takes no resolver.
+    pub(crate) fn address(&self) -> Option<SocketAddr> {
+        let ip = self.ip.or_else(|| self.name.parse().ok())?;
+        Some((ip, self.port).into())
+    }
+
     pub(crate) fn upstream(&self) -> Upstream {
-        match self.ip {
-            Some(ip) => Upstream::Address((ip, self.port).into()),
+        match self.address() {
+            Some(address) => Upstream::Address(address),
             None => Upstream::Name(self.name.clone(), self.port),
         }
     }
@@ -173,14 +193,20 @@ impl Config {
         if let Some(server) = sections.get("server").and_then(toml::Value::as_table)
             && (server.contains_key("ca") || server.contains_key("ip"))
         {
-            let same_name = server.get("name").and_then(toml::Value::as_str)
-                .is_some_and(|name| matches!(&link.host, Host::Name(host) if name.eq_ignore_ascii_case(host)));
+            let text = |key: &str| server.get(key).and_then(toml::Value::as_str);
+            let name = text("name").unwrap_or_default();
+            let same_host =
+                Host::parse(&name.to_ascii_lowercase()).ok().as_ref() == Some(&link.host);
+            // The local CA is for one identity, wherever the packets go.
+            let same_identity = text("sni")
+                .unwrap_or(name)
+                .eq_ignore_ascii_case(&link.identity());
             let port = server
                 .get("port")
                 .map_or(Some(i64::from(default_port())), toml::Value::as_integer);
             ensure!(
-                same_name && port == Some(i64::from(link.port)),
-                "--from-uri changes the endpoint while server.ca or server.ip is set. Use a separate config for this endpoint"
+                same_host && same_identity && port == Some(i64::from(link.port)),
+                "--from-uri changes the endpoint or its sni while server.ca or server.ip is set. Use a separate config for this endpoint"
             );
             let target = from_link
                 .get_mut("server")
@@ -198,10 +224,23 @@ impl Config {
 
     pub(crate) fn check(&self) -> Result<()> {
         kanade_proto::version::check(&self.min_version).map_err(anyhow::Error::msg)?;
-        ensure!(
-            matches!(Host::parse(&self.server.name), Ok(Host::Name(_))),
-            "server.name must be the domain name in the server's certificate"
-        );
+        let host = Host::parse(&self.server.name);
+        match &self.server.sni {
+            None => ensure!(
+                matches!(host, Ok(Host::Name(_))),
+                "server.name must be the domain name in the server's certificate, unless server.sni is set"
+            ),
+            Some(sni) => {
+                ensure!(
+                    is_server_name(sni),
+                    "server.sni must be the domain name in the server's certificate, without a port or a dot at the end"
+                );
+                ensure!(
+                    host.is_ok(),
+                    "server.name must be a domain name or an IP address"
+                );
+            }
+        }
         ensure!(self.server.port != 0, "server.port must not be 0");
         ensure!(
             !(self.socks5.is_empty() && self.forward.is_empty() && self.forward_udp.is_empty()),
@@ -274,10 +313,102 @@ mod tests {
             ("[[socks5]]", "[[forward]]\ntarget = \"nowhere\""),
             ("[[socks5]]", "[[forward_udp]]\ntarget = \"nowhere\""),
             ("library", "libary"),
+            ("[server]", "[server]\ninsecure = true"),
+            ("[server]", "[server]\nech = \"yes\""),
         ] {
             assert!(MINIMAL.contains(from));
             assert!(parse(&MINIMAL.replace(from, to)).is_err(), "{to}");
         }
+    }
+
+    fn with_server(keys: &str) -> Result<Config> {
+        parse(&MINIMAL.replace("[server]", &format!("[server]\n{keys}")))
+    }
+
+    #[test]
+    fn without_an_sni_the_name_is_everything() {
+        let config = parse(MINIMAL).unwrap();
+        assert_eq!(config.server.identity(), "proxy.example.org");
+        assert_eq!(config.server.address(), None);
+        assert!(matches!(
+            config.server.upstream(),
+            Upstream::Name(name, 443) if name == "proxy.example.org"
+        ));
+        let server = with_server("ip = \"192.0.2.1\"").unwrap().server;
+        assert_eq!(server.identity(), "proxy.example.org");
+        assert_eq!(server.address(), Some("192.0.2.1:443".parse().unwrap()));
+    }
+
+    #[test]
+    fn an_sni_changes_the_identity_and_not_the_destination() {
+        let named = with_server("sni = \"cert.example\"").unwrap().server;
+        assert_eq!(named.identity(), "cert.example");
+        assert_eq!(named.address(), None);
+        assert!(matches!(
+            named.upstream(),
+            Upstream::Name(name, 443) if name == "proxy.example.org"
+        ));
+
+        for (ip, address) in [
+            ("192.0.2.1", "192.0.2.1:443"),
+            ("2001:db8::1", "[2001:db8::1]:443"),
+        ] {
+            for loss in ["b2on", "b2on+recovery"] {
+                let text = MINIMAL.replace(
+                    "\"proxy.example.org\"",
+                    &format!("\"{ip}\"\nsni = \"cert.example\""),
+                );
+                let config = parse(&format!("{text}\n[transport]\nloss = \"{loss}\"")).unwrap();
+                let address: SocketAddr = address.parse().unwrap();
+                assert_eq!(config.server.identity(), "cert.example");
+                assert_eq!(config.server.address(), Some(address));
+                // What both connections of b2on+recovery go to.
+                assert!(matches!(config.server.upstream(), Upstream::Address(a) if a == address));
+            }
+        }
+
+        // `ip` still replaces the resolver.
+        let both = with_server("sni = \"cert.example\"\nip = \"192.0.2.9\"").unwrap();
+        assert_eq!(
+            both.server.address(),
+            Some("192.0.2.9:443".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn an_sni_is_a_host_name() {
+        for bad in [
+            "",
+            " ",
+            "192.0.2.1",
+            "2001:db8::1",
+            "cert.example:443",
+            "cert.example.",
+            "cert..example",
+            "*.example",
+            "a b",
+            "a\\n",
+            "a, MAP * b",
+        ] {
+            let result = with_server(&format!("sni = \"{bad}\""));
+            let error = result.expect_err(bad).to_string();
+            assert!(error.contains("server.sni"), "{bad}: {error}");
+        }
+        // An sni does not excuse a bad name.
+        let text = MINIMAL.replace(
+            "\"proxy.example.org\"",
+            "\"192.0.2.1:443\"\nsni = \"cert.example\"",
+        );
+        assert!(parse(&text).is_err());
+    }
+
+    #[test]
+    fn ech_is_accepted_and_changes_nothing() {
+        let off = with_server("ech = false").unwrap().server;
+        let on = with_server("ech = true").unwrap().server;
+        assert!(on.ech && !off.ech && !parse(MINIMAL).unwrap().server.ech);
+        assert_eq!(on.identity(), off.identity());
+        assert_eq!(on.address(), off.address());
     }
 
     #[test]
@@ -302,7 +433,7 @@ mod tests {
             .filter_map(|line| line.strip_prefix("uri "))
             .map(|link| link.trim_start().parse().unwrap())
             .collect();
-        assert_eq!(links.len(), 10);
+        assert_eq!(links.len(), 14);
         for link in links {
             // The fragment is a whole file together with the other sections.
             let text = format!("{}{NO_SERVER}", link.to_client_toml_fragment());
@@ -317,13 +448,19 @@ mod tests {
                 },
                 link.loss.as_str()
             );
+            assert_eq!(config.server.identity(), link.identity());
+            assert_eq!(config.server.ech, link.ech);
             match &link.host {
-                Host::Name(name) => {
-                    assert_eq!(config.server.name, *name);
-                    config.check().unwrap();
+                Host::Name(name) => assert_eq!(config.server.name, *name),
+                Host::Ip(ip) => {
+                    assert_eq!(
+                        config.server.address(),
+                        Some(SocketAddr::from((*ip, link.port)))
+                    );
                 }
-                Host::Ip(_) => assert!(config.check().is_err()),
             }
+            let usable = link.sni.is_some() || matches!(link.host, Host::Name(_));
+            assert_eq!(config.check().is_ok(), usable);
         }
     }
 
@@ -344,6 +481,29 @@ mod tests {
             let error = Config::parse(&local, Some(&link)).unwrap_err().to_string();
             assert!(error.contains("server.ca") && !error.contains("hunter2"));
         }
+
+        // The endpoint is the same only with the same identity.
+        let sni = local.replace("[server]", "[server]\nsni = 'Cert.example'");
+        let link = |sni: &str| {
+            format!("kanade://bob:new@proxy.example.org?min_version=0.3.0{sni}")
+                .parse::<KanadeUri>()
+                .unwrap()
+        };
+        let config = Config::parse(&sni, Some(&link("&sni=cert.example"))).unwrap();
+        assert_eq!(config.server.identity(), "cert.example");
+        assert!(config.server.ca.is_some() && config.server.ip.is_some());
+        for (file, other) in [
+            (&sni, "&sni=other.example"),
+            (&sni, ""),
+            (&local, "&sni=cert.example"),
+        ] {
+            assert!(
+                Config::parse(file, Some(&link(other))).is_err(),
+                "{other:?}"
+            );
+        }
+        // Naming the host again changes nothing.
+        assert!(Config::parse(&local, Some(&link("&sni=proxy.example.org"))).is_ok());
     }
 
     #[test]

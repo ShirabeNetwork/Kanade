@@ -19,7 +19,7 @@ Kanade 0.3.0 carries TCP tunnels and UDP datagrams over HTTP/3. Only the two-ser
 1. Envoy owns TCP and UDP on the public port. Require a loopback UDP backend, a private `front.socket` and no `[fallback]` table. Check `min_version = "0.3.0"` at the top level of both TOML files. Reject obsolete links and configurations.
 2. **NEVER pass real passwords or `kanade://` URIs directly on the command line** in shared environments or committed logs (`ps` leaks argv). Pipe via stdin (`--from-uri < link.txt`) or use `KANADE_URI` / a `0600` config file.
 3. **NEVER bind an unauthenticated `[[socks5]]` listener to `0.0.0.0` / `[::]`** without explicit user confirmation (exposes an open proxy to the LAN/internet). Default to `127.0.0.1:1080`.
-4. **NEVER weaken TLS verification (`insecure`) in production.** Use a valid CA-signed certificate (e.g. Let's Encrypt / ACME) matching `server.name`.
+4. **NEVER weaken TLS verification (`insecure`) in production.** Use a valid CA-signed certificate (e.g. Let's Encrypt / ACME) matching `server.name`, or `server.sni` if that is set.
 
 ## 1. Installation
 
@@ -71,7 +71,7 @@ Set `--connect-ip` to an operator-provided address to preserve SNI before DNS cu
 
 Exercise a real client against controlled targets. Check a bidirectional TCP transfer, small UDP echoes, then datagrams above the path MTU up to 4600 B over SOCKS5 with changing ports. Record rate, sends, arrivals, unique replies, corruption and port continuity. Repeat with `loss = "b2on+recovery"` if used and check the rebuild counters on both sides under controlled loss. An active channel alone does not establish that repair works. Keep `allow_private_targets = false` on public deployments. See the dual Envoy guide for isolation, renewal and rollback.
 
-For share links, set `umask 077`, use a fresh private destination, and redirect `kanade-server --config /etc/kanade/server.toml --link proxy.example.org` there. Add `--loss b2on+recovery` only when explicitly selected.
+For share links, set `umask 077`, use a fresh private destination, and redirect `kanade-server --config /etc/kanade/server.toml --link proxy.example.org` there. Add `--loss b2on+recovery` only when explicitly selected. For a relay or forwarded port, pass its address to `--link` and the certificate's name to `--sni`.
 
 ## 3. Client Setup, `kanade://` Links & Shirabe / Kirika
 
@@ -115,6 +115,6 @@ Require explicit 0.3.0 support from native integrations before cutover. Do not a
 
 - **Client fails to load `libcronet`:** verify `[cronet] library` points to the exact `libcronet.dylib` / `libcronet.so` / `libcronet.dll` matching CPU architecture; on macOS clear quarantine with `xattr -d com.apple.quarantine`.
 - Check the website on TCP 8081, HTTP/3 on loopback UDP 8443, `front.socket` and the HTTP/3 service group. Check both Envoy units, the CA and SNI, and file capabilities after upgrades.
-- **TLS handshake fails:** confirm `server.name` matches the certificate SAN (never an IP literal with `--from-uri` or `loss=b2on%2Brecovery`), and both UDP 443 and TCP 443 are open in host/cloud firewalls.
+- **TLS handshake fails:** confirm `server.name`, or `server.sni` if set, matches the certificate SAN (an IP literal in `server.name` or a link needs an `sni`), and both UDP 443 and TCP 443 are open in host/cloud firewalls.
 - **UDP stops or drops at >1500 B:** confirm `libcronet` is `v154.0.8037.49-2`+; check whether the client path traverses a 1500-MTU TUN vs SOCKS5; check server `LimitNOFILE` and `allow_private_targets = false` if testing against RFC1918/loopback targets.
 - **High debug verbosity warning:** `RUST_LOG=debug` on `kanade-server` logs target destinations — disable debug logging after troubleshooting.

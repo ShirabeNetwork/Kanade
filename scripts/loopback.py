@@ -165,6 +165,7 @@ def run(library, programs, work):
             stale = start_peer(expired, "expired.pem", "stale")
             for label, name, ca, endpoint in [("wrong-root", NAME, "other/ca.pem", port),
                                             ("wrong-name", "wrong.example.org", "ca.pem", port),
+                                            ("wrong-sni", f'{NAME}", sni = "wrong.example.org', "ca.pem", port),
                                             ("expired", NAME, "ca.pem", expired)]:
                 forward = free_port(socket.SOCK_STREAM)
                 client = start("kanade-client", f"""
@@ -186,24 +187,29 @@ forward = [{{ listen = "127.0.0.1:{forward}", target = "{website}" }}]
                 client.kill()
                 client.wait()
                 print(f"{label}: rejected", flush=True)
-        for loss in ("b2on", "b2on+recovery"):
+        # The name in the certificate, then an address that only sni makes usable.
+        direct = f'name = "{NAME}", ip = "127.0.0.1"'
+        relayed = f'name = "127.0.0.1", sni = "{NAME}", ech = true'
+        for label, loss, where in [(f"{loss}{suffix}", loss, where)
+                                   for suffix, where in (("", direct), ("-sni", relayed))
+                                   for loss in ("b2on", "b2on+recovery")]:
             socks, forward = free_port(socket.SOCK_STREAM), free_port(socket.SOCK_STREAM)
             client = start("kanade-client", f"""
 min_version = "0.3.0"
-server = {{ name = "{NAME}", port = {port}, ip = "127.0.0.1", username = "alice", password = "{password}", ca = "ca.pem" }}
+server = {{ {where}, port = {port}, username = "alice", password = "{password}", ca = "ca.pem" }}
 transport = {{ loss = "{loss}" }}
 cronet = {{ library = '{library}' }}
 socks5 = [{{ listen = "127.0.0.1:{socks}" }}]
 forward = [{{ listen = "127.0.0.1:{forward}", target = "{website}" }}]
-""", loss)
-            wait_for(f"{loss}: the client", 30, lambda: listens(socks) or client.poll() is not None)
-            log = work / f"{loss}.log"
-            assert curl(f"http://127.0.0.1:{forward}/") == DATA, f"{loss}: forward"
+""", label)
+            wait_for(f"{label}: the client", 30, lambda: listens(socks) or client.poll() is not None)
+            log = work / f"{label}.log"
+            assert curl(f"http://127.0.0.1:{forward}/") == DATA, f"{label}: forward"
             proxy = ("--proxy", f"socks5h://127.0.0.1:{socks}", f"http://{website}/")
             for _ in range(3):
-                assert curl(*proxy) == DATA, f"{loss}: download"
+                assert curl(*proxy) == DATA, f"{label}: download"
                 digest = curl(*proxy, "--data-binary", f"@{work / 'data'}").decode()
-                assert digest == hashlib.sha256(DATA).hexdigest(), f"{loss}: upload"
+                assert digest == hashlib.sha256(DATA).hexdigest(), f"{label}: upload"
             udp.check(socks, echo, 0.95)
             if loss == "b2on+recovery":
                 # The channel closes 30 s after the last tunnel and logs its counters.
@@ -213,7 +219,7 @@ forward = [{{ listen = "127.0.0.1:{forward}", target = "{website}" }}]
                 print(stats)
             client.kill()
             client.wait()
-            print(f"{loss}: ok", flush=True)
+            print(f"{label}: ok", flush=True)
     except BaseException:
         for log in sorted(work.glob("*.log")):
             print(f"== {log.name}\n" + "\n".join(log.read_text("utf-8", "replace").splitlines()[-40:]), file=sys.stderr)
