@@ -6,6 +6,7 @@
 At least this share of the packets has to come back, and unchanged.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import socket
 import struct
 import sys
@@ -13,7 +14,9 @@ import threading
 import time
 
 PACKETS = 1000
-SIZES = [4, 200, 1000, 1400]  # the last does not fit into one datagram
+SIZES = [4, 200, 1000, 1400]
+LARGE = 4600  # requires four parts in both directions
+INTERVAL = 25
 # As an address and as a name, which take different ways to the server.
 HOSTS = [b"\1\x7f\0\0\1", b"\3\x09127.0.0.1"]
 
@@ -48,7 +51,7 @@ def share(proxy, target):
     def packet(number):
         kind, host = divmod(number, len(HOSTS))
         header = b"\0\0\0" + HOSTS[host] + struct.pack("!H", target)
-        size = SIZES[kind % len(SIZES)]
+        size = LARGE if kind % INTERVAL == 0 else SIZES[kind % len(SIZES)]
         return header + (struct.pack("!I", number) * (size // 4))
 
     back = set()
@@ -66,17 +69,23 @@ def share(proxy, target):
             except OSError:
                 continue  # as above
             number = struct.unpack("!I", data[-4:])[0]
-            assert data == packet(number), "a packet changed on the way"
+            assert number < PACKETS and data == packet(number), "a packet changed on the way"
             back.add(number)
 
-    receiver = threading.Thread(target=receive)
-    receiver.start()
-    for number in range(PACKETS):
-        local.send(packet(number))
-        time.sleep(0.002)
-    sent.set()
-    receiver.join()
-    control.close()
+    with control, local, ThreadPoolExecutor(max_workers=1) as pool:
+        receiver = pool.submit(receive)
+        try:
+            for number in range(PACKETS):
+                local.send(packet(number))
+                time.sleep(0.002)
+        finally:
+            sent.set()
+        receiver.result()  # Propagate truncation and payload errors to CI.
+    for index, label in enumerate(["bound", "single target"]):
+        large = range(index, PACKETS, INTERVAL * len(HOSTS))
+        received = sum(n in back for n in large)
+        print(f"UDP: {label} {LARGE} B received {received}/{len(large)}")
+        assert received, f"no four-part echo for {label}"
     return len(back) / PACKETS
 
 

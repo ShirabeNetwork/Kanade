@@ -53,6 +53,25 @@ async fn credentials_without_the_current_version_cannot_open_a_tunnel() {
             .unwrap();
         assert_eq!(head.status, 404);
     }
+    for format in [None, Some("1")] {
+        let mut headers = vec![
+            ("proxy-authorization", login.as_header().to_owned()),
+            ("kanade-version", kanade_proto::version::WIRE.to_owned()),
+            ("capsule-protocol", "?1".to_owned()),
+        ];
+        if let Some(value) = format {
+            headers.push(("kanade-udp-parts", value.to_owned()));
+        }
+        let (head, _, _) = h3
+            .connect_datagrams(
+                "connect-udp",
+                "/.well-known/masque/udp/127.0.0.1/9000/",
+                headers,
+            )
+            .await
+            .unwrap();
+        assert_eq!(head.status, 400);
+    }
     assert!(
         timeout(Duration::from_millis(100), target.accept())
             .await
@@ -315,7 +334,7 @@ async fn udp_packets_of_every_size() {
             let mut buf = vec![0; 65_535];
             // One datagram, then two, then as many as there may be; the last
             // one is too large and lost.
-            for len in [0, 1, 1000, 1300, 1500, 2300, 4096, 9000] {
+            for len in [0, 1, 1000, 1300, 1500, 2300, 4096, 4600, 9000] {
                 let packet = vec![seed; len];
                 socket.send(&packet).await.unwrap();
                 let reply = timeout(Duration::from_secs(5), socket.recv(&mut buf)).await;

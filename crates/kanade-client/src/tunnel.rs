@@ -45,8 +45,6 @@ pub struct Flow<S, D> {
     /// The end of its body is the end of the flow.
     pub(crate) stream: S,
     pub(crate) datagrams: D,
-    /// Whether the server can put packets together.
-    pub(crate) parts: bool,
     /// The context ID of whole packets.
     pub(crate) context: u64,
     _open: Open,
@@ -200,6 +198,14 @@ impl<T: Transport> Client<T> {
         let answer = timeout(OPEN_TIMEOUT, answer).await;
         let (head, stream, datagrams) = answer.context(NO_ANSWER)??;
         accepted(&head)?;
+        ensure!(
+            head.headers
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case(datagram::PARTS_HEADER))
+                .map(|(_, v)| v.as_str())
+                .eq([datagram::PARTS_VERSION]),
+            "the server did not confirm the padded UDP format"
+        );
         ensure!(datagrams.max_size() > 0, "the server takes no datagrams");
         ensure!(
             !bind || head.header(bound::BIND_HEADER) == Some(bound::BIND_VALUE),
@@ -208,7 +214,6 @@ impl<T: Transport> Client<T> {
         Ok(Flow {
             stream,
             datagrams,
-            parts: head.header(datagram::PARTS_HEADER) == Some(datagram::PARTS_VERSION),
             context: if bind { bound::CONTEXT } else { 0 },
             _open: open,
         })

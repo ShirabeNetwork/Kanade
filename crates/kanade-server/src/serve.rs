@@ -551,6 +551,14 @@ impl Shared {
         send: &mut SendStream,
         recv: &mut RecvStream,
     ) -> Result<()> {
+        if !headers
+            .get_all(datagram::PARTS_HEADER)
+            .iter()
+            .map(HeaderValue::as_bytes)
+            .eq([datagram::PARTS_VERSION.as_bytes()])
+        {
+            return send.answer(StatusCode::BAD_REQUEST).await;
+        }
         udp::check(quic)?;
         let sockets = match target {
             Some(target) => udp::connect(target, &self.policy)
@@ -566,7 +574,6 @@ impl Shared {
                 return send.answer(StatusCode::BAD_GATEWAY).await;
             }
         };
-        let parts = value(headers, datagram::PARTS_HEADER) == Some(datagram::PARTS_VERSION);
         let mut answer = accepted_headers();
         let mut add = |name, value| {
             answer.insert(HeaderName::from_static(name), value);
@@ -575,12 +582,10 @@ impl Shared {
             datagram::CAPSULE_HEADER,
             HeaderValue::from_static(datagram::CAPSULE_VALUE),
         );
-        if parts {
-            add(
-                datagram::PARTS_HEADER,
-                HeaderValue::from_static(datagram::PARTS_VERSION),
-            );
-        }
+        add(
+            datagram::PARTS_HEADER,
+            HeaderValue::from_static(datagram::PARTS_VERSION),
+        );
         if let Sockets::Any(any) = &sockets {
             add(
                 bound::BIND_HEADER,
@@ -590,8 +595,7 @@ impl Shared {
         }
         let flow = flows.open(send.index(), sockets);
         send.send_head(StatusCode::OK, &answer).await?;
-        flow.run(quic, send, recv, parts, LARGEST_BEHIND_FRONT)
-            .await?;
+        flow.run(quic, send, recv, LARGEST_BEHIND_FRONT).await?;
         send.finish()
     }
 

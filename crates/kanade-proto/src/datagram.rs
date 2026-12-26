@@ -5,10 +5,9 @@
 //! every packet is handed over the moment it is there, and none ever waits
 //! for another.
 //!
-//! Chromium keeps its QUIC packets at 1250 bytes, so about 1200 bytes of UDP
-//! payload fit. If both ends have agreed on it, larger packets are cut and put
-//! together again. Only the packet itself waits for its parts. If one of them
-//! is lost, so is the packet.
+//! Both directions require a context-6 envelope with bounded padding.
+//! A packet that does not fit is split into at most four independently
+//! padded parts. Only the packet itself waits for its parts.
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -18,11 +17,16 @@ use crate::target::{Host, Target};
 
 /// `:protocol` of the request.
 pub const PROTOCOL: &str = "connect-udp";
-/// In the request: the client can put cut packets together, and asks to send
-/// some. In the response: so can the server.
+/// The mandatory datagram format for this wire revision.
 pub const PARTS_HEADER: &str = "kanade-udp-parts";
-pub const PARTS_VERSION: &str = "1";
-/// RFC 9297: the body consists of capsules. Neither end sends any.
+pub const PARTS_VERSION: &str = "2";
+
+/// Plain, bound and fragment contexts are inside this private envelope.
+const PADDED: u8 = 6;
+const ENVELOPE: usize = 2;
+const BUCKET: usize = 64;
+
+/// RFC 9297: bound flows use capsules in the body.
 pub const CAPSULE_HEADER: &str = "capsule-protocol";
 pub const CAPSULE_VALUE: &str = "?1";
 
@@ -104,6 +108,21 @@ impl Payloads {
         self.sizes.push(self.data.len() - before);
     }
 
+    /// Frame one datagram in the existing batch. Use spare capacity only,
+    /// so the last bucket cannot push a packet beyond the transport limit.
+    fn padded(&mut self, header: &[u8], bytes: &[u8], max: usize) {
+        let used = ENVELOPE + header.len() + bytes.len();
+        let size = used.next_multiple_of(BUCKET).min(max);
+        let pad = size - used;
+        let end = self.data.len() + size;
+        self.data.reserve(size);
+        self.data.extend_from_slice(&[PADDED, pad as u8]);
+        self.data.extend_from_slice(header);
+        self.data.extend_from_slice(bytes);
+        self.data.resize(end, 0);
+        self.sizes.push(size);
+    }
+
     pub fn is_empty(&self) -> bool {
         self.sizes.is_empty()
     }
@@ -142,8 +161,7 @@ impl Splitter {
     }
 
     /// Prepare packets that were received together. `max` is the largest
-    /// payload the connection takes, `parts` whether the other end can put
-    /// packets together. Returns how many packets are too large.
+    /// padded payload the connection takes. Returns the number that do not fit.
     ///
     /// The short remainders of cut packets go last, so that several of them
     /// share a QUIC packet.
@@ -151,18 +169,18 @@ impl Splitter {
         &mut self,
         packets: impl IntoIterator<Item = &'a [u8]>,
         max: usize,
-        parts: bool,
         out: &mut Payloads,
     ) -> usize {
         let mut dropped = 0;
         let mut remainders = Vec::new();
+        let budget = max.saturating_sub(ENVELOPE);
+        let room = budget.saturating_sub(PART_HEADER);
         for packet in packets {
-            if self.whole.len() + packet.len() <= max {
-                out.push(&[&self.whole, packet]);
+            if self.whole.len() + packet.len() <= budget {
+                out.padded(&self.whole, packet, max);
                 continue;
             }
-            let room = max.saturating_sub(PART_HEADER);
-            if !parts || room == 0 || packet.len().div_ceil(room) > MAX_PARTS {
+            if room == 0 || packet.is_empty() || packet.len().div_ceil(room) > MAX_PARTS {
                 dropped += 1;
                 continue;
             }
@@ -173,12 +191,12 @@ impl Splitter {
                 if usize::from(i) + 1 == count {
                     remainders.push(([PART, high, low, i | LAST], part));
                 } else {
-                    out.push(&[&[PART, high, low, i], part]);
+                    out.padded(&[PART, high, low, i], part, max);
                 }
             }
         }
         for (header, part) in remainders {
-            out.push(&[&header, part]);
+            out.padded(&header, part, max);
         }
         dropped
     }
@@ -219,14 +237,25 @@ impl Joiner {
 
     /// The packet that `payload` is or completes.
     pub fn join<'a>(&mut self, now: Instant, payload: &'a [u8]) -> Option<Cow<'a, [u8]>> {
-        let (context, rest) = take_varint(payload)?;
+        let (&[PADDED, padding], data) = payload.split_first_chunk()? else {
+            return None;
+        };
+        let padding = usize::from(padding);
+        if padding >= BUCKET {
+            return None;
+        }
+        let (inner, zeros) = data.split_at(data.len().checked_sub(padding)?);
+        if zeros.iter().any(|byte| *byte != 0) {
+            return None;
+        }
+        let (context, rest) = take_varint(inner)?;
         if context == self.whole {
             return Some(Cow::Borrowed(rest));
         }
         // Contexts that nobody has agreed on are ignored.
         let (&[high, low, position], part) = rest.split_first_chunk()?;
         let index = usize::from(position & !LAST);
-        if context != u64::from(PART) || index >= MAX_PARTS {
+        if context != u64::from(PART) || index >= MAX_PARTS || part.is_empty() {
             return None;
         }
         let expired = |i: &Incomplete| now.saturating_duration_since(i.since) > MAX_WAIT;
@@ -267,6 +296,7 @@ mod tests {
     use super::*;
 
     const MAX: usize = 100;
+    const ROOM: usize = MAX - ENVELOPE - PART_HEADER;
 
     fn packet(len: usize, seed: u8) -> Vec<u8> {
         (0..len)
@@ -274,10 +304,10 @@ mod tests {
             .collect()
     }
 
-    fn split(packets: &[Vec<u8>], parts: bool) -> (Payloads, usize) {
+    fn split(packets: &[Vec<u8>]) -> (Payloads, usize) {
         let mut out = Payloads::default();
         let packets = packets.iter().map(|p| &p[..]);
-        let dropped = Splitter::default().split(packets, MAX, parts, &mut out);
+        let dropped = Splitter::default().split(packets, MAX, &mut out);
         assert!(out.sizes.iter().all(|size| *size <= MAX));
         (out, dropped)
     }
@@ -334,14 +364,50 @@ mod tests {
     }
 
     #[test]
-    fn whole_packets_get_one_byte() {
-        let packets = [packet(0, 1), packet(MAX - 1, 2)];
-        for parts in [false, true] {
-            let (out, dropped) = split(&packets, parts);
-            assert_eq!((out.sizes.as_slice(), dropped), (&[1, MAX][..], 0));
-            let mut joiner = Joiner::default();
-            for (payload, packet) in out.iter().zip(&packets) {
-                assert_eq!(joiner.join(Instant::now(), payload).unwrap(), &packet[..]);
+    fn padding_covers_the_bucket_without_exceeding_the_path_limit() {
+        let packets = [
+            packet(0, 1),
+            packet(61, 2),
+            packet(62, 3),
+            packet(MAX - 3, 4),
+        ];
+        let (out, dropped) = split(&packets);
+        assert_eq!(dropped, 0);
+        assert_eq!(out.sizes, [64, 64, MAX, MAX]);
+        let mut joiner = Joiner::default();
+        for (payload, packet) in out.iter().zip(&packets) {
+            assert_eq!(payload[0], PADDED);
+            assert_eq!(joiner.join(Instant::now(), payload).unwrap(), &packet[..]);
+        }
+    }
+
+    #[test]
+    fn padded_roundtrips_for_bound_and_single_target_packets() {
+        for context in [WHOLE, crate::bound::CONTEXT] {
+            for max in [0, 1, 2, 3, 6, 7, 63, 64, 65, 1162, 1169, 1200] {
+                for len in [0, 1, 61, 62, 255, 1160, 1200, 4096, 4600, 4619, 65507] {
+                    let bytes = packet(len, 7);
+                    let mut out = Payloads::default();
+                    let dropped = Splitter::new(context).split([&bytes[..]], max, &mut out);
+                    let fits =
+                        len + 3 <= max || len <= MAX_PARTS * max.saturating_sub(6) && max > 6;
+                    assert_eq!(dropped == 0, fits, "{context} {max} {len}");
+                    if !fits {
+                        assert!(out.is_empty());
+                        continue;
+                    }
+                    assert!((1..=MAX_PARTS).contains(&out.sizes.len()));
+                    let mut joiner = Joiner::new(context);
+                    let mut got = Vec::new();
+                    for payload in out.iter() {
+                        assert!(payload.len() <= max);
+                        assert!(payload.len() == max || payload.len().is_multiple_of(BUCKET));
+                        if let Some(packet) = joiner.join(Instant::now(), payload) {
+                            got.push(packet);
+                        }
+                    }
+                    assert_eq!(got, [bytes]);
+                }
             }
         }
     }
@@ -349,11 +415,11 @@ mod tests {
     #[test]
     fn large_packets_in_any_order() {
         // One byte too many, exactly full parts, the largest possible.
-        let packets = [packet(MAX, 1), packet(2 * 96, 2), packet(4 * 96, 3)];
-        let (out, dropped) = split(&packets, true);
+        let packets = [packet(MAX, 1), packet(2 * ROOM, 2), packet(4 * ROOM, 3)];
+        let (out, dropped) = split(&packets);
         assert_eq!((out.sizes.len(), dropped), (2 + 2 + 4, 0));
         // The remainders come last.
-        assert_eq!(out.sizes[out.sizes.len() - 3..], [8, MAX, MAX]);
+        assert_eq!(out.sizes[out.sizes.len() - 3..], [BUCKET, MAX, MAX]);
         let payloads: Vec<_> = out.iter().collect();
         for turn in 0..payloads.len() {
             let mut order = payloads.clone();
@@ -372,17 +438,13 @@ mod tests {
 
     #[test]
     fn too_large_is_counted() {
-        assert_eq!(split(&[packet(MAX, 1)], false), (Payloads::default(), 1));
-        assert_eq!(
-            split(&[packet(4 * 96 + 1, 1)], true),
-            (Payloads::default(), 1)
-        );
+        assert_eq!(split(&[packet(4 * ROOM + 1, 1)]), (Payloads::default(), 1));
     }
 
     #[test]
     fn nobody_waits_for_a_lost_part() {
         let packets: Vec<_> = (0..3).map(|i| packet(150, i)).collect();
-        let (out, _) = split(&packets, true);
+        let (out, _) = split(&packets);
         let mut joiner = Joiner::default();
         // The first part of the first packet is lost.
         let joined: Vec<_> = out
@@ -401,16 +463,19 @@ mod tests {
         let start = Instant::now();
         for number in 0..1000u16 {
             let [high, low] = number.to_be_bytes();
-            assert_eq!(joiner.join(start, &[PART, high, low, 0, 1]), None);
+            assert_eq!(
+                joiner.join(start, &[PADDED, 0, PART, high, low, 0, 1]),
+                None
+            );
             assert!(joiner.incomplete.len() <= MAX_INCOMPLETE);
         }
         // The newest one is still there, but not for ever.
         let [high, low] = 999u16.to_be_bytes();
-        let last = [PART, high, low, 1 | LAST, 2];
+        let last = [PADDED, 0, PART, high, low, 1 | LAST, 2];
         let late = start + MAX_WAIT + Duration::from_millis(1);
         assert_eq!(joiner.join(late, &last), None);
         assert_eq!(joiner.incomplete.len(), 1);
-        let first = [PART, high, low, 0, 1];
+        let first = [PADDED, 0, PART, high, low, 0, 1];
         assert_eq!(joiner.join(late, &first).as_deref(), Some(&[1, 2][..]));
     }
 
@@ -423,6 +488,17 @@ mod tests {
             &[0x40],
             &[1, 2, 3],
             &[4, 0, 0, 0, 0],
+            &[0, 1, 2],
+            &[PART, 0, 0, 0, 1],
+            &[PADDED],
+            &[PADDED, 1, 0],
+            &[PADDED, 3, 0, 0],
+            &[PADDED, 1, 0, 1],
+            &[PADDED, 64, 0],
+            &[PADDED, 0, PART],
+            &[PADDED, 0, PART, 0, 0, 0],
+            &[PADDED, 0, PART, 0, 0, 4, 1],
+            &[PADDED, 0, PART, 0, 0, 4 | LAST, 1],
             &[PART],
             &[PART, 0, 0],
             &[PART, 0, 0, 4, 1],
@@ -432,9 +508,11 @@ mod tests {
         }
         assert!(joiner.incomplete.is_empty());
         // A last part that contradicts another one.
-        assert_eq!(joiner.join(now, &[PART, 0, 0, 1, 9]), None);
+        assert_eq!(joiner.join(now, &[PADDED, 0, PART, 0, 0, 1, 9]), None);
         assert_eq!(
-            joiner.join(now, &[PART, 0, 0, LAST, 8]).as_deref(),
+            joiner
+                .join(now, &[PADDED, 0, PART, 0, 0, LAST, 8])
+                .as_deref(),
             Some(&[8][..])
         );
     }

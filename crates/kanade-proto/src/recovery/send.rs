@@ -163,7 +163,7 @@ impl Sender {
             if coefficients == [0; MAX_SOURCES] {
                 continue; // one draw in 2^64 at eight sources; not worth a loop
             }
-            let mut record = Vec::with_capacity(64 + symbol_len);
+            let mut record = Vec::new();
             wire::write_repair_head(
                 &mut record,
                 self.direction,

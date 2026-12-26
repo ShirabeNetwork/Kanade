@@ -1,4 +1,4 @@
-//! Records of the recovery channel, version 1.
+//! Records of the recovery channel, version 2.
 //!
 //! The channel is a reliable byte stream. Each record is a big-endian `u16`
 //! length followed by that many bytes:
@@ -6,7 +6,7 @@
 //! ```text
 //! 0      1      2           3       4             12            20
 //! +------+------+-----------+-------+-------------+-------------+------ - -
-//! | ver  | type | direction | 0     | epoch (u64) | number (u64)| body
+//! | ver  | type | direction | pad   | epoch (u64) | number (u64)| zeros | body
 //! +------+------+-----------+-------+-------------+-------------+------ - -
 //!
 //! generation (1)  k (u8), 0, symbol length (u16), k * tag (16 bytes)
@@ -15,7 +15,9 @@
 //! ```
 
 /// Protocol version in every record.
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
+/// Records include their length prefix in the bucket size.
+const BUCKET: usize = 64;
 /// Most datagrams in one generation.
 pub const MAX_SOURCES: usize = 8;
 /// Shortest and longest datagram the channel protects. A shorter one has no
@@ -104,10 +106,16 @@ fn write_header(
     number: u64,
     body_len: usize,
 ) {
-    out.extend_from_slice(&((HEADER_LEN + body_len) as u16).to_be_bytes());
-    out.extend_from_slice(&[VERSION, kind, direction as u8, 0]);
+    let used = LENGTH_PREFIX + HEADER_LEN + body_len;
+    let size = used.next_multiple_of(BUCKET);
+    let padding = size - used;
+    out.reserve(size);
+    out.extend_from_slice(&((size - LENGTH_PREFIX) as u16).to_be_bytes());
+    out.extend_from_slice(&[VERSION, kind, direction as u8, padding as u8]);
     out.extend_from_slice(&epoch.to_be_bytes());
     out.extend_from_slice(&number.to_be_bytes());
+    // Pad before the body so a repair can still be appended in place.
+    out.resize(out.len() + padding, 0);
 }
 
 fn write_coding(out: &mut Vec<u8>, sources: usize, symbol_len: usize) {
@@ -169,10 +177,15 @@ pub(super) fn write_report(
 /// of another version: the framing still holds, so the reader skips it.
 pub(super) fn parse(record: &[u8]) -> Option<Record> {
     let (header, body) = record.split_first_chunk::<HEADER_LEN>()?;
-    let [version, kind, direction, 0, ..] = *header else {
+    let [version, kind, direction, pad, ..] = *header;
+    if version != VERSION
+        || !(record.len() + LENGTH_PREFIX).is_multiple_of(BUCKET)
+        || usize::from(pad) >= BUCKET
+    {
         return None;
-    };
-    if version != VERSION {
+    }
+    let (zeros, body) = body.split_at_checked(usize::from(pad))?;
+    if zeros.iter().any(|b| *b != 0) {
         return None;
     }
     let direction = match direction {
@@ -414,7 +427,7 @@ mod tests {
         assert_eq!(
             hex(&s[0].0),
             format!(
-                "0038010100000102030405060708000000000000000902000028{}{}",
+                "003e020100060102030405060708000000000000000900000000000002000028{}{}",
                 "aa".repeat(16),
                 "bb".repeat(16)
             )
@@ -422,15 +435,17 @@ mod tests {
         assert_eq!(
             hex(&s[1].0),
             format!(
-                "003c0102010000000000000000050000000000000006020000220007{}",
+                "003e02020102000000000000000500000000000000060000020000220007{}",
                 "cc".repeat(34)
             )
         );
         assert_eq!(
             hex(&s[2].0),
-            "0030010300000000000000000005000000000000000\
-             7000000c80000003200000050000000480000000800000001\
-             00000006"
+            concat!(
+                "003e0203000e00000000000000050000000000000007",
+                "0000000000000000000000000000",
+                "000000c8000000320000005000000048000000080000000100000006"
+            )
         );
     }
 
@@ -444,8 +459,11 @@ mod tests {
             let mut longer = record.to_vec();
             longer.push(0);
             assert_eq!(parse(&longer), None, "trailing byte");
-            // Version, type, direction, reserved byte.
-            for (at, bad) in [(0, 2), (1, 9), (2, 2), (3, 1)] {
+            let mut corrupted = record.to_vec();
+            corrupted[HEADER_LEN] = 1;
+            assert_eq!(parse(&corrupted), None, "nonzero padding");
+            // Version, type, direction, invalid or excessive padding.
+            for (at, bad) in [(0, 1), (1, 9), (2, 2), (3, 1), (3, 64)] {
                 let mut r = record.to_vec();
                 r[at] = bad;
                 assert_eq!(parse(&r), None, "byte {at} = {bad}");
@@ -453,7 +471,8 @@ mod tests {
         }
         let (repair, _) = &samples()[1];
         let mut zero_row = repair[2..].to_vec();
-        zero_row[HEADER_LEN + CODING_LEN + 1] = 0;
+        let pad = usize::from(zero_row[3]);
+        zero_row[HEADER_LEN + pad + CODING_LEN + 1] = 0;
         assert_eq!(parse(&zero_row), None);
         let (report, _) = &samples()[2];
         let mut inconsistent = report[2..].to_vec();

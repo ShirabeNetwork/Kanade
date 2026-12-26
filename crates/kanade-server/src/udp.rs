@@ -134,7 +134,6 @@ impl Flow {
         &self,
         quic: &quinn::Connection,
         id: u64,
-        parts: bool,
         largest: usize,
     ) -> Result<()> {
         let mut splitter = Splitter::default();
@@ -175,7 +174,7 @@ impl Flow {
             let max = max.min(largest);
             let mut payloads = Payloads::default();
             let packets = packets.iter().map(|p| &p[..]);
-            splitter.split(packets, max - prefix.len(), parts, &mut payloads);
+            splitter.split(packets, max.saturating_sub(prefix.len()), &mut payloads);
             for payload in payloads.iter() {
                 let datagram = Bytes::from([&prefix, payload].concat());
                 match quic.send_datagram(datagram) {
@@ -188,7 +187,7 @@ impl Flow {
     }
 
     /// The answer to a capsule of the client's, in a bound flow.
-    fn capsule(&self, capsule: Capsule, parts: bool) -> Result<Option<Capsule>> {
+    fn capsule(&self, capsule: Capsule) -> Result<Option<Capsule>> {
         let mut incoming = lock(&self.incoming);
         match capsule {
             Capsule::Assign(context, None) => {
@@ -196,7 +195,7 @@ impl Flow {
                 let Incoming::Unknown(early) = &mut *incoming else {
                     anyhow::bail!("two contexts for all addresses");
                 };
-                if parts && context == u64::from(PART) {
+                if context == u64::from(PART) {
                     return Ok(Some(Capsule::Close(context)));
                 }
                 let early = std::mem::take(early);
@@ -413,7 +412,6 @@ impl Open<'_> {
         quic: &quinn::Connection,
         send: &mut SendStream,
         recv: &mut RecvStream,
-        parts: bool,
         largest: usize,
     ) -> Result<()> {
         let flow = &self.flow;
@@ -425,7 +423,7 @@ impl Open<'_> {
                     continue;
                 }
                 for capsule in capsules.read(&data)? {
-                    if let Some(answer) = flow.capsule(capsule, parts)? {
+                    if let Some(answer) = flow.capsule(capsule)? {
                         send.send_data(answer.to_bytes().into()).await?;
                     }
                 }
@@ -434,7 +432,7 @@ impl Open<'_> {
         };
         tokio::select! {
             r = body => r,
-            r = flow.packets_to_client(quic, self.registered.id, parts, largest) => r,
+            r = flow.packets_to_client(quic, self.registered.id, largest) => r,
         }
     }
 }
@@ -456,7 +454,9 @@ mod tests {
     async fn packets_before_their_context() {
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let packet = bound::encode(peer.local_addr().unwrap(), b"early");
-        let datagram = [&[4], &packet[..]].concat();
+        let mut batch = Payloads::default();
+        assert_eq!(Splitter::new(4).split([&packet[..]], 1200, &mut batch), 0);
+        let datagram = batch.iter().next().unwrap();
         let flows = Flows::default();
         let open = flows.open(
             0,
@@ -464,7 +464,7 @@ mod tests {
         );
         let flow = &open.flow;
         for _ in 0..MAX_EARLY + 5 {
-            flow.datagram(&datagram);
+            flow.datagram(datagram);
         }
         let received = |wanted: usize| {
             let peer = &peer;
@@ -478,20 +478,20 @@ mod tests {
             }
         };
         received(0).await;
-        let answer = flow.capsule(Capsule::Assign(4, None), true).unwrap();
+        let answer = flow.capsule(Capsule::Assign(4, None)).unwrap();
         assert_eq!(answer, Some(Capsule::Ack(4)));
         received(MAX_EARLY).await;
 
         // Parts have the context 2, and one address each is not for us.
-        assert!(flow.capsule(Capsule::Assign(6, None), true).is_err());
-        assert!(flow.capsule(Capsule::Ack(4), true).is_err());
+        assert!(flow.capsule(Capsule::Assign(6, None)).is_err());
+        assert!(flow.capsule(Capsule::Ack(4)).is_err());
         let one = Capsule::Assign(6, Some(peer.local_addr().unwrap()));
-        let answer = flow.capsule(one, true).unwrap();
+        let answer = flow.capsule(one).unwrap();
         assert_eq!(answer, Some(Capsule::Close(6)));
         assert_eq!(flow.context(), Some(4));
-        assert_eq!(flow.capsule(Capsule::Close(4), true).unwrap(), None);
+        assert_eq!(flow.capsule(Capsule::Close(4)).unwrap(), None);
         assert_eq!(flow.context(), None);
-        let answer = flow.capsule(Capsule::Assign(2, None), true).unwrap();
+        let answer = flow.capsule(Capsule::Assign(2, None)).unwrap();
         assert_eq!(answer, Some(Capsule::Close(2)));
     }
 

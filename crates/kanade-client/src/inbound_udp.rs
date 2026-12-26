@@ -259,7 +259,7 @@ impl Near {
                     }
                     let mut payloads = Payloads::default();
                     let whole = batch.iter().map(|p| &p[..]);
-                    let dropped = splitter.split(whole, max, flow.parts, &mut payloads);
+                    let dropped = splitter.split(whole, max, &mut payloads);
                     if dropped > 0 {
                         tracing::debug!("{dropped} packets are too large");
                     }

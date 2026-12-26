@@ -284,8 +284,7 @@ EOF
         [ "$got" = "$want" ] || fail "$loss: upload $round"
     done
     python3 "$ends" 1080 "$ns" || fail "$loss: ends of tunnels"
-    # Without recovery, 6 % of the packets get lost there and back, and 11.5 %
-    # of those that are cut.
+    # At 3% loss per direction a four-part round trip can lose over 20%.
     share=${UDP_SHARE_WITHOUT:-0.88}
     [ "$loss" = b2on+recovery ] && share=${UDP_SHARE:-0.96}
     python3 "$udp" 1080 9000 "$share" || fail "$loss: UDP"
