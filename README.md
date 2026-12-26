@@ -2,12 +2,89 @@
 
 # kanade
 
+**English** | [简体中文](README.zh-CN.md)
+
 > [!WARNING]
 > **Breaking change in 0.3.0.** Upgrade both endpoints, replace old configurations and regenerate all links. Do not rely on the 0.1.0 server for protection against active probing.
 >
 > **Shirabe users** should wait for a client release that explicitly supports Kanade 0.3.0 before switching servers. The standalone `kanade-client` and `kanade-server` from this release work together. See the [migration notes](https://github.com/ShirabeNetwork/Kanade/releases/tag/v0.3.0).
 >
 > Only [Envoy in front on Linux](skills/kanade/references/dual-envoy.md) is supported. Both TOML files must start with `min_version = "0.3.0"` before any table. All successful tunnels require the 0.3.0 protocol revision. No deployment guarantees that a proxy cannot be identified.
+
+## What kanade is
+
+A proxy protocol that reuses Chromium's network stack (`libcronet`) talking HTTP/3 to a web server. It carries TCP tunnels and UDP over UDP (HTTP/3 QUIC datagrams), including head-of-line-blocking-free fragmentation and reassembly for UDP packets larger than Cronet and Envoy's datagram limit (up to 4600 bytes). This repository has:
+
+- `kanade-client`, a minimal command line client: SOCKS5 and static port forwards in, for TCP and UDP; HTTP/3 out through libcronet. No routing, no TUN.
+- `kanade-server`, a Linux backend for authenticated TCP and UDP tunnels behind Envoy.
+- `kanade-proto`, the protocol without any I/O, for other implementations.
+
+The 0.3.0 wire format requires padded UDP datagrams and version 2 recovery records. Each uses 64-byte buckets. UDP padding is capped by the available datagram space. Sizes are less precise, but timing and traffic volume remain visible.
+
+UDP travels in QUIC datagrams, so a lost packet does not hold up the ones after it. This is for calls, games and DNS. For websites a browser is better off with TCP, [here is why](docs/manual.md#udp).
+
+![Four charts of UDP through kanade 0.1.0; the manual describes them.](docs/udp-limits.svg)
+
+*Historical 0.1.0 UDP results from one run to an echo server and back. (a) Without a proxy, this network drops what exceeds its MTU; kanade carries up to 4600 bytes. (b) On a lossy path, `recovery` rebuilds most of what gets lost. (c) The first packet from a new port takes one round trip more. (d) Up to 100 new ports per second are served in full. [Method and numbers](docs/manual.md#udp-limits-large-packets-and-changing-ports).*
+
+The client offers two loss modes for HTTP/3 uploads.
+
+| `loss =` | How it works | Cost |
+|---|---|---|
+| `"b2on"` (default) | Chromium's own BBRv2 with an option that tolerates loss | no extra traffic |
+| `"b2on+recovery"` | the 0.3.0 client keeps B2ON on the main connection and adds a separate repair channel | experimental, extra traffic and CPU. Measure on your own path |
+
+## Quick start
+
+> [!TIP]
+> **Agent deployment skill:** [`skills/kanade/SKILL.md`](skills/kanade/SKILL.md) packages the dual-Envoy setup, `libcap` permissions, `--render-envoy`, and [`verify-deployment.py`](skills/kanade/scripts/verify-deployment.py) for coding agents (Claude Code, Codex, etc.).
+
+Install via Homebrew on macOS (13+) or Linux (bundles a matching `libcronet`):
+
+```sh
+brew install shirabenetwork/tap/kanade
+```
+
+Or download prebuilt archives from [releases](https://github.com/ShirabeNetwork/Kanade/releases) (client for Linux and macOS x64/arm64 and Windows x64; server for Linux), or build both with a stable Rust toolchain (1.88 or later), a C compiler and CMake:
+
+```sh
+cargo build --release
+```
+
+**Server on Linux.** Follow the [dual Envoy deployment guide](skills/kanade/references/dual-envoy.md) or use [`skills/kanade/SKILL.md`](skills/kanade/SKILL.md). The two public listeners use the same certificate and website.
+
+```text
+TCP 443   Envoy for HTTP/1.1 and HTTP/2 ──► website
+UDP 443   Envoy for HTTP/3 ──┬────────────► same website
+                             └────────────► Kanade via private H2 socket and loopback H3
+```
+
+The server archive includes [the TCP template](examples/envoy-front-tcp.yaml), [the HTTP/3 template](examples/envoy-front.yaml), `dual-envoy.md` and `verify-deployment.py`. Set credentials in `server.toml`, generate the secret HTTP/3 file with `--render-envoy DOMAIN` and review certificate and website paths. Check the backend with `kanade-server --config server.toml --check` before starting the services. The client continues to use HTTP/3.
+
+The [Linux example](examples/server.toml) requires a private Unix socket for HTTP/2 and loopback UDP for HTTP/3. Remove `[fallback]` entirely. IPv4 packet repair is opt-in. Follow the [migration guide](skills/kanade/references/dual-envoy.md) for permissions, limits and rollback.
+
+**Client.** Get a libcronet for your system ([where from](docs/manual.md#3-libcronet)) and put it next to `client.toml`, from the archive or [`examples/`](examples/client.toml). Set your server there, then:
+
+```sh
+kanade-client --config client.toml
+curl --proxy socks5h://127.0.0.1:1080 https://example.org/
+```
+
+**Links.** Regenerate links with the new server. Versionless links and `loss=recovery` are rejected. Use `--loss b2on+recovery` to request repair. The generated link encodes the plus sign as `%2B`. Keep link files private.
+
+```sh
+umask 077
+kanade-server --config server.toml --link proxy.example.org > link.txt
+kanade-client --config client.toml --from-uri < link.txt
+```
+
+## Documentation
+
+- [Technical manual](docs/manual.md) — every option, the wire protocol with test vectors, what the design does and does not protect against, and the measurements behind the defaults.
+- [Agent Skill (`skills/kanade/SKILL.md`)](skills/kanade/SKILL.md) — deployment, link generation, and troubleshooting reference.
+- [Self-hosting guide on docs.shirabe.de](https://docs.shirabe.de/proxy/proxy-protocols/kanade)
+
+## Credits, License, No-Capture Exclusion, and Moral Declaration
 
 > [!IMPORTANT]
 > **kanade follows two projects, [NaiveProxy](https://github.com/klzgrad/naiveproxy) and [tsubasa](https://github.com/AFK-in-RL/tsubasa), and keeps their copyright notices and licences.**
@@ -16,8 +93,6 @@
 > - **tsubasa**: copyright by its authors. PolyForm Noncommercial 1.0.0, [full text](licenses/tsubasa-PolyForm-Noncommercial-1.0.0.txt). The idea of rebuilding lost packets with random linear codes, outside the transport's own loss handling, comes from it. This repository contains no tsubasa code, and its protocol is a different one.
 >
 > kanade itself: Copyright (C) 2026 The kanade authors, [AGPL-3.0 + No Capture](LICENSE) (incorporating unmodified [AGPL-3.0](COPYING) for Non-Excluded Parties; source-available, not OSI-compatible).
-
-## License, No-Capture Exclusion, and Moral Declaration
 
 > [!IMPORTANT]
 > **This project is source-available, NOT OSI-compatible.** Please do not describe it as OSI-approved open source.
@@ -87,65 +162,3 @@
 > Auch wenn diese Erklärung ganz oder teilweise in keiner geltenden Rechtsordnung durchsetzbar ist, bleibt die moralische Forderung bestehen, die sie ausdrückt.
 
 </details>
-
-## What kanade is
-
-A proxy protocol that looks like Chromium talking HTTP/3 to a website, because it is Chromium's network stack talking HTTP/3 to a web server. This repository has:
-
-- `kanade-client`, a minimal command line client: SOCKS5 and static port forwards in, for TCP and UDP; HTTP/3 out through libcronet. No routing, no TUN.
-- `kanade-server`, a Linux backend for authenticated TCP and UDP tunnels behind Envoy.
-- `kanade-proto`, the protocol without any I/O, for other implementations.
-
-The 0.3.0 wire format requires padded UDP datagrams and version 2 recovery records. Each uses 64-byte buckets. UDP padding is capped by the available datagram space. Sizes are less precise, but timing and traffic volume remain visible.
-
-UDP travels in QUIC datagrams, so a lost packet does not hold up the ones after it. This is for calls, games and DNS. For websites a browser is better off with TCP, [here is why](docs/manual.md#udp).
-
-![Four charts of UDP through kanade 0.1.0; the manual describes them.](docs/udp-limits.svg)
-
-*Historical 0.1.0 UDP results from one run to an echo server and back. (a) Without a proxy, this network drops what exceeds its MTU; kanade carries up to 4600 bytes. (b) On a lossy path, `recovery` rebuilds most of what gets lost. (c) The first packet from a new port takes one round trip more. (d) Up to 100 new ports per second are served in full. [Method and numbers](docs/manual.md#udp-limits-large-packets-and-changing-ports).*
-
-The client offers two loss modes for HTTP/3 uploads.
-
-| `loss =` | How it works | Cost |
-|---|---|---|
-| `"b2on"` (default) | Chromium's own BBRv2 with an option that tolerates loss | no extra traffic |
-| `"b2on+recovery"` | the 0.3.0 client keeps B2ON on the main connection and adds a separate repair channel | experimental, extra traffic and CPU. Measure on your own path |
-
-## Quick start
-
-The [releases](https://github.com/ShirabeNetwork/Kanade/releases) have the client for Linux and macOS (x64 and arm64) and Windows (x64), and the server for Linux. Or build both with a stable Rust toolchain (1.88 or later), a C compiler and CMake:
-
-```sh
-cargo build --release
-```
-
-**Server on Linux.** Follow the [dual Envoy deployment guide](skills/kanade/references/dual-envoy.md). The two public listeners use the same certificate and website.
-
-```text
-TCP 443   Envoy for HTTP/1.1 and HTTP/2 ──► website
-UDP 443   Envoy for HTTP/3 ──┬────────────► same website
-                             └────────────► Kanade via private H2 socket and loopback H3
-```
-
-The server archive includes [the TCP template](examples/envoy-front-tcp.yaml), [the HTTP/3 template](examples/envoy-front.yaml), `dual-envoy.md` and `verify-deployment.py`. Set credentials in `server.toml`, generate the secret HTTP/3 file with `--render-envoy DOMAIN` and review certificate and website paths. Check the backend with `kanade-server --config server.toml --check` before starting the services. The client continues to use HTTP/3.
-
-The [Linux example](examples/server.toml) requires a private Unix socket for HTTP/2 and loopback UDP for HTTP/3. Remove `[fallback]` entirely. IPv4 packet repair is opt-in. Follow the [migration guide](skills/kanade/references/dual-envoy.md) for permissions, limits and rollback.
-
-**Client.** Get a libcronet for your system ([where from](docs/manual.md#3-libcronet)) and put it next to `client.toml`, from the archive or [`examples/`](examples/client.toml). Set your server there, then:
-
-```sh
-kanade-client --config client.toml
-curl --proxy socks5h://127.0.0.1:1080 https://example.org/
-```
-
-**Links.** Regenerate links with the new server. Versionless links and `loss=recovery` are rejected. Use `--loss b2on+recovery` to request repair. The generated link encodes the plus sign as `%2B`. Keep link files private.
-
-```sh
-umask 077
-kanade-server --config server.toml --link proxy.example.org > link.txt
-kanade-client --config client.toml --from-uri < link.txt
-```
-
-## Documentation
-
-The [technical manual](docs/manual.md) covers every option, the wire protocol with test vectors, what the design does and does not protect against, and the measurements behind the defaults.
