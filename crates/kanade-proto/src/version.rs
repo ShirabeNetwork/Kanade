@@ -64,6 +64,9 @@ mod tests {
             assert!(check(bad).is_err(), "{bad}");
         }
         assert!(check(MINIMUM).is_ok());
+        assert!(check(env!("CARGO_PKG_VERSION")).is_ok());
+        assert!(check("0.3.1").is_ok());
+        assert!(check("0.3.2").is_err());
         assert!(triple("0.3.10") > triple("0.3.9"));
         assert!(triple("0.10.0") > triple("0.3.0"));
     }

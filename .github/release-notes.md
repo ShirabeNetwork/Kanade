@@ -1,33 +1,27 @@
-## Kanade 0.3.0
+## Kanade 0.3.1
 
-**Breaking upgrade.** Upgrade the server and all clients together. Regenerate the private HTTP/3 YAML and all share links. Follow the [Linux migration guide](https://github.com/ShirabeNetwork/Kanade/blob/v0.3.0/skills/kanade/references/dual-envoy.md) before switching services. Do not rely on the 0.1.0 fallback for protection against active probing.
+**Feature release, fully compatible with 0.3.0.** Kanade 0.3.1 adds custom SNI support for CDN, reverse-proxy, relay and bare-IP deployments, and reserves the ECH configuration and URI surface ahead of upstream Envoy support.
 
-### Migration
+### Custom SNI
 
-- Add a top-level `min_version = "0.3.0"` to both TOML files. Use the examples shipped with these binaries. Missing, obsolete and unsupported future revisions are rejected.
-- The new CLI generates links with `min_version=0.3.0`. Every tunnel request and successful response must contain `kanade-version: 0.3.0`. Older peers cannot complete the handshake. Roll back the complete deployment as a unit if necessary.
+- Set `server.sni` in `client.toml`, `sni=<hostname>` in `kanade://` share links, or `--sni <hostname>` with `kanade-server --link` to separate the TLS SNI, certificate hostname and HTTP `:authority` from the connection host (`server.name`).
+- This allows routing Kanade traffic through a CDN, SNI-based reverse proxy, relay, forwarded port, or bare IP endpoint. When `sni` is set, `server.name` (and the URI host) may be an IPv4 or IPv6 literal, including under `b2on+recovery`.
+- Both connections in `b2on+recovery` connect to the same destination and verify the certificate against the same SNI hostname. Certificate verification is always enforced and cannot be disabled.
 
-### Server
+### Reserved ECH surface (currently disabled)
 
-- Only the Linux Envoy front is supported. Use separate TCP and HTTP/3 services. The backend requires a private HTTP/2 Unix socket and loopback UDP for HTTP/3. Public binds, TCP backend listeners and all `[fallback]` settings are rejected.
-- Create the runtime directory and shared group as documented. Run `kanade-server --config server.toml --render-envoy DOMAIN` with stdout redirected to a private file. The output contains credentials. Review the origin, CA and certificate paths, then validate both services before restarting.
-- The example disables privileged recovery. To use IPv4 packet repair, enable `front.recovery` and grant the backend `CAP_NET_RAW`. The client continues to work without repair.
-- Set global and per-user tunnel limits and deny specific target IPs, including addresses translated to the host by a gateway. The public listener uses Envoy’s default QPACK settings, rejects TLS early data and denies unmatched CONNECT requests.
+- `server.ech` in `client.toml` and `ech` in `kanade://` links are accepted and preserved on import/export, with no effect yet.
+- Encrypted Client Hello (ECH) remains disabled until stock upstream Envoy officially supports it.
 
-### Client
+### Compatibility with 0.3.0
 
-- Use `b2on` (default) or `b2on+recovery`. Every Cronet engine requests B2ON. The old `recovery` value is rejected in TOML, CLI flags and links. Canonical links use `loss=b2on%2Brecovery`.
-- Config-relative library loading uses absolute paths. A share link preserves local CA and IP settings for the same endpoint. Changing the host or port with either override configured requires a separate config.
-- UDP requires `kanade-udp-parts: 2` and a padded envelope for every packet or part. Recovery uses version 2 records. Both directions use 64-byte buckets. Existing clients must implement both the version handshake and the new formats.
-- Datagram completions release only the matching accepted buffer. The client checks batch lengths, limits relay allocation and removes sampling bias from initial TCP padding.
-
-### Remaining limitations
-
-Stock Envoy 1.40.2 still has a public stateless reset token limitation affecting availability. No new YAML option addresses it. Traffic timing, UDP size ranges and fragment counts remain observable. IPv6 clients can use tunnels without packet repair. See the [security notes](https://github.com/ShirabeNetwork/Kanade/blob/v0.3.0/docs/manual.md#what-strangers-see).
+- **Wire and config compatibility:** The wire protocol header remains `kanade-version: 0.3.0`, and `min_version = "0.3.0"` remains valid in both TOML configurations and `kanade://` links. Existing 0.3.0 configurations, links and peers continue to work without modification; setting `min_version = "0.3.1"` requires a 0.3.1+ binary.
+- **Default SNI behavior:** When `sni` is omitted or left empty, behavior is identical to 0.3.0 — TLS SNI, certificate verification and HTTP authority default to the connection host (`server.name`).
+- **Breaking cutover note for pre-0.3.0 users:** Deployments upgrading from 0.2.0 or earlier must still follow the [Linux migration guide](https://github.com/ShirabeNetwork/Kanade/blob/v0.3.1/skills/kanade/references/dual-envoy.md), migrate to the two-service Envoy front and regenerate share links.
 
 ## Downloads
 
-`kanade-client` and `kanade-server`, ready to run. The [technical manual](https://github.com/ShirabeNetwork/Kanade/blob/v0.3.0/docs/manual.md) explains how to set them up.
+`kanade-client` and `kanade-server`, ready to run. The [technical manual](https://github.com/ShirabeNetwork/Kanade/blob/v0.3.1/docs/manual.md) explains how to set them up.
 
 | | Linux x64, arm64 | macOS arm64, x64 | Windows x64 |
 |---|:---:|:---:|:---:|
@@ -42,4 +36,4 @@ Stock Envoy 1.40.2 still has a public stateless reset token limitation affecting
 
 Check a download with `sha256sum --check --ignore-missing SHA256SUMS`, or see that this repository's workflow built it: `gh attestation verify <file> --repo ShirabeNetwork/Kanade`.
 
-kanade is source-available under [AGPL-3.0 + No Capture](https://github.com/ShirabeNetwork/Kanade/blob/v0.3.0/LICENSE), not OSI-approved open source. Every archive has its terms, and in `licenses/` those of everything that is linked into the program.
+kanade is source-available under [AGPL-3.0 + No Capture](https://github.com/ShirabeNetwork/Kanade/blob/v0.3.1/LICENSE), not OSI-approved open source. Every archive has its terms, and in `licenses/` those of everything that is linked into the program.

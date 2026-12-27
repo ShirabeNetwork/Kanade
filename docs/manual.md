@@ -80,7 +80,7 @@ kanade-server --config server.toml --link proxy.example.org   # print links for 
 
 | Key | Default | Meaning |
 |---|---|---|
-| `min_version` | required | `"0.3.0"` for this release. |
+| `min_version` | required | `"0.3.0"` (compatibility floor) or `"0.3.1"` for this release. |
 | `listen` | required | Loopback UDP address with a fixed, nonzero port distinct from `front.port`. |
 | `front.port` | required | Public UDP port of the HTTP/3 Envoy service. |
 | `front.socket` | required | Absolute path for the private HTTP/2 Unix socket. See [service permissions](../skills/kanade/references/dual-envoy.md). |
@@ -189,7 +189,7 @@ kanade-client --config client.toml
 
 | Key | Default | Meaning |
 |---|---|---|
-| `min_version` | required | `"0.3.0"`, including when using `--from-uri`. |
+| `min_version` | required | `"0.3.0"` (compatibility floor) or `"0.3.1"`, including when using `--from-uri`. |
 | `server.name` | required | Domain name to connect to. It must be in the server's certificate unless `server.sni` is set. With `server.sni`, an IP address will do. |
 | `server.port` | `443` | |
 | `server.ip` | resolve the name | Address to connect to. |
