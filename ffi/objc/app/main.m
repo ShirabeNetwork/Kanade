@@ -4,12 +4,14 @@
 // It reads Documents/kanade.json, which scripts/ffi.py's variables fill, writes
 // what it finds to Documents/kanade.log and ends that with "passed" or "failed".
 // It goes on after that: a client stays, and gets tested again whenever the app
-// comes back from the background.
+// comes back from the background. With "KANADE_TEST_TUNNEL" in the file, another
+// client is in a packet tunnel, see Tunnel.m. A simulator cannot do that.
+#import "Shared.h"
 #import <CommonCrypto/CommonDigest.h>
-#import <Kanade/Kanade.h>
+#import <NetworkExtension/NetworkExtension.h>
 #import <UIKit/UIKit.h>
 #import <arpa/inet.h>
-#import <mach/mach.h>
+#import <stdatomic.h>
 #import <sys/socket.h>
 
 @interface App : UIResponder <UIApplicationDelegate>
@@ -22,6 +24,7 @@
     NSDictionary<NSString *, NSString *> *_settings;
     dispatch_queue_t _work;
     KNDClient *_client;
+    NETunnelProviderSession *_tunnel;
     NSUInteger _failures;
 }
 
@@ -73,33 +76,6 @@
         [self say:@"FAILED: %@", what];
     }
     return condition;
-}
-
-/// In MB, as iOS counts it against the limit of an app.
-static double footprint(void) {
-    task_vm_info_data_t info;
-    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
-    kern_return_t result = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count);
-    return result == KERN_SUCCESS ? info.phys_footprint / 1e6 : NAN;
-}
-
-- (KNDConfiguration *)configurationWithPassword:(NSString *)password loss:(KNDLoss)loss {
-    NSURL *ca = [NSFileManager.defaultManager.temporaryDirectory URLByAppendingPathComponent:@"ca.pem"];
-    [_settings[@"KANADE_CA"] writeToURL:ca atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    KNDServer *server = [[KNDServer alloc] initWithName:_settings[@"KANADE_SERVER"]
-                                               username:_settings[@"KANADE_USERNAME"]
-                                               password:password];
-    server.port = (uint16_t)_settings[@"KANADE_PORT"].intValue;
-    server.ip = _settings[@"KANADE_IP"];
-    server.ca = ca;
-    KNDConfiguration *configuration = [KNDConfiguration new];
-    configuration.server = server;
-    configuration.loss = @(loss);
-    configuration.socks5 = @[ [KNDSocks5 new] ];
-    NSURL *website = [NSURL URLWithString:_settings[@"KANADE_TEST_URL"]];
-    configuration.forward = @[ [[KNDForward alloc] initWithPort:0 target:[NSString stringWithFormat:@"%@:%@", website.host, website.port]] ];
-    configuration.forwardUDP = @[ [[KNDForward alloc] initWithPort:0 target:_settings[@"KANADE_TEST_UDP"]] ];
-    return configuration;
 }
 
 static NSString *digest(NSData *data) {
@@ -196,21 +172,102 @@ static int echoes(uint16_t port) {
 }
 
 - (void)use:(KNDClient *)client {
+    [self useSocks:[client socks5PortAtIndex:0] forward:[client forwardPortAtIndex:0] udp:[client forwardUDPPortAtIndex:0]];
+}
+
+- (void)useSocks:(uint16_t)socks forward:(uint16_t)port udp:(uint16_t)udp {
     NSURL *website = [NSURL URLWithString:_settings[@"KANADE_TEST_URL"]];
-    [self expect:[digest(overSocks([client socks5PortAtIndex:0], website)) isEqual:_settings[@"KANADE_TEST_SHA256"]] what:@"SOCKS5"];
-    uint16_t port = [client forwardPortAtIndex:0];
+    [self expect:[digest(overSocks(socks, website)) isEqual:_settings[@"KANADE_TEST_SHA256"]] what:@"SOCKS5"];
     NSData *data = [self request:nil port:port];
     [self expect:[digest(data) isEqual:_settings[@"KANADE_TEST_SHA256"]] what:@"download"];
     NSData *answer = [self request:data port:port];
     [self expect:[[[NSString alloc] initWithData:answer ?: NSData.data encoding:NSUTF8StringEncoding] isEqual:digest(data)]
             what:@"upload"];
-    int back = echoes([client forwardUDPPortAtIndex:0]);
+    int back = echoes(udp);
     [self say:@"UDP: %d of 40 came back", back];
     [self expect:back >= 36 what:@"UDP"];
 }
 
+/// What a method answers that calls back.
+static id waitFor(void (^start)(void (^done)(id))) {
+    __block id answer;
+    dispatch_semaphore_t called = dispatch_semaphore_create(0);
+    start(^(id what) {
+        answer = what;
+        dispatch_semaphore_signal(called);
+    });
+    dispatch_semaphore_wait(called, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC));
+    return answer;
+}
+
+/// Starts the client in the tunnel. iOS asks whether that is wanted.
+- (BOOL)startTunnel {
+    NSArray<NETunnelProviderManager *> *all = waitFor(^(void (^done)(id)) {
+        [NETunnelProviderManager loadAllFromPreferencesWithCompletionHandler:^(NSArray *managers, NSError *error) {
+            done(managers);
+        }];
+    });
+    NETunnelProviderManager *manager = all.firstObject ?: [NETunnelProviderManager new];
+    NETunnelProviderProtocol *protocol = [NETunnelProviderProtocol new];
+    protocol.providerBundleIdentifier = [NSBundle.mainBundle.bundleIdentifier stringByAppendingString:@".tunnel"];
+    protocol.serverAddress = _settings[@"KANADE_IP"];
+    // The password belongs into the keychain. This one is only for a test.
+    protocol.providerConfiguration = _settings;
+    manager.protocolConfiguration = protocol;
+    manager.localizedDescription = @"KanadeTest";
+    manager.enabled = YES;
+    NSError *error = waitFor(^(void (^done)(id)) {
+        [manager saveToPreferencesWithCompletionHandler:done];
+    });
+    error = error ?: waitFor(^(void (^done)(id)) {
+        [manager loadFromPreferencesWithCompletionHandler:done];
+    });
+    _tunnel = (NETunnelProviderSession *)manager.connection;
+    if (error || ![_tunnel startTunnelWithOptions:nil andReturnError:&error]) {
+        [self say:@"tunnel: %@", error];
+        return NO;
+    }
+    for (int i = 0; i < 100 && _tunnel.status != NEVPNStatusConnected; i++) {
+        usleep(200000);
+    }
+    [self say:@"tunnel: status %ld", (long)_tunnel.status];
+    return _tunnel.status == NEVPNStatusConnected;
+}
+
+- (void)useTunnel:(int)times {
+    for (int i = 0; i <= times; i++) {
+        NSData *answer = waitFor(^(void (^done)(id)) {
+            if (![self->_tunnel sendProviderMessage:NSData.data returnError:nil responseHandler:done]) {
+                done(nil);
+            }
+        });
+        NSDictionary *where = answer ? [NSJSONSerialization JSONObjectWithData:answer options:0 error:nil] : nil;
+        if (![self expect:where != nil what:@"the tunnel does not answer"]) {
+            return;
+        }
+        [self say:@"tunnel: %@", where[@"summary"]];
+        if (i == times) {
+            return;
+        }
+        uint16_t socks = [where[@"socks5"] unsignedShortValue], forward = [where[@"forward"] unsignedShortValue];
+        [self useSocks:socks forward:forward udp:[where[@"udp"] unsignedShortValue]];
+        // Many at once need more memory.
+        NSURL *website = [NSURL URLWithString:_settings[@"KANADE_TEST_URL"]];
+        NSString *wanted = _settings[@"KANADE_TEST_SHA256"];
+        dispatch_group_t all = dispatch_group_create();
+        atomic_int good = 0, *count = &good;
+        for (int j = 0; j < 32; j++) {
+            dispatch_group_async(all, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                atomic_fetch_add(count, [digest(overSocks(socks, website)) isEqual:wanted]);
+            });
+        }
+        dispatch_group_wait(all, DISPATCH_TIME_FOREVER);
+        [self expect:good == 32 what:[NSString stringWithFormat:@"only %d of 32 downloads at once", good]];
+    }
+}
+
 - (void)run {
-    [self say:@"kanade %@, iOS %@, %.1f MB", KNDClient.version, UIDevice.currentDevice.systemVersion, footprint()];
+    [self say:@"kanade %@, iOS %@, %.1f MB", KNDClient.version, UIDevice.currentDevice.systemVersion, memory().now];
     if (![self expect:_settings != nil what:@"there is no Documents/kanade.json"]) {
         [self say:@"failed"];
         return;
@@ -219,7 +276,7 @@ static int echoes(uint16_t port) {
     NSError *error;
     // Somebody may have to allow it to use the local network first.
     for (int i = 0; i < 12 && !_client; i++) {
-        _client = [[KNDClient alloc] initWithConfiguration:[self configurationWithPassword:password loss:KNDLossB2on] timeout:5 error:&error];
+        _client = [[KNDClient alloc] initWithConfiguration:configuration(_settings, password, KNDLossB2on) timeout:5 error:&error];
         if (!_client) {
             [self say:@"%ld: %@", (long)error.code, error.localizedDescription];
         }
@@ -228,13 +285,13 @@ static int echoes(uint16_t port) {
         [self say:@"failed"];
         return;
     }
-    [self say:@"started, %.1f MB", footprint()];
+    [self say:@"started, %.1f MB", memory().now];
     [self use:_client];
-    [self say:@"used, %.1f MB", footprint()];
+    [self say:@"used, %.1f MB", memory().now];
     [_client stop];
 
     for (int i = 0; i < 40; i++) {
-        KNDClient *client = [[KNDClient alloc] initWithConfiguration:[self configurationWithPassword:password loss:(KNDLoss)(i % 2)]
+        KNDClient *client = [[KNDClient alloc] initWithConfiguration:configuration(_settings, password, (KNDLoss)(i % 2))
                                                              timeout:10
                                                                error:&error];
         if (![self expect:client != nil what:[NSString stringWithFormat:@"start %d: %@", i, error.localizedDescription]]) {
@@ -245,15 +302,18 @@ static int echoes(uint16_t port) {
         }
         [client stop];
         if (i % 10 == 9) {
-            [self say:@"started and stopped %d times, %.1f MB", i + 1, footprint()];
+            [self say:@"started and stopped %d times, %.1f MB", i + 1, memory().now];
         }
     }
 
-    KNDClient *wrong = [[KNDClient alloc] initWithConfiguration:[self configurationWithPassword:@"wrong" loss:KNDLossB2on] timeout:10 error:&error];
+    KNDClient *wrong = [[KNDClient alloc] initWithConfiguration:configuration(_settings, @"wrong", KNDLossB2on) timeout:10 error:&error];
     [self expect:!wrong && error.code == KNDErrorRefused what:@"a wrong password"];
     [self say:@"wrong password: %@", error.localizedDescription];
 
-    _client = [[KNDClient alloc] initWithConfiguration:[self configurationWithPassword:password loss:KNDLossB2on] timeout:10 error:&error];
+    _client = [[KNDClient alloc] initWithConfiguration:configuration(_settings, password, KNDLossB2on) timeout:10 error:&error];
+    if (_settings[@"KANADE_TEST_TUNNEL"] && [self expect:[self startTunnel] what:@"the tunnel does not start"]) {
+        [self useTunnel:3];
+    }
     [self say:_failures ? @"failed" : @"passed"];
 }
 
@@ -266,11 +326,14 @@ static int echoes(uint16_t port) {
               data ? @"works" : @"does not work"];
     [_client stop];
     _failures = 0;
-    _client = [[KNDClient alloc] initWithConfiguration:[self configurationWithPassword:_settings[@"KANADE_PASSWORD"] loss:KNDLossB2on]
+    _client = [[KNDClient alloc] initWithConfiguration:configuration(_settings, _settings[@"KANADE_PASSWORD"], KNDLossB2on)
                                                timeout:10
                                                  error:&error];
     if ([self expect:_client != nil what:@"start again"]) {
         [self use:_client];
+    }
+    if (_tunnel) {
+        [self useTunnel:1];
     }
     [self say:_failures ? @"back: failed" : @"back: passed"];
 }

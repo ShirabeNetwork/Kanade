@@ -290,7 +290,8 @@ jobs:
       - name: Kotlin
         run: |
           mkdir maven
-          unzip -q packages/kanade-maven-*.zip -d maven
+          # Windows has no unzip.
+          "$PYTHON" -m zipfile -e packages/kanade-maven-*.zip maven
           # Without the part for Android.
           env -u ANDROID_HOME gradle -p ffi/kotlin/example --no-daemon "-PkanadeVersion=$VERSION" "-PkanadeMaven=$HERE/maven" :jvm:installDist
           jars=ffi/kotlin/example/jvm/build/install/example/lib/*
@@ -321,6 +322,9 @@ jobs:
         run: |
           sdk=$ANDROID_HOME/cmdline-tools/latest/bin
           yes | "$sdk/sdkmanager" --install emulator platform-tools "$IMAGE" >/dev/null || true
+          # Its two programs do not agree on where this is if XDG_CONFIG_HOME is set.
+          export ANDROID_AVD_HOME=$PWD/avd
+          mkdir avd
           echo no | "$sdk/avdmanager" create avd -n phone -k "$IMAGE" >/dev/null
           sudo chmod 666 /dev/kvm
           nohup "$ANDROID_HOME/emulator/emulator" -avd phone -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect >emulator.log 2>&1 &
@@ -339,8 +343,8 @@ jobs:
       - name: run it
         run: |
           adb=$ANDROID_HOME/platform-tools/adb
-          timeout 300 "$adb" wait-for-device
-          timeout 300 "$adb" shell 'while [ -z "$(getprop sys.boot_completed)" ]; do sleep 1; done'
+          timeout 240 "$adb" wait-for-device shell 'while [ -z "$(getprop sys.boot_completed)" ]; do sleep 1; done' ||
+              { tail -40 emulator.log; exit 1; }
           chmod +x peer/*
           apk=ffi/kotlin/example/android/build/outputs/apk
           KANADE_TEST_PEER=$(ls -d "$PWD"/peer/*) python3 scripts/ffi.py --host 10.0.2.2 \

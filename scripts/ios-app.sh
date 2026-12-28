@@ -7,7 +7,8 @@
 #
 # Takes CKanade.xcframework and Cronet.xcframework from the directory
 # KANADE_XCFRAMEWORKS. The app only has an ad hoc signature: an iPhone wants one
-# of yours, codesign --force --sign <identity> for both frameworks and the app.
+# of yours, for both frameworks, the tunnel in PlugIns/ and the app, the last two
+# with ffi/objc/app/App.entitlements.
 #
 # scripts/ffi.py starts `run`. `settings` prints what it writes to
 # Documents/kanade.json, for a phone that the script cannot reach.
@@ -37,11 +38,23 @@ build() {
             "$KANADE_XCFRAMEWORKS/$name.xcframework/$slice/$name.framework" "$app/Frameworks/"
         codesign --force --sign - "$app/Frameworks/$name.framework"
     done
-    xcrun -sdk "$sdk" clang "${flags[@]}" -O1 -Wall -Wextra -Wno-unused-parameter -Werror -fobjc-arc -fmodules \
-        -Iffi/objc/include ffi/objc/Kanade.m ffi/objc/app/main.m -framework UIKit -framework Foundation \
+    flags+=(-O1 -Wall -Wextra -Wno-unused-parameter -Werror -fobjc-arc -fmodules -Iffi/objc/include ffi/objc/Kanade.m
+        -framework Foundation -framework NetworkExtension)
+    xcrun -sdk "$sdk" clang "${flags[@]}" ffi/objc/app/main.m -framework UIKit \
         -Wl,-rpath,@executable_path/Frameworks -o "$app/KanadeTest"
     cp ffi/objc/app/Info.plist "$app/"
-    codesign --force --sign - "$app"
+    # Not for a simulator, which cannot start it.
+    if [ "$sdk" = iphoneos ]; then
+        local tunnel=$app/PlugIns/Tunnel.appex
+        mkdir -p "$tunnel"
+        xcrun -sdk "$sdk" clang "${flags[@]}" ffi/objc/app/Tunnel.m -fapplication-extension -Wl,-e,_NSExtensionMain \
+            -Wl,-rpath,@executable_path/../../Frameworks -o "$tunnel/Tunnel"
+        cp ffi/objc/app/Tunnel.plist "$tunnel/Info.plist"
+        codesign --force --sign - --entitlements ffi/objc/app/App.entitlements "$tunnel"
+        codesign --force --sign - --entitlements ffi/objc/app/App.entitlements "$app"
+    else
+        codesign --force --sign - "$app"
+    fi
     codesign --verify --deep "$app"
 }
 
