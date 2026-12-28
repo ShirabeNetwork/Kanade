@@ -57,7 +57,16 @@ static int dangerous(void) {
     for (int fd = 3; fd < 256; fd++) {
         int off = 1;
         socklen_t size = sizeof off;
-        count += !getsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &off, &size) && !off;
+        if (!getsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &off, &size) && !off) {
+            struct sockaddr_storage name = {0};
+            socklen_t length = sizeof name;
+            int type = 0;
+            size = sizeof type;
+            getsockname(fd, (struct sockaddr *)&name, &length);
+            getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size);
+            printf("socket %d, family %d, type %d can raise SIGPIPE\n", fd, name.ss_family, type);
+            count++;
+        }
     }
     return count;
 }
