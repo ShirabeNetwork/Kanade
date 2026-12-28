@@ -64,7 +64,7 @@ The [releases](https://github.com/ShirabeNetwork/Kanade/releases) have archives 
 
 The client needs [libcronet](#3-libcronet) in addition. On macOS the files have only an ad hoc signature, so the system refuses them if a browser downloaded them. This allows them: `xattr -d com.apple.quarantine kanade-client libcronet.dylib`.
 
-The client is also a library for programs and apps, on Android and iOS too. That is experimental; [its own documentation](../ffi/README.md) describes the C API and the packages for Go, C#, Kotlin, Java, Swift and Objective-C.
+The client is also a library for programs and apps, on Android and iOS too. That is experimental; [its own documentation](../ffi/README.md) describes the C API and the packages for Go, C#, Swift, Objective-C, and Kotlin and Java on Android.
 
 `cargo build --release` builds both programs, for other systems too. It takes Rust 1.88, a C compiler and CMake.
 

@@ -2,8 +2,8 @@
 
 libkanade is the kanade client as a library: your program gives it a server and
 a login, and gets a SOCKS5 proxy, or ports that lead to one target each, until
-it stops them. It has a C API; Go, C#, Kotlin, Java, Objective-C and Swift have
-packages around that, and Rust uses the crate directly.
+it stops them. It has a C API; Go, C#, Objective-C, Swift, and on Android Kotlin
+and Java have packages around that, and Rust uses the crate directly.
 
 **All of this is experimental** and may still change in incompatible ways.
 
