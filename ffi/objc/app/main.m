@@ -237,7 +237,10 @@ static id waitFor(void (^start)(void (^done)(id))) {
 - (void)useTunnel:(int)times {
     for (int i = 0; i <= times; i++) {
         NSData *answer = waitFor(^(void (^done)(id)) {
-            if (![self->_tunnel sendProviderMessage:NSData.data returnError:nil responseHandler:done]) {
+            NSError *error;
+            // It does not take an empty message.
+            if (![self->_tunnel sendProviderMessage:[NSData dataWithBytes:"?" length:1] returnError:&error responseHandler:done]) {
+                [self say:@"%@", error];
                 done(nil);
             }
         });
