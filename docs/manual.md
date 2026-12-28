@@ -203,6 +203,11 @@ kanade-client --config client.toml
 | `socks5[].username`, `socks5[].password` | none | Demand this login. |
 | `forward[].listen`, `forward[].target` | | Carry every connection to `listen` to the TCP address `target`. |
 | `forward_udp[].listen`, `forward_udp[].target` | | The same for UDP packets. |
+| `socks5[].via`, `forward[].via`, `forward_udp[].via` | none | The targets are in this private network. This and the keys below are [experimental](#private-networks-experimental). |
+| `device.key` | | File with this device's key. |
+| `network[].name`, `network[].key` | | A private network: the name and the public key of its gateway. |
+| `gateway.name` | | Be the gateway of this name. |
+| `gateway.visitor[].name`, `gateway.visitor[].key`, `gateway.visitor[].allow` | | Who may come in: a name for the log, a public key, and the targets. |
 
 Relative paths are relative to the configuration file. Unknown keys are errors.
 
@@ -239,6 +244,45 @@ Packets for addresses, IPv4 and IPv6, leave the server from the same port as lon
 At most 256 flows are open at once, of all applications together, because the server allows 512 requests per connection and TCP needs some of them. When there are more, the one that has been quiet for the longest makes room if that is at least two seconds. A flow without packets ends after two and a half minutes.
 
 A listener without a login on an address other than loopback lets the whole network use your server. The client warns about it.
+
+### Private networks (experimental)
+
+A client can let other clients of the same user into the network that it is in, for example at home behind a NAT. It is the *gateway* then, and the others are *visitors*. The gateway opens no port, here or on the router: both ends only connect to the server, which joins them. This may still change in incompatible ways.
+
+Every device needs a key. `kanade-client --device-key device.key` makes one, unless the file exists, and prints its public half. Carry the public halves from device to device yourself. A key that somebody else could have replaced on the way protects nothing.
+
+```toml
+# At home. This client may do without any listener.
+[device]
+key = "device.key"
+
+[gateway]
+name = "home"
+
+[[gateway.visitor]]
+name = "laptop"
+key = "<public key of the laptop>"
+allow = ["tcp://192.168.1.1:80", "udp://192.168.1.1:53", "tcp://192.168.1.16/28:*"]
+```
+
+```toml
+# On the laptop.
+[device]
+key = "device.key"
+
+[[network]]
+name = "home"
+key = "<public key of the gateway>"
+
+[[forward]]
+listen = "127.0.0.1:8080"
+target = "192.168.1.1:80"
+via = "home"
+```
+
+A visitor reaches what `allow` lists and nothing else. A rule has a protocol, an IPv4 address or network, and a port or `*`. Targets are IPv4 addresses, not names. With `via`, a SOCKS5 listener sends everything to that network, so give it to the applications that need it and not to the whole system.
+
+A gateway keeps one request open and hears from the server every 25 seconds, which also keeps a NAT from forgetting it. If the connection breaks, it tries again after one second, then after longer and longer pauses of up to a minute. When two gateways use one name, the later one gets the calls.
 
 ## 5. Protocol
 
@@ -671,11 +715,51 @@ The address is that of the target on the way to the server and that of the sende
  04 04 c0000201 0035 aa bb
 ```
 
+### 5.9 Private networks
+
+Experimental. A server that knows this accepts three more authorities. They end in `.invalid`, which never resolves, so other servers refuse them. All requests need the usual version and login. Requests of different users never meet.
+
+| Request | Extra header | Answer |
+|---|---|---|
+| `CONNECT listen.kanade.invalid:443` | `kanade-gateway: <name>` | 200, and a body of notices |
+| `CONNECT call.kanade.invalid:443` | `kanade-gateway: <name>` | 200 when the gateway has answered, 502 if there is none, 503 if it is busy, 504 if it does not answer within 10 seconds |
+| `CONNECT answer.kanade.invalid:443` | `kanade-call: <token>` | 200, or 502 if nobody waits with this token |
+
+A name has 1 to 63 characters from `a-z`, `0-9` and `-`. A token is 32 random bytes, in headers as lowercase hexadecimal. It works once. Notices follow each other without a separator:
+
+| Notice | Meaning |
+|---|---|
+| `00` | Nothing has happened for 25 seconds. |
+| `01`, token (32 bytes) | Somebody calls. |
+| `02` | Another gateway has taken the name. The body ends. |
+
+A call and its answer are tunnels as in 5.1, each padded for itself as in 5.2. The server copies between them. Each connection that a visitor opens is a call of its own on the connection that both clients already have, so none waits for another.
+
+**Inside.** The visitor is the client and the gateway the server of a TLS 1.3 session with the ALPN name `kanade-lan/0`. Both present Ed25519 raw public keys (RFC 7250), and each accepts only keys from its configuration. The only key exchange is X25519MLKEM768. There is no resumption. The visitor sends 39 bytes:
+
+```text
+kind (1 TCP, 2 UDP) | IPv4 address (4) | port (2) | token (32, zeros for TCP)
+```
+
+The gateway answers with one byte: 0 the target is open, 1 no rule allows it, 2 it cannot be reached. After 0, a TCP session carries the data of the connection. Its `close_notify` is the end of the data, and an end without one is an error.
+
+**UDP.** The visitor first sends an extended CONNECT request as in 5.8 for the target `call.kanade.invalid`, port 443, with `kanade-gateway`. The answer has a token in `kanade-call`. Then the visitor makes a call as above and puts that token into its message. The gateway sends its own extended CONNECT request for `answer.kanade.invalid` with `kanade-call`, and the server passes packets between the two flows. The session stays open as long as the flow.
+
+A packet is sealed as a whole, before 5.8 cuts it if necessary:
+
+```text
+number (u64) | AES-256-GCM ciphertext | tag (16)
+```
+
+The keys come from the session: 88 bytes of exported keying material (RFC 8446, section 7.5) with the label `EXPERIMENTAL kanade lan udp` and no context. They are key (32) and IV (12) of the visitor's packets, then of the gateway's. Each direction counts from 0. As in TLS 1.3, the nonce is the IV with the number XORed into its last eight bytes. The number is the additional data. The receiver drops what does not authenticate, what it has seen, and what is 2048 numbers or more behind.
+
 ## 6. What it protects against, and what not
 
 **Trust boundary.** TLS 1.3 protects tunnel contents, targets and credentials up to the public HTTP/3 endpoint. That endpoint is Envoy. It can read the credentials and tunnel data. Envoy sends plaintext HTTP/2 over a private Unix socket for TCP tunnels and recovery requests. Restrict access to the backend and the HTTP/3 Envoy service. The loopback HTTP/3 hop carries CONNECT-UDP. Keep the HTTP/3 YAML private.
 
 **Active probing.** The 0.1.0 server could be identified even when its fallback returned the expected page. The 0.3.0 deployment uses Envoy for both public listeners. Site configuration, errors and traffic patterns can still reveal information.
+
+**Private networks.** The server cannot read or change what visitor and gateway say to each other, nor add a visitor. It does learn which gateway is called, when, and how much passes, and it can refuse service. The gateway's rules hold for each visitor's key, so a stolen server password alone opens nothing. A stolen device key and that password together open what the rules allow, until the key is out of the gateway's configuration and the gateway has restarted. Key files are not encrypted. On Unix only their owner may read them. On Windows they have the permissions of their folder. Nobody outside this project has reviewed this part.
 
 **Not protected.**
 

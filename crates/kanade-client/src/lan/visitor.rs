@@ -37,7 +37,7 @@ impl std::fmt::Debug for Visitor {
 
 /// A TCP connection in the other network.
 #[derive(Debug)]
-pub struct Visit(TlsStream<DuplexStream>);
+pub struct Visit(Box<TlsStream<DuplexStream>>);
 
 impl Visitor {
     /// To the gateway with this name and key.
@@ -92,7 +92,8 @@ impl Visitor {
             target: lan::address(target).context("only IPv4 addresses behind a gateway")?,
             packets: None,
         };
-        self.call(client, request).await.map(Visit)
+        let call = self.call(client, request).await?;
+        Ok(Visit(Box::new(call)))
     }
 
     /// A UDP flow, with the [`Session`] that its packets need.
@@ -126,6 +127,7 @@ impl Visit {
     pub async fn run(mut self, mut local: TcpStream, early: Vec<u8>) -> Result<()> {
         let result = async {
             self.0.write_all(&early).await?;
+            self.0.flush().await?;
             copy_bidirectional_with_sizes(&mut self.0, &mut local, BUFFER, BUFFER).await
         };
         if let Err(e) = result.await {

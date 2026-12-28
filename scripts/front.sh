@@ -353,8 +353,16 @@ grep -q 'does not allow this' laptop.log || fail "expected the gateway's refusal
 # Nothing but the server's own messages for longer than most NATs remember.
 sleep 40
 fetch http://127.0.0.1:1081/health | grep -q ready || fail "the gateway after a pause"
+# A NAT that suddenly uses another port. It is still the same connection.
+ip netns exec "$net" iptables -t nat -A POSTROUTING -o net1 -p udp -j MASQUERADE --to-ports 50000-50999
+fetch http://127.0.0.1:1081/ | cmp - data || fail "the gateway behind a new port"
+sleep 20
+fetch http://127.0.0.1:1081/health | grep -q ready || fail "the gateway later behind a new port"
+ip netns exec "$net" iptables -t nat -L POSTROUTING -v -n | grep MASQUERADE
+[ "$(grep -c 'is listening' home.log)" = 1 ] || fail "the gateway had to connect again"
 kill "$client" "$gateway"
 wait "$client" "$gateway" || true
+ip netns exec "$net" iptables -t nat -F
 echo "gateway: ok"
 
 # Restart only the backend with the example's unprivileged recovery setting.

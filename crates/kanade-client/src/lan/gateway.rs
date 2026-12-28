@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use kanade_proto::datagram::{self, Joiner, Payloads, Splitter};
-use kanade_proto::lan::{self, Kind, Notice, Notices, PublicKey, Reply, Request, Rule};
+use kanade_proto::lan::{self, Notice, Notices, PublicKey, Reply, Request, Rule};
 use kanade_proto::pairing::Token;
 use socket2::SockRef;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, copy_bidirectional_with_sizes};
@@ -82,7 +82,9 @@ impl Gateway {
             if start.elapsed() > RETRY.1 {
                 pause = RETRY.0;
             }
-            sleep(pause).await;
+            // Not all at once after the server was away.
+            let early = pause.mul_f64(f64::from(kanade_link::below(51)) / 100.0);
+            sleep(pause - early).await;
             pause = (2 * pause).min(RETRY.1);
         }
     }
