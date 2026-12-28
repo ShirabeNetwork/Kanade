@@ -29,7 +29,13 @@ case $(basename "$sdk") in
     *)
         readelf -W --dyn-syms "$sdk/lib/libkanade.so" | awk '$5 != "LOCAL" && $7 ~ /^[0-9]+$/ { print $8 }' | sed 's/@.*//' | sort >"$work/there"
         readelf -dW "$sdk/lib/libkanade.so" | grep -E 'NEEDED|SONAME|FLAGS'
-        readelf -W --dyn-syms "$sdk/lib/libkanade.so" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1
+        if [[ $(basename "$sdk") = *-android-* ]]; then
+            # New phones have pages of 16 kB. There is no 32 bit system with those.
+            readelf -lW "$sdk/lib/libkanade.so" | awk '$1 == "LOAD" { print $NF }' | sort -u | tee "$work/pages"
+            [[ $sdk = *-arm ]] || ! grep -qvE '0x(4|10)000$' "$work/pages"
+        else
+            readelf -W --dyn-syms "$sdk/lib/libkanade.so" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1
+        fi
         ;;
 esac
 diff "$work/wanted" "$work/there"
