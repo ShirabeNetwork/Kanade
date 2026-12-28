@@ -1,3 +1,10 @@
 /target
 *.log
 /libcronet*
+/dist
+/peer.json
+bin/
+obj/
+.gradle/
+.build/
+build/

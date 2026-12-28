@@ -75,9 +75,9 @@ def certificates(work):
             "-out", "cert.pem")
 
 
-def curl(*arguments):
+def curl(*arguments, data=None):
     done = subprocess.run(
-        ["curl", "-sS", "--fail", "--max-time", "60", *arguments], capture_output=True
+        ["curl", "-sS", "--fail", "--max-time", "60", *arguments], capture_output=True, input=data
     )
     if done.returncode != 0:
         raise RuntimeError(f"curl {arguments}: {done.stderr.decode(errors='replace')}")
@@ -100,6 +100,29 @@ def listens(port):
         return False
 
 
+def peer(work, port, password, cert="cert.pem", log="server"):
+    """Start a server for the user alice."""
+    # The test binary never ships. Cargo says in this manifest where it is.
+    program = os.environ.get("KANADE_TEST_PEER")
+    if not program:
+        with open("peer.json", encoding="utf-8") as manifest:
+            program, = [event["executable"] for event in map(json.loads, manifest)
+                        if event.get("executable") and event["target"]["name"] == "kanade_server"
+                        and event["profile"]["test"]]
+    with open(work / f"{log}.log", "wb") as out:
+        process = subprocess.Popen(
+            [program, "--exact", "tests::interop_peer", "--ignored", "--nocapture"],
+            cwd=work, stdout=out, stderr=out, env={**os.environ,
+                "KANADE_TEST_PASSWORD": password, "KANADE_TEST_CERT": cert,
+                "KANADE_TEST_PORT": str(port)})
+    try:
+        wait_for(log, 15, lambda: b"listening" in (work / f"{log}.log").read_bytes())
+    except BaseException:
+        process.kill()
+        raise
+    return process
+
+
 def run(library, programs, work):
     certificates(work)
     # Exercise the documented bare filenames on every OS.
@@ -113,22 +136,9 @@ def run(library, programs, work):
     port, password = free_port(socket.SOCK_DGRAM), secrets.token_hex(16)
     running = []
 
-    # Cargo produces this manifest in CI. The test binary never ships.
-    with open("peer.json", encoding="utf-8") as manifest:
-        peer, = [event["executable"] for event in map(json.loads, manifest)
-                 if event.get("executable") and event["target"]["name"] == "kanade_server"
-                 and event["profile"]["test"]]
-
     def start_peer(endpoint, cert, log):
-        with open(work / f"{log}.log", "wb") as out:
-            process = subprocess.Popen(
-                [peer, "--exact", "tests::interop_peer", "--ignored", "--nocapture"],
-                cwd=work, stdout=out, stderr=out, env={**os.environ,
-                    "KANADE_TEST_PASSWORD": password, "KANADE_TEST_CERT": cert,
-                    "KANADE_TEST_PORT": str(endpoint)})
-        running.append(process)
-        wait_for(log, 15, lambda: b"listening" in (work / f"{log}.log").read_bytes())
-        return process
+        running.append(peer(work, endpoint, password, cert, log))
+        return running[-1]
 
     def start(program, config, log):
         (work / f"{log}.toml").write_text(config, "utf-8")

@@ -1,0 +1,255 @@
+# Builds the library, the packages for the languages that use it, and programs
+# that use those on the systems they are for. A release takes what this makes.
+name: ffi
+
+on:
+  push:
+    branches: ["**"]
+    paths:
+      - .github/workflows/ffi.yml
+      - Cargo.*
+      - Package.swift
+      - crates/**
+      - ffi/**
+      - scripts/**
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ffi-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+  GRADLE_VERSION: 8.14.3
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        # Old releases of the systems, so that the library runs on them too.
+        include:
+          - { target: linux-x64, runner: ubuntu-22.04 }
+          - { target: linux-arm64, runner: ubuntu-22.04-arm }
+          - { target: macos-arm64, runner: macos-15 }
+          - { target: macos-x64, runner: macos-15-intel }
+          - { target: windows-x64, runner: windows-2022 }
+    name: library ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ffi-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+      - run: echo "PYTHON=$(command -v python3 || command -v python)" >> "$GITHUB_ENV"
+      - run: scripts/library.sh ${{ matrix.target }}
+      - run: |
+          echo "SDK=$(ls -d dist/libkanade-*-${{ matrix.target }})" >> "$GITHUB_ENV"
+          scripts/exports.sh dist/libkanade-*-${{ matrix.target }}
+      - name: test peer
+        run: |
+          cargo test --locked -p kanade-server --lib --no-run --message-format json >peer.json
+          mkdir -p peer
+          "$PYTHON" - <<'EOF'
+          import json, shutil
+          events = map(json.loads, open("peer.json", encoding="utf-8"))
+          program, = {e["executable"] for e in events
+                      if e.get("executable") and e["target"]["name"] == "kanade_server"}
+          shutil.copy(program, "peer")
+          EOF
+
+      - name: C
+        run: |
+          mkdir programs
+          if [ "$RUNNER_OS" = Windows ]; then
+              cp "$SDK"/lib/*.dll programs/
+              gcc -std=c11 -O1 -g -Wall -Wextra -Werror "-I$SDK/include" ffi/c/examples/stress.c "-L$SDK/lib" -l:kanade.dll -o programs/stress.exe
+              # And with the compiler that most use there.
+              studio=$("C:/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -property installationPath)
+              sdk=${SDK//\//\\}
+              printf '@call "%s\\VC\\Auxiliary\\Build\\vcvars64.bat"\r\n@cl /nologo /W4 /WX /D_CRT_SECURE_NO_WARNINGS /I%s\\include ffi\\c\\examples\\example.c /Fe:programs\\example.exe /Fo:programs\\ /link %s\\lib\\kanade.lib\r\n' \
+                  "$studio" "$sdk" "$sdk" >example.bat
+              cmd //c example.bat
+          else
+              for program in example stress; do
+                  cc -std=gnu11 -O1 -g -Wall -Wextra -Werror "-I$SDK/include" ffi/c/examples/$program.c \
+                      "-L$SDK/lib" -lkanade "-Wl,-rpath,$PWD/$SDK/lib" -o programs/$program
+              done
+          fi
+          # The header is for C++ too.
+          printf '#include "kanade.h"\nint main() { return kanade_api_version() != KANADE_API_VERSION; }\n' >programs/header.cc
+          c++ -std=c++11 -Wall -Wextra -Werror -fsyntax-only "-I$SDK/include" programs/header.cc
+          "$PYTHON" scripts/ffi.py programs/example programs/stress
+      - name: Rust
+        run: |
+          cargo build --release --locked -p kanade-client --example embed
+          library=$(ls -d "$SDK"/lib/libcronet.*)
+          KANADE_LIBCRONET=$library "$PYTHON" scripts/ffi.py target/release/examples/embed
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+      - name: Go
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          diff ffi/c/include/kanade.h ffi/go/kanade.h
+          if [ "$RUNNER_OS" = Windows ]; then
+              export CGO_LDFLAGS="-L$(cygpath -m "$PWD/$SDK/lib")"
+          else
+              export CGO_LDFLAGS="-L$PWD/$SDK/lib -Wl,-rpath,$PWD/$SDK/lib"
+          fi
+          cd ffi/go
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go build -o "../../programs/go-example$(go env GOEXE)" ./example
+          go test -race -c -o "../../programs/go-test$(go env GOEXE)" .
+          cd ../..
+          "$PYTHON" scripts/ffi.py programs/go-example "programs/go-test -test.v -test.count 2"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libkanade-${{ matrix.target }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jni-${{ matrix.target }}
+          path: build/jni
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: peer-${{ matrix.target }}
+          path: peer
+          if-no-files-found: error
+          retention-days: 3
+
+  packages:
+    needs: desktop
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: libkanade-*
+          merge-multiple: true
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: jni-*
+          merge-multiple: true
+          path: build/jni
+      - id: version
+        run: |
+          python3 - <<'EOF'
+          import pathlib, shutil
+          for archive in list(pathlib.Path("dist").iterdir()):
+              shutil.unpack_archive(archive, "dist")
+          EOF
+          version=$(sed -n '/^\[workspace.package\]/,/^$/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          echo "version=$version" | tee -a "$GITHUB_OUTPUT"
+          ls dist build/jni
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+      - name: Maven repository
+        run: |
+          scripts/kotlin.sh "${{ steps.version.outputs.version }}" packages/maven
+          (cd packages/maven && zip -qr "../kanade-maven-${{ steps.version.outputs.version }}.zip" .)
+      - name: NuGet package
+        run: |
+          python3 scripts/nuget.py "${{ steps.version.outputs.version }}" packages
+          unzip -l packages/*.nupkg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: |
+            packages/*.zip
+            packages/*.nupkg
+          if-no-files-found: error
+          retention-days: 14
+
+  # As somebody would who has only the packages.
+  use:
+    needs: packages
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: linux-x64, runner: ubuntu-24.04 }
+          - { target: linux-arm64, runner: ubuntu-24.04-arm }
+          - { target: macos-arm64, runner: macos-26 }
+          - { target: macos-x64, runner: macos-15-intel }
+          - { target: windows-x64, runner: windows-2025 }
+    name: use ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      VERSION: ${{ needs.packages.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: packages
+      - uses: actions/download-artifact@v4
+        with:
+          name: peer-${{ matrix.target }}
+          path: peer
+      - run: |
+          python=$(command -v python3 || command -v python)
+          chmod +x peer/*
+          {
+              echo "PYTHON=$python"
+              # As Windows writes them, on Windows.
+              "$python" -c 'import os; print("HERE=" + os.getcwd().replace("\\", "/"))'
+          } >> "$GITHUB_ENV"
+      - run: echo "KANADE_TEST_PEER=$HERE/$(ls -d peer/*)" >> "$GITHUB_ENV"
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: C#
+        run: |
+          dotnet nuget add source "$HERE/packages" --name here
+          dotnet publish ffi/csharp/Example -c Release "-p:KanadeVersion=$VERSION" -o programs/csharp
+          find programs/csharp -type f
+          "$PYTHON" scripts/ffi.py "dotnet programs/csharp/Example.dll" "dotnet programs/csharp/Example.dll errors"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+      - name: Kotlin
+        run: |
+          mkdir maven
+          unzip -q packages/kanade-maven-*.zip -d maven
+          # Without the part for Android.
+          env -u ANDROID_HOME gradle -p ffi/kotlin/example --no-daemon "-PkanadeVersion=$VERSION" "-PkanadeMaven=$HERE/maven" :jvm:installDist
+          jars=ffi/kotlin/example/jvm/build/install/example/lib/*
+          "$PYTHON" scripts/ffi.py "java -cp '$jars' MainKt" "java -Xcheck:jni -cp '$jars' MainKt errors"
