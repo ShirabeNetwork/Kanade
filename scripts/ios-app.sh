@@ -67,10 +67,7 @@ build() {
 
 run() {
     local phone id=io.github.shirabenetwork.kanade.test documents
-    phone=$(xcrun simctl list devices available -j | python3 -c '
-import json, sys
-print(next(d["udid"] for r, ds in sorted(json.load(sys.stdin)["devices"].items(), reverse=True) if "iOS" in r for d in ds))')
-    xcrun simctl bootstatus "$phone" -b >/dev/null
+    phone=$(scripts/simulator.sh calm)
     xcrun simctl install "$phone" "$1/KanadeTest.app"
     documents=$(xcrun simctl get_app_container "$phone" $id data)/Documents
     mkdir -p "$documents"

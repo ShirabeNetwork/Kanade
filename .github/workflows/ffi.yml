@@ -348,6 +348,8 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+      # It is slow to start, so do that meanwhile.
+      - run: nohup scripts/simulator.sh >simulator.log 2>&1 &
       - uses: actions/download-artifact@v4
         with:
           pattern: libkanade-*os-*

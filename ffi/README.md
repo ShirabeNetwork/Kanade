@@ -176,6 +176,10 @@ let session = URLSessionConfiguration.ephemeral
 session.proxyConfigurations = [ProxyConfiguration(socksv5Proxy: .hostPort(host: "127.0.0.1", port: port))]
 ```
 
+An app for the App Store has to name in its privacy manifest why it uses the
+time since the start of the system and the times of files. The two frameworks do
+both and have no manifests of their own yet.
+
 ### In the background of iOS
 
 iOS suspends an app soon after it goes to the background, and takes its ports
