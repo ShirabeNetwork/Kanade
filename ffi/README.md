@@ -172,9 +172,10 @@ client.stop()
 ```
 
 iOS suspends an app soon after it goes to the background, and the client with
-it. It connects again when the app comes back. This is not a VPN, which would
-need a Network Extension of yours; whether libcronet fits into the memory that
-iOS gives one has not been tried.
+it, and may close its ports meanwhile. Stop the client when the app goes there,
+and start it again when it comes back. This is not a VPN, which would need a
+Network Extension of yours; whether libcronet fits into the memory that iOS
+gives one has not been tried.
 
 ## Rust
 
