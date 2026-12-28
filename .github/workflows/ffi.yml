@@ -396,6 +396,20 @@ jobs:
           # For a real one it only has to compile.
           xcodebuild build -scheme Kanade -destination generic/platform=iOS -derivedDataPath build/device CODE_SIGNING_ALLOWED=NO -quiet
           python3 scripts/ffi.py "scripts/ios.sh ."
+      # In the sandbox of an app, which tests do not have. The one for a phone
+      # is for somebody who has one.
+      - name: app
+        run: |
+          scripts/ios-app.sh build iphonesimulator build/simulator
+          scripts/ios-app.sh build iphoneos build/phone
+          python3 scripts/ffi.py "scripts/ios-app.sh run build/simulator"
+          tar czf build/KanadeTest.app.tar.gz -C build/phone KanadeTest.app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-app
+          path: build/KanadeTest.app.tar.gz
+          if-no-files-found: error
+          retention-days: 14
       - uses: actions/upload-artifact@v4
         with:
           name: xcframework

@@ -6,8 +6,8 @@ Every command is one argument and gets the server from the variables that the
 examples in ffi/ read. An example prints where its SOCKS5 proxy is; this uses
 the proxy, ends the example with Enter and sees that nothing is left. Any other
 program only has to succeed; it finds something to download in
-KANADE_TEST_URL, of which KANADE_TEST_SHA256 is the digest. `--host` is where
-the programs reach this computer.
+KANADE_TEST_URL, of which KANADE_TEST_SHA256 is the digest, and an echo of UDP
+packets at KANADE_TEST_UDP. `--host` is where the programs reach this computer.
 """
 
 import contextlib
@@ -30,7 +30,7 @@ import udp
 
 
 @contextlib.contextmanager
-def peers(host, work):
+def peers(host, echo, work):
     """The variables with which a program finds a server and a website."""
     loopback.certificates(work)
     target = http.server.ThreadingHTTPServer(("127.0.0.1", 0), loopback.Target)
@@ -46,6 +46,7 @@ def peers(host, work):
             "KANADE_IP": host,
             "KANADE_CA": str(work / "ca.pem"),
             "KANADE_TEST_URL": f"http://127.0.0.1:{target.server_port}/",
+            "KANADE_TEST_UDP": f"127.0.0.1:{echo}",
             "KANADE_TEST_SHA256": hashlib.sha256(loopback.DATA).hexdigest(),
         }
     except BaseException:
@@ -102,7 +103,7 @@ def run(command, variables, echo):
 def main(host, commands):
     echo = udp.serve(0)
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as work, \
-            peers(host, pathlib.Path(work).resolve()) as variables:
+            peers(host, echo, pathlib.Path(work).resolve()) as variables:
         for command in commands:
             print(command, flush=True)
             used = run(command, variables, echo)
