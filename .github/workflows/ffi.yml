@@ -380,7 +380,7 @@ jobs:
           export KANADE_TEST_PEER=$(ls -d "$PWD"/peer/*)
           swift build -Xcc -Werror --build-tests
           swift test list --skip-build | tee tests
-          [ "$(wc -l <tests)" -eq 3 ]
+          [ "$(wc -l <tests)" -eq 4 ]
           python3 scripts/ffi.py .build/debug/kanade-example "swift test --skip-build"
       - name: iPhone
         run: |
