@@ -6,9 +6,9 @@
 #   scripts/ios-app.sh settings
 #
 # Takes CKanade.xcframework and Cronet.xcframework from the directory
-# KANADE_XCFRAMEWORKS. The app only has an ad hoc signature: an iPhone wants one
-# of yours, for both frameworks, the tunnel in PlugIns/ and the app, the last two
-# with ffi/objc/app/App.entitlements.
+# KANADE_XCFRAMEWORKS. The app only has an ad hoc signature, which is enough for a
+# virtual iPhone. A real one wants yours, for both frameworks, the tunnel in
+# PlugIns/ and the app, the last two with ffi/objc/app/App.entitlements.
 #
 # scripts/ffi.py starts `run`. `settings` prints what it writes to
 # Documents/kanade.json, for a phone that the script cannot reach.
@@ -50,8 +50,15 @@ build() {
         xcrun -sdk "$sdk" clang "${flags[@]}" ffi/objc/app/Tunnel.m -fapplication-extension -Wl,-e,_NSExtensionMain \
             -Wl,-rpath,@executable_path/../../Frameworks -o "$tunnel/Tunnel"
         cp ffi/objc/app/Tunnel.plist "$tunnel/Info.plist"
-        codesign --force --sign - --entitlements ffi/objc/app/App.entitlements "$tunnel"
-        codesign --force --sign - --entitlements ffi/objc/app/App.entitlements "$app"
+        # A real signature adds the identifier by itself. Without one, iOS does not
+        # let the app talk to the tunnel.
+        local entitlements=$2/entitlements.plist code
+        for code in "$tunnel" "$app"; do
+            cp ffi/objc/app/App.entitlements "$entitlements"
+            plutil -insert application-identifier \
+                -string "KANADETEST.$(plutil -extract CFBundleIdentifier raw "$code/Info.plist")" "$entitlements"
+            codesign --force --sign - --entitlements "$entitlements" "$code"
+        done
     else
         codesign --force --sign - "$app"
     fi

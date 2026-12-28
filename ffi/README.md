@@ -165,11 +165,35 @@ let client = try KanadeClient(configuration: configuration, timeout: 10)
 client.stop()
 ```
 
-iOS suspends an app soon after it goes to the background, and the client with
-it, and may close its ports meanwhile. Stop the client when the app goes there,
-and start it again when it comes back. This is not a VPN, which would need a
-Network Extension of yours; whether libcronet fits into the memory that iOS
-gives one has not been tried.
+From iOS 17 and macOS 14 on, `URLSession` can use the SOCKS5 proxy, but never
+does for `127.0.0.1` and `localhost`:
+
+```swift
+import Network
+
+let port = NWEndpoint.Port(integerLiteral: client.socks5Port(at: 0))
+let session = URLSessionConfiguration.ephemeral
+session.proxyConfigurations = [ProxyConfiguration(socksv5Proxy: .hostPort(host: "127.0.0.1", port: port))]
+```
+
+### In the background of iOS
+
+iOS suspends an app soon after it goes to the background, and takes its ports
+away. Stop the client when the app goes there, or at the latest when it comes
+back, and start it again then.
+
+A client that has to go on belongs into a Network Extension, a packet tunnel
+provider, which iOS does not suspend. That needs a paid Apple developer account,
+and the user has to allow a VPN. [An example](objc/app/Tunnel.m) starts a client
+there and tells the app its ports. iOS ends a tunnel that uses more than 50 MB;
+the example had 4 MB, and at most 9 MB with 32 downloads at once, and reached
+its server all the time while the phone was locked.
+
+The example routes nothing. For a VPN, something of yours has to turn the
+packets of the tunnel into connections to the SOCKS5 proxy, and it has to fit
+into the same memory.
+
+All of this was tried on a virtual iPhone with iOS 27, not yet on a real one.
 
 ## Rust
 

@@ -116,7 +116,8 @@ typedef NS_ENUM(int32_t, KNDLogLevel) {
 } NS_SWIFT_NAME(KanadeLogLevel);
 
 /// A running client. It ends when it is stopped or deallocated. iOS suspends apps in the
-/// background and may close their ports, so stop it there and start it again afterwards.
+/// background and takes their ports away, so stop it there and start it again afterwards, or run
+/// it in a packet tunnel extension.
 NS_SWIFT_NAME(KanadeClient) NS_SWIFT_SENDABLE
 @interface KNDClient : NSObject
 

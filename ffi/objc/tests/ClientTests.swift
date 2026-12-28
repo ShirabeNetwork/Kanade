@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import Kanade
+import Network
 import XCTest
 
 /// What an app does with the package. scripts/ffi.py passes the settings.
@@ -40,6 +41,19 @@ final class ClientTests: XCTestCase {
                 XCTAssertEqual(($0 as? KanadeError)?.code, .stopped)
             }
         }
+    }
+
+    /// Only that this is how it is done: a session never takes a proxy to 127.0.0.1.
+    @available(iOS 17, macOS 14, *)
+    func testGivesASessionTheProxy() throws {
+        let configuration = try configuration()
+        configuration.socks5 = [KanadeSocks5(port: 0)]
+        let client = try KanadeClient(configuration: configuration, timeout: 20)
+        let port = NWEndpoint.Port(integerLiteral: client.socks5Port(at: 0))
+        let session = URLSessionConfiguration.ephemeral
+        session.proxyConfigurations = [ProxyConfiguration(socksv5Proxy: .hostPort(host: "127.0.0.1", port: port))]
+        XCTAssertEqual(session.proxyConfigurations.count, 1)
+        XCTAssertNotEqual(port, 0)
     }
 
     func testSaysWhatIsWrong() throws {
