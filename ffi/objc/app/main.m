@@ -223,15 +223,22 @@ static id waitFor(void (^start)(void (^done)(id))) {
         [manager loadFromPreferencesWithCompletionHandler:done];
     });
     _tunnel = (NETunnelProviderSession *)manager.connection;
+    // It may still run since the last time, even with an older version of the app.
+    [_tunnel stopTunnel];
+    [self awaitTunnel:NEVPNStatusDisconnected];
     if (error || ![_tunnel startTunnelWithOptions:nil andReturnError:&error]) {
         [self say:@"tunnel: %@", error];
         return NO;
     }
-    for (int i = 0; i < 100 && _tunnel.status != NEVPNStatusConnected; i++) {
+    return [self awaitTunnel:NEVPNStatusConnected];
+}
+
+- (BOOL)awaitTunnel:(NEVPNStatus)status {
+    for (int i = 0; i < 100 && _tunnel.status != status; i++) {
         usleep(200000);
     }
     [self say:@"tunnel: status %ld", (long)_tunnel.status];
-    return _tunnel.status == NEVPNStatusConnected;
+    return _tunnel.status == status;
 }
 
 - (void)useTunnel:(int)times {
