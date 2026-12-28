@@ -148,6 +148,8 @@ impl Flow {
             let idle = lock(&self.active).elapsed();
             let deadline = Deadline::now() + IDLE.saturating_sub(idle);
             match timeout_at(deadline, self.socket.readable()).await {
+                // Only from a peer: the other client has ended its flow.
+                Ok(Err(e)) if e.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
                 Ok(ready) => ready?,
                 Err(_) if lock(&self.active).elapsed() >= IDLE => return Ok(()),
                 Err(_) => continue,
