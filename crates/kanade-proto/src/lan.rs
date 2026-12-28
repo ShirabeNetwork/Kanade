@@ -1,9 +1,9 @@
 //! Reaching a private network through one of its devices.
 //!
 //! A *gateway* is a client inside a network that nobody can connect to from
-//! outside. A *visitor* is another client of the same user. Both only ever
-//! connect to the server, which joins a request of the visitor's to one of
-//! the gateway's:
+//! outside. A *visitor* is another client, of the same user or of one that
+//! the server lets in there. Both only ever connect to the server, which
+//! joins a request of the visitor's to one of the gateway's:
 //!
 //! 1. The gateway sends `CONNECT listen.kanade.invalid:443` and leaves the
 //!    request open. The body of the answer consists of [`Notice`]s.
@@ -33,7 +33,7 @@ use crate::target::{Host, Target};
 pub const LISTEN_AUTHORITY: &str = "listen.kanade.invalid:443";
 pub const CALL_AUTHORITY: &str = "call.kanade.invalid:443";
 pub const ANSWER_AUTHORITY: &str = "answer.kanade.invalid:443";
-/// The gateway's [name](is_name), in requests to listen and to call.
+/// The gateway's [ID](is_id), in requests to listen and to call.
 pub const GATEWAY_HEADER: &str = "kanade-gateway";
 /// The [`Token`] of a call as lowercase hexadecimal: in requests to answer,
 /// and in the server's answer to a call for UDP.
@@ -41,10 +41,10 @@ pub const CALL_HEADER: &str = "kanade-call";
 /// ALPN of the TLS session between visitor and gateway.
 pub const ALPN: &[u8] = b"kanade-lan/0";
 
-/// Whether a gateway may have this name.
-pub fn is_name(name: &str) -> bool {
-    (1..=63).contains(&name.len())
-        && name
+/// Whether a gateway may have this ID. The server has only one of each.
+pub fn is_id(id: &str) -> bool {
+    (1..=63).contains(&id.len())
+        && id
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
@@ -56,7 +56,7 @@ pub enum Notice {
     Alive,
     /// Somebody calls.
     Call(Token),
-    /// Another gateway has taken the name. Nothing follows.
+    /// Another gateway has taken the ID. Nothing follows.
     Replaced,
 }
 
@@ -454,8 +454,8 @@ mod tests {
         assert_eq!(PublicKey::from_spki(&spki), Some(key));
         assert_eq!(PublicKey::from_spki(&spki[1..]), None);
         assert_eq!(PublicKey::from_spki(&spki[..43]), None);
-        assert!(is_name("home-2") && !is_name("") && !is_name("Home") && !is_name("a.b"));
-        assert!(!is_name(&"a".repeat(64)));
+        assert!(is_id("home-2") && !is_id("") && !is_id("Home") && !is_id("a.b"));
+        assert!(!is_id(&"a".repeat(64)));
     }
 
     #[test]

@@ -27,6 +27,8 @@ use tokio::sync::{Mutex, mpsc};
 
 pub const NAME: &str = "proxy.example.org";
 pub const USER: (&str, &str) = ("alice", "correct horse");
+/// Is the gateway `home`, which [`USER`] may call. Nobody may call `office`.
+pub const GATEWAY: (&str, &str) = ("box", "battery staple");
 
 pub struct Running {
     pub address: SocketAddr,
@@ -34,15 +36,12 @@ pub struct Running {
 }
 
 /// Only built into the Rust test harness. No runtime config can select this path.
-pub fn peer(port: u16, tls: Tls, password: String, allow_private_targets: bool) -> Server {
+pub fn peer(port: u16, tls: Tls, users: Vec<User>, allow_private_targets: bool) -> Server {
     Server::test_peer(Config {
         min_version: kanade_proto::version::MINIMUM.to_owned(),
         listen: ([127, 0, 0, 1], port).into(),
         tls,
-        users: vec![User {
-            name: USER.0.to_owned(),
-            password,
-        }],
+        users,
         congestion: Congestion::Bbr,
         allow_private_targets,
         deny_targets: Vec::new(),
@@ -55,6 +54,14 @@ pub fn peer(port: u16, tls: Tls, password: String, allow_private_targets: bool) 
         },
     })
     .unwrap()
+}
+
+pub fn user((name, password): (&str, &str)) -> User {
+    User {
+        name: name.to_owned(),
+        password: password.to_owned(),
+        ..User::default()
+    }
 }
 
 /// Start a server on a loopback port.
@@ -74,7 +81,16 @@ pub fn server(allow_private_targets: bool) -> Running {
             certificate: certificate.clone(),
             key: key.clone(),
         },
-        USER.1.to_owned(),
+        vec![
+            User {
+                networks: vec!["home".into()],
+                ..user(USER)
+            },
+            User {
+                gateways: vec!["home".into(), "office".into()],
+                ..user(GATEWAY)
+            },
+        ],
         allow_private_targets,
     );
     server.reload_certificate().unwrap();

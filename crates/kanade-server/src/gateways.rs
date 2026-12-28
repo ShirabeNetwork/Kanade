@@ -1,10 +1,10 @@
 //! Joins visitors to gateways, see [`kanade_proto::lan`].
 //!
-//! Only within one user: the gateways of others look like none. This is not
-//! what protects the gateway's network. That is up to the two ends, which
-//! know each other's keys.
+//! Every gateway has an ID. The configuration says which user may be the
+//! gateway of that ID and which users may call it. The two ends do not rely
+//! on this: they also know each other's keys.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -18,6 +18,7 @@ use tokio::io::DuplexStream;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::{sleep, timeout};
 
+use crate::config::User;
 use crate::tunnel::{Sink, Source};
 
 /// How often a gateway hears that the server is still there.
@@ -37,24 +38,41 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The user and the name.
-type Key = (usize, String);
-
 #[derive(Debug, Default)]
 pub struct Gateways {
+    /// For each user.
+    rights: Vec<Rights>,
     listening: Mutex<Listeners>,
     calls: Mutex<HashMap<Token, Call>>,
+}
+
+/// IDs of gateways.
+#[derive(Debug)]
+struct Rights {
+    /// That the user's clients may be.
+    be: HashSet<String>,
+    /// That they may call.
+    call: HashSet<String>,
 }
 
 #[derive(Debug, Default)]
 struct Listeners {
     next: u64,
-    open: HashMap<Key, (u64, mpsc::Sender<Token>)>,
+    /// By ID.
+    open: HashMap<String, Listener>,
+}
+
+#[derive(Debug, Clone)]
+struct Listener {
+    number: u64,
+    user: usize,
+    calls: mpsc::Sender<Token>,
 }
 
 /// One that no gateway has answered yet.
 #[derive(Debug)]
 struct Call {
+    /// The gateway's.
     user: usize,
     end: End,
 }
@@ -70,28 +88,58 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name)?.to_str().ok()
 }
 
-fn key(user: usize, headers: &HeaderMap) -> Option<Key> {
-    let name = header(headers, lan::GATEWAY_HEADER)?;
-    lan::is_name(name).then(|| (user, name.to_owned()))
+/// The ID in the headers, if it is one of `allowed`.
+fn id<'a>(headers: &'a HeaderMap, allowed: &HashSet<String>) -> Result<&'a str, StatusCode> {
+    let id = header(headers, lan::GATEWAY_HEADER).filter(|id| lan::is_id(id));
+    let id = id.ok_or(StatusCode::BAD_REQUEST)?;
+    // Whether there is such a gateway is not this user's business.
+    allowed
+        .contains(id)
+        .then_some(id)
+        .ok_or(StatusCode::FORBIDDEN)
 }
 
 impl Gateways {
+    pub fn new(users: &[User]) -> Self {
+        let rights = users.iter().map(|user| Rights {
+            be: user.gateways.iter().cloned().collect(),
+            call: user.networks.iter().cloned().collect(),
+        });
+        Self {
+            rights: rights.collect(),
+            ..Self::default()
+        }
+    }
+
     /// Let the gateway that the headers name have its calls. It takes the
     /// place of an earlier one: that is usually the same device, whose old
     /// connection has not timed out yet.
-    pub fn listen(&self, user: usize, headers: &HeaderMap) -> Option<Listening<'_>> {
-        let key = key(user, headers)?;
+    pub fn listen(&self, user: usize, headers: &HeaderMap) -> Result<Listening<'_>, StatusCode> {
+        let id = id(headers, &self.rights[user].be)?;
         let (sender, calls) = mpsc::channel(MAX_WAITING);
         let mut listening = lock(&self.listening);
         let number = listening.next;
         listening.next += 1;
-        listening.open.insert(key.clone(), (number, sender));
-        Some(Listening {
+        let listener = Listener {
+            number,
+            user,
+            calls: sender,
+        };
+        listening.open.insert(id.to_owned(), listener);
+        Ok(Listening {
             gateways: self,
-            key,
+            id: id.to_owned(),
             number,
             calls,
         })
+    }
+
+    /// The gateway that `user` wants to call.
+    fn listener(&self, user: usize, headers: &HeaderMap) -> Result<Listener, StatusCode> {
+        let id = id(headers, &self.rights[user].call)?;
+        let listening = lock(&self.listening);
+        let listener = listening.open.get(id).cloned();
+        listener.ok_or(StatusCode::BAD_GATEWAY)
     }
 
     /// Remember a call until the guard is dropped.
@@ -129,18 +177,14 @@ impl Gateways {
     }
 
     async fn call(&self, user: usize, headers: &HeaderMap) -> Result<DuplexStream, StatusCode> {
-        let key = key(user, headers).ok_or(StatusCode::BAD_REQUEST)?;
-        let gateway = {
-            let listening = lock(&self.listening);
-            let (_, gateway) = listening.open.get(&key).ok_or(StatusCode::BAD_GATEWAY)?;
-            gateway.clone()
-        };
+        let gateway = self.listener(user, headers)?;
         let (near, far) = tokio::io::duplex(BUFFER);
         let (sender, answered) = oneshot::channel();
         let call = self
-            .register(user, End::Stream(far, sender))
+            .register(gateway.user, End::Stream(far, sender))
             .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         gateway
+            .calls
             .try_send(call.token)
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         match timeout(RING, answered).await {
@@ -160,13 +204,15 @@ impl Gateways {
     }
 
     /// The visitor's end of a call for packets. It tells the gateway itself.
-    pub fn call_packets(&self, user: usize, headers: &HeaderMap) -> Option<(Registered<'_>, Peer)> {
-        let key = key(user, headers)?;
-        if !lock(&self.listening).open.contains_key(&key) {
-            return None;
-        }
+    pub fn call_packets(
+        &self,
+        user: usize,
+        headers: &HeaderMap,
+    ) -> Result<(Registered<'_>, Peer), StatusCode> {
+        let gateway = self.listener(user, headers)?;
         let (near, far) = Peer::pair();
-        Some((self.register(user, End::Packets(far))?, near))
+        let call = self.register(gateway.user, End::Packets(far));
+        Ok((call.ok_or(StatusCode::SERVICE_UNAVAILABLE)?, near))
     }
 
     /// The gateway's end of a call for packets.
@@ -195,7 +241,7 @@ impl Drop for Registered<'_> {
 #[derive(Debug)]
 pub struct Listening<'a> {
     gateways: &'a Gateways,
-    key: Key,
+    id: String,
     number: u64,
     calls: mpsc::Receiver<Token>,
 }
@@ -228,10 +274,10 @@ impl Drop for Listening<'_> {
         let mut listening = lock(&self.gateways.listening);
         if listening
             .open
-            .get(&self.key)
-            .is_some_and(|(n, _)| *n == self.number)
+            .get(&self.id)
+            .is_some_and(|l| l.number == self.number)
         {
-            listening.open.remove(&self.key);
+            listening.open.remove(&self.id);
         }
     }
 }
@@ -319,32 +365,61 @@ mod tests {
         headers
     }
 
+    /// The user 0 is the gateway, 1 may call it, and 2 may do neither.
+    fn gateways() -> Gateways {
+        let user = |gateways: &[&str], networks: &[&str]| User {
+            gateways: gateways.iter().map(ToString::to_string).collect(),
+            networks: networks.iter().map(ToString::to_string).collect(),
+            ..User::default()
+        };
+        Gateways::new(&[user(&["home"], &[]), user(&[], &["home"]), user(&[], &[])])
+    }
+
     #[tokio::test]
-    async fn calls_reach_only_the_users_own_gateway() {
-        let gateways = Gateways::default();
+    async fn only_listed_users_get_through() {
+        let gateways = gateways();
         let home = headers(lan::GATEWAY_HEADER, "home");
         let call = |user| gateways.stream(user, lan::CALL_AUTHORITY, &home);
-        assert_eq!(call(0).await.unwrap_err(), StatusCode::BAD_GATEWAY);
-        let mut listening = gateways.listen(0, &home).unwrap();
         assert_eq!(call(1).await.unwrap_err(), StatusCode::BAD_GATEWAY);
+        for user in [1, 2] {
+            let error = gateways.listen(user, &home).unwrap_err();
+            assert_eq!(error, StatusCode::FORBIDDEN);
+        }
+        let mut listening = gateways.listen(0, &home).unwrap();
+        for user in [0, 2] {
+            assert_eq!(call(user).await.unwrap_err(), StatusCode::FORBIDDEN);
+            let error = gateways.call_packets(user, &home).unwrap_err();
+            assert_eq!(error, StatusCode::FORBIDDEN);
+        }
+        // The answer is the same if there is no such gateway.
+        let office = headers(lan::GATEWAY_HEADER, "office");
+        let error = gateways.call_packets(1, &office).unwrap_err();
+        assert_eq!(error, StatusCode::FORBIDDEN);
 
         let answer = async {
             let token = listening.calls.recv().await.unwrap();
             let token = headers(lan::CALL_HEADER, &token.to_hex());
             let answer = |user| gateways.stream(user, lan::ANSWER_AUTHORITY, &token);
-            assert!(answer(1).await.is_err(), "somebody else's call");
+            for user in [1, 2] {
+                assert!(answer(user).await.is_err(), "not this one's to answer");
+            }
             let stream = answer(0).await;
             assert!(answer(0).await.is_err(), "answered twice");
             stream
         };
-        let (called, answered) = tokio::join!(call(0), answer);
+        let (called, answered) = tokio::join!(call(1), answer);
         assert!(called.is_ok() && answered.is_ok());
         assert!(lock(&gateways.calls).is_empty());
+
+        let (registered, _near) = gateways.call_packets(1, &home).unwrap();
+        let token = headers(lan::CALL_HEADER, &registered.token.to_hex());
+        assert!(gateways.answer_packets(1, &token).is_none());
+        assert!(gateways.answer_packets(0, &token).is_some());
     }
 
     #[tokio::test]
-    async fn the_latest_gateway_has_the_name() {
-        let gateways = Gateways::default();
+    async fn the_latest_gateway_has_the_id() {
+        let gateways = gateways();
         let home = headers(lan::GATEWAY_HEADER, "home");
         let mut old = gateways.listen(0, &home).unwrap();
         let new = gateways.listen(0, &home).unwrap();
@@ -353,12 +428,10 @@ mod tests {
         assert_eq!(lock(&gateways.listening).open.len(), 1);
         drop(new);
         assert!(lock(&gateways.listening).open.is_empty());
-        assert!(
-            gateways
-                .listen(0, &headers(lan::GATEWAY_HEADER, "a b"))
-                .is_none()
-        );
-        assert!(gateways.listen(0, &HeaderMap::new()).is_none());
+        for bad in [headers(lan::GATEWAY_HEADER, "a b"), HeaderMap::new()] {
+            let error = gateways.listen(0, &bad).unwrap_err();
+            assert_eq!(error, StatusCode::BAD_REQUEST);
+        }
     }
 
     #[tokio::test]

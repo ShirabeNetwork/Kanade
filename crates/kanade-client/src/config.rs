@@ -48,22 +48,23 @@ pub struct Device {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Network {
-    /// The name of its gateway.
-    pub name: String,
+    /// The ID of its gateway.
+    pub id: String,
     /// The public key of its gateway.
     pub key: String,
 }
 
 impl Network {
     pub(crate) fn key(&self) -> Result<PublicKey> {
-        public_key(&self.key).with_context(|| format!("network {:?}", self.name))
+        public_key(&self.key).with_context(|| format!("network {:?}", self.id))
     }
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Gateway {
-    pub name: String,
+    /// How the server and visitors call it. The server has to allow it.
+    pub id: String,
     pub visitor: Vec<Visitor>,
 }
 
@@ -189,7 +190,7 @@ pub struct Socks5 {
     pub listen: SocketAddr,
     pub username: Option<String>,
     pub password: Option<String>,
-    /// The network that all targets are in, instead of the server's.
+    /// The ID of the network that all targets are in, instead of the server's.
     pub via: Option<String>,
 }
 
@@ -356,28 +357,28 @@ impl Config {
             self.device.is_some() || (self.network.is_empty() && self.gateway.is_none()),
             "[[network]] and [gateway] need a [device] section with a key"
         );
-        let gateways = self.gateway.iter().map(|g| &g.name);
-        for name in self.network.iter().map(|n| &n.name).chain(gateways) {
+        let gateways = self.gateway.iter().map(|g| &g.id);
+        for id in self.network.iter().map(|n| &n.id).chain(gateways) {
             ensure!(
-                lan::is_name(name),
-                "{name:?}: names of networks have up to 63 lowercase letters, digits and hyphens"
+                lan::is_id(id),
+                "gateway {id:?}: an ID has up to 63 lowercase letters, digits and hyphens"
             );
         }
-        let mut names = HashSet::new();
+        let mut ids = HashSet::new();
         for network in &self.network {
             network.key()?;
             ensure!(
-                names.insert(network.name.as_str()),
+                ids.insert(network.id.as_str()),
                 "network {:?} is there twice",
-                network.name
+                network.id
             );
         }
         let forwards = self.forward.iter().chain(&self.forward_udp);
         let ways = forwards.map(|f| &f.via);
         for via in ways.chain(self.socks5.iter().map(|s| &s.via)).flatten() {
             ensure!(
-                names.contains(via.as_str()),
-                "via = {via:?}: there is no [[network]] of this name"
+                ids.contains(via.as_str()),
+                "via = {via:?}: there is no [[network]] with this ID"
             );
         }
         if let Some(gateway) = &self.gateway {
@@ -456,11 +457,11 @@ mod tests {
     fn networks_and_gateways() {
         let key = "ab".repeat(32);
         let device = "[device]\nkey = 'device.key'\n";
-        let network = format!("[[network]]\nname = 'home'\nkey = '{key}'\n");
+        let network = format!("[[network]]\nid = 'home'\nkey = '{key}'\n");
         let forward =
             "[[forward]]\nlisten = '127.0.0.1:1'\ntarget = '192.168.1.1:80'\nvia = 'home'\n";
         let gateway = format!(
-            "[gateway]\nname = 'home'\n[[gateway.visitor]]\nname = 'laptop'\nkey = '{key}'\nallow = ['tcp://192.168.1.1:80']\n"
+            "[gateway]\nid = 'home'\n[[gateway.visitor]]\nname = 'laptop'\nkey = '{key}'\nallow = ['tcp://192.168.1.1:80']\n"
         );
         let with = |sections: &[&str]| parse(&format!("{MINIMAL}\n{}", sections.concat()));
         let config = with(&[device, &network, forward, &gateway]).unwrap();
@@ -479,7 +480,7 @@ mod tests {
             (vec![device, &network, &network], "twice"),
             (
                 vec![device, &network.replace("home", "My home")],
-                "not a name",
+                "not an ID",
             ),
             (vec![device, &network.replace(&key, "abc")], "not a key"),
             (

@@ -19,3 +19,7 @@ key = "privkey.pem"
 [[users]]
 name = "alice"
 password = "replace me with something long and random"
+# Experimental: gateways into private networks that this user's clients may be,
+# and those whose networks the user may enter. See the manual.
+# gateways = ["home"]
+# networks = ["home"]

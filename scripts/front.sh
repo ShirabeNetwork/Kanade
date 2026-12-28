@@ -123,7 +123,10 @@ allow_private_targets = true
 deny_targets = ["192.0.2.99"]
 max_tunnels = 4096
 max_tunnels_per_user = 1024
-users = [{ name = "other", password = "unused" }, { name = "alice", password = "$password" }]
+users = [
+    { name = "other", password = "unused", gateways = ["home"] },
+    { name = "alice", password = "$password", networks = ["home"] },
+]
 [tls]
 certificate = "fullchain.pem"
 key = "privkey.pem"
@@ -312,19 +315,20 @@ python3 "$udp" serve 9000 >lan-udp.log 2>&1 &
 home=$("$programs/kanade-client" --device-key home.key)
 laptop=$("$programs/kanade-client" --device-key laptop.key)
 [ "$home" = "$("$programs/kanade-client" --device-key home.key)" ] || fail "device key changed"
-sed '/^socks5\|^forward/d' client.toml >both.toml
-cat both.toml - >home.toml <<EOF
+sed '/^socks5\|^forward/d' client.toml >alice.toml
+sed 's/username = "alice", password = "[^"]*"/username = "other", password = "unused"/' alice.toml >other.toml
+cat other.toml - >home.toml <<EOF
 device = { key = "home.key" }
 [gateway]
-name = "home"
+id = "home"
 [[gateway.visitor]]
 name = "laptop"
 key = "$laptop"
 allow = ["tcp://127.0.0.1:8081", "udp://127.0.0.1:9000"]
 EOF
-cat both.toml - >laptop.toml <<EOF
+cat alice.toml - >laptop.toml <<EOF
 device = { key = "laptop.key" }
-network = [{ name = "home", key = "$home" }]
+network = [{ id = "home", key = "$home" }]
 socks5 = [{ listen = "127.0.0.1:1080", via = "home" }]
 forward = [
     { listen = "127.0.0.1:1081", target = "127.0.0.1:8081", via = "home" },
@@ -350,6 +354,20 @@ done
 python3 "$udp" 1080 9000 "${UDP_SHARE_GATEWAY:-0.80}" || fail "UDP through the gateway"
 if curl -s --max-time 10 http://127.0.0.1:1082/ >/dev/null; then fail "no rule allows this"; fi
 grep -q 'does not allow this' laptop.log || fail "expected the gateway's refusal"
+# The keys are right, but this user may not enter. Nor may the other be a gateway.
+sed -n '/^device\|^network/p' laptop.toml | cat other.toml - >stranger.toml
+echo 'forward = [{ listen = "127.0.0.1:1083", target = "127.0.0.1:8081", via = "home" }]' >>stranger.toml
+sed -n '/^device/,$p' home.toml | cat alice.toml - >usurper.toml
+"$programs/kanade-client" --config stranger.toml >stranger.log 2>&1 &
+stranger=$!
+"$programs/kanade-client" --config usurper.toml >usurper.log 2>&1 &
+usurper=$!
+sleep 2
+if fetch --retry 5 --retry-connrefused --retry-delay 1 http://127.0.0.1:1083/health; then fail "a user without the right entered"; fi
+grep -q 'closed to this user' stranger.log || fail "expected the server's refusal of a visitor"
+grep -q 'not open to this user' usurper.log || fail "expected the server's refusal of a gateway"
+kill "$stranger" "$usurper"
+wait "$stranger" "$usurper" || true
 # Nothing but the server's own messages for longer than most NATs remember.
 sleep 40
 fetch http://127.0.0.1:1081/health | grep -q ready || fail "the gateway after a pause"

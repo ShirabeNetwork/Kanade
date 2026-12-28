@@ -23,14 +23,14 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// A network that this device may visit.
 pub struct Visitor {
-    name: String,
+    id: String,
     tls: TlsConnector,
 }
 
 impl std::fmt::Debug for Visitor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Visitor")
-            .field("name", &self.name)
+            .field("id", &self.id)
             .finish_non_exhaustive()
     }
 }
@@ -40,27 +40,29 @@ impl std::fmt::Debug for Visitor {
 pub struct Visit(Box<TlsStream<DuplexStream>>);
 
 impl Visitor {
-    /// To the gateway with this name and key.
-    pub fn new(device: &Device, name: &str, gateway: PublicKey) -> Result<Self> {
+    /// To the gateway with this ID and key.
+    pub fn new(device: &Device, id: &str, gateway: PublicKey) -> Result<Self> {
         let config = device.client(gateway)?;
         Ok(Self {
-            name: name.to_owned(),
+            id: id.to_owned(),
             tls: Arc::new(config).into(),
         })
     }
 
     fn headers(&self) -> Vec<(&'static str, String)> {
-        vec![(lan::GATEWAY_HEADER, self.name.clone())]
+        vec![(lan::GATEWAY_HEADER, self.id.clone())]
     }
 
     /// The server's refusals mean something else here than for a target.
     fn explain(&self, error: anyhow::Error) -> anyhow::Error {
         let why = match error.downcast_ref::<Refused>().map(|r| r.0) {
+            // The front says the same to a wrong login.
+            Some(403) => "is closed to this user, or the login is wrong",
             Some(502) => "is not there",
             Some(504) => "does not answer",
             _ => return error,
         };
-        error.context(format!("gateway {} {why}", self.name))
+        error.context(format!("gateway {} {why}", self.id))
     }
 
     async fn call<T: Transport>(
@@ -82,8 +84,8 @@ impl Visitor {
             .context("the gateway does not reply")??;
         match Reply::parse(reply)? {
             Reply::Open => Ok(tls),
-            Reply::NotAllowed => bail!("gateway {} does not allow this", self.name),
-            Reply::Unreachable => bail!("gateway {} cannot reach the target", self.name),
+            Reply::NotAllowed => bail!("gateway {} does not allow this", self.id),
+            Reply::Unreachable => bail!("gateway {} cannot reach the target", self.id),
         }
     }
 

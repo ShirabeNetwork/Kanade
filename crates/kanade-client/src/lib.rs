@@ -74,11 +74,11 @@ pub async fn run(config: Config) -> Result<()> {
         let device = lan::Device::load(&device.key)?;
         tracing::info!("this device is {}", device.public());
         for network in &config.network {
-            let visitor = Visitor::new(&device, &network.name, network.key()?)?;
-            visitors.insert(network.name.as_str(), Arc::new(visitor));
+            let visitor = Visitor::new(&device, &network.id, network.key()?)?;
+            visitors.insert(network.id.as_str(), Arc::new(visitor));
         }
         if let Some(config) = &config.gateway {
-            let new = Gateway::new(&device, &config.name, config.guests()?)?;
+            let new = Gateway::new(&device, &config.id, config.guests()?)?;
             gateway = Some(Arc::new(new));
         }
     }

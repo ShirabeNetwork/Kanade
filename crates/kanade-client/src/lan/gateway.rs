@@ -4,7 +4,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use kanade_proto::datagram::{self, Joiner, Payloads, Splitter};
 use kanade_proto::lan::{self, Notice, Notices, PublicKey, Reply, Request, Rule};
 use kanade_proto::pairing::Token;
@@ -18,7 +18,7 @@ use tokio_rustls::server::TlsStream;
 
 use super::{BATCH, BUFFER, Cipher, Device, HANDSHAKE_TIMEOUT};
 use crate::transport::{Datagrams, Transport};
-use crate::tunnel::{Client, Flow};
+use crate::tunnel::{Client, Flow, Refused};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// The server says something every 25 seconds.
@@ -41,7 +41,7 @@ pub struct Guest {
 }
 
 pub struct Gateway {
-    name: String,
+    id: String,
     tls: TlsAcceptor,
     guests: Vec<Guest>,
     calls: Arc<Semaphore>,
@@ -50,17 +50,17 @@ pub struct Gateway {
 impl std::fmt::Debug for Gateway {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Gateway")
-            .field("name", &self.name)
+            .field("id", &self.id)
             .field("guests", &self.guests)
             .finish_non_exhaustive()
     }
 }
 
 impl Gateway {
-    pub fn new(device: &Device, name: &str, guests: Vec<Guest>) -> Result<Self> {
+    pub fn new(device: &Device, id: &str, guests: Vec<Guest>) -> Result<Self> {
         let config = device.server(guests.iter().map(|g| g.key).collect())?;
         Ok(Self {
-            name: name.to_owned(),
+            id: id.to_owned(),
             tls: Arc::new(config).into(),
             guests,
             calls: Arc::new(Semaphore::new(MAX_CALLS)),
@@ -74,10 +74,10 @@ impl Gateway {
             let start = Instant::now();
             match self.listen(&client).await {
                 Ok(()) => {
-                    tracing::warn!("another device is gateway {} now", self.name);
+                    tracing::warn!("another device is gateway {} now", self.id);
                     pause = RETRY.1;
                 }
-                Err(e) => tracing::warn!("gateway {}: {e:#}", self.name),
+                Err(e) => tracing::warn!("gateway {}: {e:#}", self.id),
             }
             if start.elapsed() > RETRY.1 {
                 pause = RETRY.0;
@@ -89,11 +89,16 @@ impl Gateway {
         }
     }
 
-    /// Answer calls until the server gives the name to another gateway.
+    /// Answer calls until the server gives the ID to another gateway.
     async fn listen<T: Transport>(self: &Arc<Self>, client: &Arc<Client<T>>) -> Result<()> {
-        let headers = vec![(lan::GATEWAY_HEADER, self.name.clone())];
-        let (_, mut stream) = client.request(lan::LISTEN_AUTHORITY, headers).await?;
-        tracing::info!("gateway {} is listening", self.name);
+        let headers = vec![(lan::GATEWAY_HEADER, self.id.clone())];
+        let request = client.request(lan::LISTEN_AUTHORITY, headers).await;
+        let (_, mut stream) = request.map_err(|e| match e.downcast_ref() {
+            // The front says the same to a wrong login.
+            Some(Refused(403)) => anyhow!("not open to this user, or the login is wrong"),
+            _ => e,
+        })?;
+        tracing::info!("gateway {} is listening", self.id);
         let mut notices = Notices::default();
         let mut buffer = [0; 1024];
         loop {

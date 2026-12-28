@@ -16,8 +16,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{sleep, timeout};
 
-use super::common::{H3, Running, echo, lossy, server};
-use super::{associate, client, receive, round_trip, socks5, socks5_packet, udp_echo, udp_socket};
+use super::common::{GATEWAY, H3, Running, echo, lossy, server};
+use super::{
+    associate, client, client_of, receive, round_trip, socks5, socks5_packet, udp_echo, udp_socket,
+};
 
 /// A new key.
 fn device() -> Device {
@@ -41,7 +43,7 @@ fn gateway(
         rules: allow.iter().map(|rule| rule.parse().unwrap()).collect(),
     };
     let gateway = Arc::new(Gateway::new(device, "home", vec![guest]).unwrap());
-    let client = client(server, server.address);
+    let client = client_of(GATEWAY, server, server.address);
     (tokio::spawn(gateway.serve(Arc::clone(&client))), client)
 }
 
@@ -227,9 +229,23 @@ async fn strangers_at_both_ends() {
     let elsewhere = Visitor::new(&laptop, "home", device().public()).unwrap();
     let error = elsewhere.open(&client, &target).await.unwrap_err();
     assert!(error.to_string().contains("no session"), "{error:#}");
-    let nobody = Visitor::new(&laptop, "office", home.public()).unwrap();
-    let error = nobody.open(&client, &target).await.unwrap_err();
-    assert!(error.to_string().contains("not there"), "{error:#}");
+    // Their users do not get to the gateway at all.
+    let office = Visitor::new(&laptop, "office", home.public()).unwrap();
+    let error = office.open(&client, &target).await.unwrap_err();
+    assert!(
+        error.to_string().contains("closed to this user"),
+        "{error:#}"
+    );
+    let other = client_of(GATEWAY, &server, server.address);
+    for error in [
+        known.open(&other, &target).await.unwrap_err(),
+        known.open_udp(&other, &target).await.unwrap_err(),
+    ] {
+        assert!(
+            error.to_string().contains("closed to this user"),
+            "{error:#}"
+        );
+    }
     let nothing = timeout(Duration::from_millis(200), listener.accept());
     assert!(nothing.await.is_err());
     assert!(known.open(&client, &target).await.is_ok());

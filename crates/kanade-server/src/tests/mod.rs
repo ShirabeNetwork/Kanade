@@ -25,7 +25,11 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::timeout;
 
 fn client(server: &Running, address: SocketAddr) -> Arc<Client<H3>> {
-    let credentials = Credentials::new(USER.0, USER.1).unwrap();
+    client_of(USER, server, address)
+}
+
+fn client_of(user: (&str, &str), server: &Running, address: SocketAddr) -> Arc<Client<H3>> {
+    let credentials = Credentials::new(user.0, user.1).unwrap();
     Arc::new(Client::new(H3::new(server, address), credentials))
 }
 
@@ -238,7 +242,12 @@ async fn interop_peer() {
         certificate: std::env::var_os("KANADE_TEST_CERT").unwrap().into(),
         key: "key.pem".into(),
     };
-    let server = common::peer(port, tls, password, true);
+    let server = common::peer(
+        port,
+        tls,
+        vec![common::user((USER.0, password.as_str()))],
+        true,
+    );
     eprintln!("listening on {}", server.local_addr().unwrap());
     server.run().await;
 }

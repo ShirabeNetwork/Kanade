@@ -91,6 +91,8 @@ kanade-server --config server.toml --link proxy.example.org   # print links for 
 | `allow_private_targets` | `false` | Let users reach loopback, private and reserved addresses, and every address of the server itself. The check applies to resolved addresses. |
 | `tls.certificate`, `tls.key` | required | PEM files, relative to the configuration file. |
 | `users[].name`, `users[].password` | required | At least one user. Names must not contain a colon. |
+| `users[].gateways` | `[]` | IDs of the [gateways into private networks](#private-networks-experimental) that this user's clients may be. Each ID belongs to one user. |
+| `users[].networks` | `[]` | IDs of the gateways whose networks this user may enter. |
 
 Unknown keys are errors. `RUST_LOG=debug` shows why individual requests fail; it also shows the targets users connect to.
 
@@ -205,8 +207,8 @@ kanade-client --config client.toml
 | `forward_udp[].listen`, `forward_udp[].target` | | The same for UDP packets. |
 | `socks5[].via`, `forward[].via`, `forward_udp[].via` | none | The targets are in this private network. This and the keys below are [experimental](#private-networks-experimental). |
 | `device.key` | | File with this device's key. |
-| `network[].name`, `network[].key` | | A private network: the name and the public key of its gateway. |
-| `gateway.name` | | Be the gateway of this name. |
+| `network[].id`, `network[].key` | | A private network: the ID and the public key of its gateway. |
+| `gateway.id` | | Be the gateway with this ID. |
 | `gateway.visitor[].name`, `gateway.visitor[].key`, `gateway.visitor[].allow` | | Who may come in: a name for the log, a public key, and the targets. |
 
 Relative paths are relative to the configuration file. Unknown keys are errors.
@@ -247,7 +249,34 @@ A listener without a login on an address other than loopback lets the whole netw
 
 ### Private networks (experimental)
 
-A client can let other clients of the same user into the network that it is in, for example at home behind a NAT. It is the *gateway* then, and the others are *visitors*. The gateway opens no port, here or on the router: both ends only connect to the server, which joins them. This may still change in incompatible ways.
+A client can let other clients into the network that it is in, for example at home behind a NAT. It is the *gateway* then, and the others are *visitors*. The gateway opens no port, here or on the router: both ends only connect to the server, which joins them. This may still change in incompatible ways.
+
+Every gateway has an ID. The server's configuration says which user may be the gateway and who may enter. Without an entry, nobody can do either:
+
+```toml
+# On the server.
+[[users]]
+name = "home-box"
+password = "..."
+gateways = ["home"]             # its client may be this gateway
+
+[[users]]
+name = "alice"
+password = "..."
+networks = ["home", "office"]   # may enter both
+
+[[users]]
+name = "office-box"
+password = "..."
+gateways = ["office"]
+
+[[users]]
+name = "bob"
+password = "..."
+networks = ["office"]           # may enter only this one
+```
+
+Restart kanade-server after a change. If it is about names or passwords, render Envoy's configuration again too. All tunnels end with a restart, so a right that you take away is gone at once.
 
 Every device needs a key. `kanade-client --device-key device.key` makes one, unless the file exists, and prints its public half. Carry the public halves from device to device yourself. A key that somebody else could have replaced on the way protects nothing.
 
@@ -257,7 +286,7 @@ Every device needs a key. `kanade-client --device-key device.key` makes one, unl
 key = "device.key"
 
 [gateway]
-name = "home"
+id = "home"
 
 [[gateway.visitor]]
 name = "laptop"
@@ -271,7 +300,7 @@ allow = ["tcp://192.168.1.1:80", "udp://192.168.1.1:53", "tcp://192.168.1.16/28:
 key = "device.key"
 
 [[network]]
-name = "home"
+id = "home"
 key = "<public key of the gateway>"
 
 [[forward]]
@@ -280,9 +309,9 @@ target = "192.168.1.1:80"
 via = "home"
 ```
 
-A visitor reaches what `allow` lists and nothing else. A rule has a protocol, an IPv4 address or network, and a port or `*`. Targets are IPv4 addresses, not names. With `via`, a SOCKS5 listener sends everything to that network, so give it to the applications that need it and not to the whole system.
+The gateway checks each visitor again, by the key of the device. A visitor reaches what `allow` lists and nothing else. A rule has a protocol, an IPv4 address or network, and a port or `*`. Targets are IPv4 addresses, not names. With `via`, a SOCKS5 listener sends everything to that network, so give it to the applications that need it and not to the whole system.
 
-A gateway keeps one request open and hears from the server every 25 seconds, which also keeps a NAT from forgetting it. If the connection breaks, it tries again after one second, then after longer and longer pauses of up to a minute. When two gateways use one name, the later one gets the calls.
+A gateway keeps one request open and hears from the server every 25 seconds, which also keeps a NAT from forgetting it. If the connection breaks, it tries again after one second, then after longer and longer pauses of up to a minute. When two devices are the gateway with one ID, the later one gets the calls.
 
 ## 5. Protocol
 
@@ -717,21 +746,21 @@ The address is that of the target on the way to the server and that of the sende
 
 ### 5.9 Private networks
 
-Experimental. A server that knows this accepts three more authorities. They end in `.invalid`, which never resolves, so other servers refuse them. All requests need the usual version and login. Requests of different users never meet.
+Experimental. A server that knows this accepts three more authorities. They end in `.invalid`, which never resolves, so other servers refuse them. All requests need the usual version and login.
 
 | Request | Extra header | Answer |
 |---|---|---|
-| `CONNECT listen.kanade.invalid:443` | `kanade-gateway: <name>` | 200, and a body of notices |
-| `CONNECT call.kanade.invalid:443` | `kanade-gateway: <name>` | 200 when the gateway has answered, 502 if there is none, 503 if it is busy, 504 if it does not answer within 10 seconds |
-| `CONNECT answer.kanade.invalid:443` | `kanade-call: <token>` | 200, or 502 if nobody waits with this token |
+| `CONNECT listen.kanade.invalid:443` | `kanade-gateway: <ID>` | 200, and a body of notices, or 403 if this user may not be this gateway |
+| `CONNECT call.kanade.invalid:443` | `kanade-gateway: <ID>` | 200 when the gateway has answered, 403 if this user may not enter, 502 if there is no gateway, 503 if it is busy, 504 if it does not answer within 10 seconds |
+| `CONNECT answer.kanade.invalid:443` | `kanade-call: <token>` | 200, or 502 if nobody waits with this token for a gateway of this user |
 
-A name has 1 to 63 characters from `a-z`, `0-9` and `-`. A token is 32 random bytes, in headers as lowercase hexadecimal. It works once. Notices follow each other without a separator:
+An ID has 1 to 63 characters from `a-z`, `0-9` and `-`. A token is 32 random bytes, in headers as lowercase hexadecimal. It works once. Notices follow each other without a separator:
 
 | Notice | Meaning |
 |---|---|
 | `00` | Nothing has happened for 25 seconds. |
 | `01`, token (32 bytes) | Somebody calls. |
-| `02` | Another gateway has taken the name. The body ends. |
+| `02` | Another device is the gateway with this ID now. The body ends. |
 
 A call and its answer are tunnels as in 5.1, each padded for itself as in 5.2. The server copies between them. Each connection that a visitor opens is a call of its own on the connection that both clients already have, so none waits for another.
 
@@ -759,7 +788,7 @@ The keys come from the session: 88 bytes of exported keying material (RFC 8446, 
 
 **Active probing.** The 0.1.0 server could be identified even when its fallback returned the expected page. The 0.3.0 deployment uses Envoy for both public listeners. Site configuration, errors and traffic patterns can still reveal information.
 
-**Private networks.** The server cannot read or change what visitor and gateway say to each other, nor add a visitor. It does learn which gateway is called, when, and how much passes, and it can refuse service. The gateway's rules hold for each visitor's key, so a stolen server password alone opens nothing. A stolen device key and that password together open what the rules allow, until the key is out of the gateway's configuration and the gateway has restarted. Key files are not encrypted. On Unix only their owner may read them. On Windows they have the permissions of their folder. Nobody outside this project has reviewed this part.
+**Private networks.** The server decides who may call a gateway, and the gateway decides which devices get in and what they reach. Neither trusts the other's decision. The server cannot read or change what visitor and gateway say to each other, nor add a visitor. It does learn which gateway is called, when, and how much passes, and it can refuse service. The gateway's rules hold for each visitor's key, so a stolen server password alone opens nothing. A stolen device key and that password together open what the rules allow, until the key is out of the gateway's configuration and the gateway has restarted. Key files are not encrypted. On Unix only their owner may read them. On Windows they have the permissions of their folder. Nobody outside this project has reviewed this part.
 
 **Not protected.**
 

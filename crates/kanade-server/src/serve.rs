@@ -161,7 +161,7 @@ impl Server {
             ),
             tap,
             tokens: Mutex::default(),
-            gateways: Gateways::default(),
+            gateways: Gateways::new(&config.users),
             has_front: front.is_some(),
             #[cfg(target_os = "linux")]
             front: match front {
@@ -514,8 +514,9 @@ impl Shared {
             pairing::PAIR_AUTHORITY => self.pair(quic, user, send).await,
             pairing::JOIN_AUTHORITY => self.join(user, headers, send, recv).await,
             lan::LISTEN_AUTHORITY => {
-                let Some(listening) = self.gateways.listen(user, headers) else {
-                    return send.answer(StatusCode::BAD_REQUEST).await;
+                let listening = match self.gateways.listen(user, headers) {
+                    Ok(listening) => listening,
+                    Err(status) => return send.answer(status).await,
                 };
                 send.send_head(StatusCode::OK, &accepted_headers()).await?;
                 listening.run(send, recv).await
@@ -589,8 +590,9 @@ impl Shared {
         let reserved = target.map(Target::to_string);
         let sockets = match target {
             Some(_) if reserved.as_deref() == Some(lan::CALL_AUTHORITY) => {
-                let Some((registered, peer)) = self.gateways.call_packets(user, headers) else {
-                    return send.answer(StatusCode::BAD_GATEWAY).await;
+                let (registered, peer) = match self.gateways.call_packets(user, headers) {
+                    Ok(called) => called,
+                    Err(status) => return send.answer(status).await,
                 };
                 call = Some(registered);
                 Ok(Sockets::Peer(peer))
@@ -804,8 +806,9 @@ impl Shared {
                 result.and_then(|()| send.end())
             }
             lan::LISTEN_AUTHORITY => {
-                let Some(listening) = self.gateways.listen(user, headers) else {
-                    return refuse(StatusCode::BAD_REQUEST);
+                let listening = match self.gateways.listen(user, headers) {
+                    Ok(listening) => listening,
+                    Err(status) => return refuse(status),
                 };
                 let answer = plain::response(StatusCode::OK, accepted_headers());
                 send = ToFront(respond.send_response(answer, false)?);
