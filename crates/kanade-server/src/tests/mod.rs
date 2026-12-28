@@ -1,6 +1,7 @@
 //! Client and server over real sockets, with quinn in Chromium's place.
 
 mod common;
+mod lan;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -82,12 +83,13 @@ async fn credentials_without_the_current_version_cannot_open_a_tunnel() {
 async fn listen(kind: Kind, client: &Arc<Client<H3>>) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let flows = Arc::new(Flows::new(Arc::clone(client)));
+    let flows = Arc::new(Flows::new(Arc::clone(client), None));
     tokio::spawn(inbound::serve(
         listener,
         kind,
         Arc::clone(client),
         Some(flows),
+        None,
     ));
     address
 }
@@ -303,7 +305,7 @@ fn forward_udp(target: SocketAddr, client: &Arc<Client<H3>>) -> SocketAddr {
     let listener = Listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let address = listener.local_addr().unwrap();
     let target = target.to_string().parse().unwrap();
-    let flows = Arc::new(Flows::new(Arc::clone(client)));
+    let flows = Arc::new(Flows::new(Arc::clone(client), None));
     tokio::spawn(inbound_udp::forward(listener, target, flows));
     address
 }

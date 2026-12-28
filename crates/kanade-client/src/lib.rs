@@ -9,12 +9,14 @@
 //! - [`cronet`]: HTTP/3 as Chromium speaks it;
 //! - [`tunnel`]: CONNECT with padding, over any [`transport`];
 //! - [`relay`] and [`recovery`]: the `b2on+recovery` loss strategy;
-//! - [`inbound`] and [`inbound_udp`]: what listens on this machine.
+//! - [`inbound`] and [`inbound_udp`]: what listens on this machine;
+//! - [`lan`]: private networks behind other clients. Experimental.
 
 pub mod config;
 pub mod cronet;
 pub mod inbound;
 pub mod inbound_udp;
+pub mod lan;
 pub mod link;
 pub mod recovery;
 pub mod relay;
@@ -22,6 +24,7 @@ pub mod transport;
 pub mod tunnel;
 mod udp;
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -33,6 +36,8 @@ use tokio::task::JoinSet;
 use config::{Config, Loss};
 use cronet::{Engine, Library};
 use inbound_udp::{Flows, Listener};
+use lan::gateway::Gateway;
+use lan::visitor::Visitor;
 use relay::Relay;
 use tunnel::Client;
 
@@ -47,19 +52,35 @@ pub async fn run(config: Config) -> Result<()> {
         listeners.push((
             listen(inbound.listen).await?,
             inbound::Kind::Socks5(inbound.login()),
+            &inbound.via,
         ));
     }
     for forward in &config.forward {
         listeners.push((
             listen(forward.listen).await?,
             inbound::Kind::Forward(forward.target()?),
+            &forward.via,
         ));
     }
     let mut sockets = Vec::new();
     for forward in &config.forward_udp {
         let socket = Listener::bind(forward.listen)
             .with_context(|| format!("cannot listen on {}", forward.listen))?;
-        sockets.push((socket, forward.target()?));
+        sockets.push((socket, forward.target()?, &forward.via));
+    }
+    let mut visitors = HashMap::new();
+    let mut gateway = None;
+    if let Some(device) = &config.device {
+        let device = lan::Device::load(&device.key)?;
+        tracing::info!("this device is {}", device.public());
+        for network in &config.network {
+            let visitor = Visitor::new(&device, &network.name, network.key()?)?;
+            visitors.insert(network.name.as_str(), Arc::new(visitor));
+        }
+        if let Some(config) = &config.gateway {
+            let new = Gateway::new(&device, &config.name, config.guests()?)?;
+            gateway = Some(Arc::new(new));
+        }
     }
 
     let library = Library::open(&config.cronet.library)?;
@@ -98,21 +119,37 @@ pub async fn run(config: Config) -> Result<()> {
         library.version(),
         config.transport.loss
     );
-    let flows = Arc::new(Flows::new(Arc::clone(&client)));
-    let over_socks5 = library.has_datagrams().then_some(&flows);
-    for (listener, kind) in listeners {
-        tracing::info!("{} on {}", kind, listener.local_addr()?);
-        let (client, flows) = (Arc::clone(&client), over_socks5.cloned());
-        tasks.spawn(inbound::serve(listener, kind, client, flows));
+    // One for each network, and one for what the server reaches.
+    let flows = |via: &Option<Arc<Visitor>>| Flows::new(Arc::clone(&client), via.clone());
+    let visitor = |name: &Option<String>| Some(Arc::clone(&visitors[name.as_deref()?]));
+    let mut all_flows = HashMap::new();
+    let mut flows = |name| {
+        let new = || Arc::new(flows(&visitor(name)));
+        Arc::clone(all_flows.entry(name).or_insert_with(new))
+    };
+    for (listener, kind, via) in listeners {
+        tracing::info!("{kind} on {}{}", listener.local_addr()?, behind(via));
+        let flows = library.has_datagrams().then(|| flows(via));
+        let client = Arc::clone(&client);
+        tasks.spawn(inbound::serve(listener, kind, client, flows, visitor(via)));
     }
-    for (socket, target) in sockets {
-        tracing::info!("UDP forward to {target} on {}", socket.local_addr()?);
-        tasks.spawn(inbound_udp::forward(socket, target, Arc::clone(&flows)));
+    for (socket, target, via) in sockets {
+        let address = socket.local_addr()?;
+        tracing::info!("UDP forward to {target} on {address}{}", behind(via));
+        tasks.spawn(inbound_udp::forward(socket, target, flows(via)));
+    }
+    if let Some(gateway) = gateway {
+        tasks.spawn(gateway.serve(Arc::clone(&client)));
     }
     while let Some(ended) = tasks.join_next().await {
         ended?;
     }
     Ok(())
+}
+
+fn behind(network: &Option<String>) -> String {
+    let network = network.as_ref();
+    network.map_or_else(String::new, |name| format!(", behind gateway {name}"))
 }
 
 async fn listen(address: SocketAddr) -> Result<TcpListener> {

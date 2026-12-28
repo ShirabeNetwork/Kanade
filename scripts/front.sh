@@ -305,6 +305,58 @@ EOF
     echo "$loss: ok"
 done
 
+# Into a network that the server cannot reach, which is the one of this script,
+# through another client. The packets cross the lossy link four times.
+python3 target.py >lan-target.log 2>&1 &
+python3 "$udp" serve 9000 >lan-udp.log 2>&1 &
+home=$("$programs/kanade-client" --device-key home.key)
+laptop=$("$programs/kanade-client" --device-key laptop.key)
+[ "$home" = "$("$programs/kanade-client" --device-key home.key)" ] || fail "device key changed"
+sed '/^socks5\|^forward/d' client.toml >both.toml
+cat both.toml - >home.toml <<EOF
+device = { key = "home.key" }
+[gateway]
+name = "home"
+[[gateway.visitor]]
+name = "laptop"
+key = "$laptop"
+allow = ["tcp://127.0.0.1:8081", "udp://127.0.0.1:9000"]
+EOF
+cat both.toml - >laptop.toml <<EOF
+device = { key = "laptop.key" }
+network = [{ name = "home", key = "$home" }]
+socks5 = [{ listen = "127.0.0.1:1080", via = "home" }]
+forward = [
+    { listen = "127.0.0.1:1081", target = "127.0.0.1:8081", via = "home" },
+    { listen = "127.0.0.1:1082", target = "127.0.0.1:22", via = "home" },
+]
+EOF
+"$programs/kanade-client" --config home.toml >home.log 2>&1 &
+gateway=$!
+"$programs/kanade-client" --config laptop.toml >laptop.log 2>&1 &
+client=$!
+for _ in $(seq 100); do
+    grep -q 'is listening' home.log && break
+    sleep 0.1
+done
+grep -q 'is listening' home.log || fail "the gateway does not listen"
+fetch --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:1081/ | cmp - data ||
+    fail "download through the gateway"
+for round in 1 2; do
+    got=$(fetch --data-binary @data -w "%{stderr}gateway upload $round: %{speed_upload} bytes/s\\n" \
+        http://127.0.0.1:1081/)
+    [ "$got" = "$want" ] || fail "upload $round through the gateway"
+done
+python3 "$udp" 1080 9000 "${UDP_SHARE_GATEWAY:-0.80}" || fail "UDP through the gateway"
+if curl -s --max-time 10 http://127.0.0.1:1082/ >/dev/null; then fail "no rule allows this"; fi
+grep -q 'does not allow this' laptop.log || fail "expected the gateway's refusal"
+# Nothing but the server's own messages for longer than most NATs remember.
+sleep 40
+fetch http://127.0.0.1:1081/health | grep -q ready || fail "the gateway after a pause"
+kill "$client" "$gateway"
+wait "$client" "$gateway" || true
+echo "gateway: ok"
+
 # Restart only the backend with the example's unprivileged recovery setting.
 # A recovery client must still transfer the entire file over the main tunnel.
 kill "$backend"

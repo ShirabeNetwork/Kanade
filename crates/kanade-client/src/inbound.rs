@@ -12,8 +12,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
 use crate::inbound_udp::{self, Flows};
+use crate::lan::visitor::{Visit, Visitor};
 use crate::transport::Transport;
-use crate::tunnel::{Client, Refused};
+use crate::tunnel::{Client, Refused, Tunnel};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -40,12 +41,14 @@ impl fmt::Debug for Kind {
     }
 }
 
-/// Accept connections for ever. SOCKS5 has UDP only with `flows`.
+/// Accept connections for ever. SOCKS5 has UDP only with `flows`. With `via`,
+/// the targets are in the network of its gateway.
 pub async fn serve<T: Transport>(
     listener: TcpListener,
     kind: Kind,
     client: Arc<Client<T>>,
     flows: Option<Arc<Flows<T>>>,
+    via: Option<Arc<Visitor>>,
 ) {
     let kind = Arc::new(kind);
     loop {
@@ -59,8 +62,10 @@ pub async fn serve<T: Transport>(
             }
         };
         let (kind, client, flows) = (Arc::clone(&kind), Arc::clone(&client), flows.clone());
+        let via = via.clone();
         tokio::spawn(async move {
-            if let Err(e) = connection(tcp, &kind, &client, flows.as_deref()).await {
+            let (flows, via) = (flows.as_deref(), via.as_deref());
+            if let Err(e) = connection(tcp, &kind, &client, flows, via).await {
                 tracing::debug!("{peer}: {e:#}");
             }
         });
@@ -72,6 +77,7 @@ async fn connection<T: Transport>(
     kind: &Kind,
     client: &Client<T>,
     flows: Option<&Flows<T>>,
+    via: Option<&Visitor>,
 ) -> Result<()> {
     tcp.set_nodelay(true)?;
     let (target, early) = match kind {
@@ -93,7 +99,10 @@ async fn connection<T: Transport>(
             }
         }
     };
-    let opened = client.open(&target).await;
+    let opened = match via {
+        Some(visitor) => visitor.open(client, &target).await.map(Opened::Visit),
+        None => client.open(&target).await.map(Opened::Tunnel),
+    };
     if let Err(e) = &opened {
         tracing::warn!("{target}: {e:#}");
     }
@@ -108,10 +117,16 @@ async fn connection<T: Transport>(
         tcp.write_all(&reply.message()).await?;
     }
     match opened {
-        Ok(tunnel) => tunnel.run(tcp, early).await,
+        Ok(Opened::Tunnel(tunnel)) => tunnel.run(tcp, early).await,
+        Ok(Opened::Visit(visit)) => visit.run(tcp, early).await,
         // Reported above.
         Err(_) => Ok(()),
     }
+}
+
+enum Opened<S> {
+    Tunnel(Tunnel<S>),
+    Visit(Visit),
 }
 
 /// What a SOCKS5 client asks for.

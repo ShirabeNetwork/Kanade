@@ -9,9 +9,8 @@ use kanade_link::random;
 use kanade_proto::padding::{Padder, Unpadder, Writer};
 use kanade_proto::target::{Host, Target};
 use socket2::SockRef;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::net::tcp::{ReadHalf, WriteHalf};
 use tokio::time::timeout;
 
 use crate::http3::{RecvStream, SendStream};
@@ -87,24 +86,36 @@ pub async fn run(
 ) -> Result<()> {
     let mut tcp = tcp;
     let (mut from_target, mut to_target) = tcp.split();
-    let result = tokio::try_join!(
-        upload(recv, &mut to_target, padded.then(Unpadder::default)),
-        download(
-            &mut from_target,
-            send,
-            padded.then(|| Padder::new(Writer::Server))
-        ),
-    );
+    let result = copy(send, recv, &mut from_target, &mut to_target, padded).await;
     if result.is_err() {
         // A plain close would tell the target that it has heard everything.
         let _ = SockRef::from(&tcp).set_linger(Some(Duration::ZERO));
     }
-    result.map(|_| ())
+    result
+}
+
+/// The same for whatever takes the place of the TCP connection.
+pub async fn copy(
+    send: &mut impl Sink,
+    recv: &mut impl Source,
+    from_target: &mut (impl AsyncRead + Send + Unpin),
+    to_target: &mut (impl AsyncWrite + Send + Unpin),
+    padded: bool,
+) -> Result<()> {
+    tokio::try_join!(
+        upload(recv, to_target, padded.then(Unpadder::default)),
+        download(
+            from_target,
+            send,
+            padded.then(|| Padder::new(Writer::Server))
+        ),
+    )?;
+    Ok(())
 }
 
 async fn upload(
     recv: &mut impl Source,
-    target: &mut WriteHalf<'_>,
+    target: &mut (impl AsyncWrite + Send + Unpin),
     mut unpadder: Option<Unpadder>,
 ) -> Result<()> {
     while let Some(data) = recv.next().await? {
@@ -127,7 +138,7 @@ async fn upload(
 }
 
 async fn download(
-    target: &mut ReadHalf<'_>,
+    target: &mut (impl AsyncRead + Send + Unpin),
     send: &mut impl Sink,
     mut padder: Option<Padder>,
 ) -> Result<()> {
