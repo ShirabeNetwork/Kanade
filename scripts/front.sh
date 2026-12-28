@@ -264,6 +264,14 @@ grep -q 'status 403' invalid.log || fail "expected HTTP/3 CONNECT denial"
 echo "unauthorized HTTP/3 CONNECT: denied"
 kill "$invalid"
 wait "$invalid" || true
+# A client inside of a program asks the server before it says that it runs.
+embedded() {
+    KANADE_SERVER=$name KANADE_IP=$address KANADE_CA=ca.pem KANADE_LIBCRONET=$library \
+        KANADE_USERNAME=alice KANADE_PASSWORD=$1 "$programs/examples/embed" </dev/null
+}
+embedded "$password" >embedded.log 2>&1 && grep -qx stopped embedded.log || fail "an embedded client"
+if embedded wrong >embedded.log 2>&1; then fail "an embedded client with a wrong password"; fi
+grep password embedded.log || fail "an embedded client does not say what is wrong"
 for loss in b2on b2on+recovery; do
     cat >client.toml <<EOF
 min_version = "0.3.0"

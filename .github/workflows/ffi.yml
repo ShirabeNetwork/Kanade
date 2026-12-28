@@ -141,8 +141,49 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  # What runs these is below; there is no runner that is a phone.
+  phone:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: android-arm64, runner: ubuntu-24.04 }
+          - { target: android-arm, runner: ubuntu-24.04 }
+          - { target: android-x64, runner: ubuntu-24.04 }
+          - { target: ios-arm64, runner: macos-26 }
+          - { target: ios-arm64-simulator, runner: macos-26 }
+          - { target: ios-x64-simulator, runner: macos-26 }
+    name: library ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ffi-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+      - run: scripts/library.sh ${{ matrix.target }}
+      - run: scripts/exports.sh dist/libkanade-*-${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libkanade-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+      - if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: jni-${{ matrix.target }}
+          path: build/jni
+          if-no-files-found: error
+          retention-days: 3
+
   packages:
-    needs: desktop
+    needs: [desktop, phone]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
@@ -253,3 +294,111 @@ jobs:
           env -u ANDROID_HOME gradle -p ffi/kotlin/example --no-daemon "-PkanadeVersion=$VERSION" "-PkanadeMaven=$HERE/maven" :jvm:installDist
           jars=ffi/kotlin/example/jvm/build/install/example/lib/*
           "$PYTHON" scripts/ffi.py "java -cp '$jars' MainKt" "java -Xcheck:jni -cp '$jars' MainKt errors"
+
+  # In an emulator. Its Android translates ARM programs, so it runs all three.
+  use-android:
+    needs: packages
+    name: use android
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.packages.outputs.version }}
+      IMAGE: system-images;android-30;google_apis;x86_64
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: packages
+      - uses: actions/download-artifact@v4
+        with:
+          name: peer-linux-x64
+          path: peer
+      - name: emulator
+        run: |
+          sdk=$ANDROID_HOME/cmdline-tools/latest/bin
+          yes | "$sdk/sdkmanager" --install emulator platform-tools "$IMAGE" >/dev/null || true
+          echo no | "$sdk/avdmanager" create avd -n phone -k "$IMAGE" >/dev/null
+          sudo chmod 666 /dev/kvm
+          nohup "$ANDROID_HOME/emulator/emulator" -avd phone -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect >emulator.log 2>&1 &
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+      - name: app
+        run: |
+          mkdir maven
+          unzip -q packages/kanade-maven-*.zip -d maven
+          gradle -p ffi/kotlin/example --no-daemon "-PkanadeVersion=$VERSION" "-PkanadeMaven=$PWD/maven" \
+              :android:assembleDebug :android:assembleDebugAndroidTest
+          unzip -l ffi/kotlin/example/android/build/outputs/apk/debug/*.apk | grep -E 'lib/|assets/'
+          # Pages of 16 kB need this too.
+          "$(ls -d "$ANDROID_HOME"/build-tools/3[5-9]* | tail -1)/zipalign" -c -P 16 4 ffi/kotlin/example/android/build/outputs/apk/debug/*.apk
+      - name: run it
+        run: |
+          adb=$ANDROID_HOME/platform-tools/adb
+          timeout 300 "$adb" wait-for-device
+          timeout 300 "$adb" shell 'while [ -z "$(getprop sys.boot_completed)" ]; do sleep 1; done'
+          chmod +x peer/*
+          apk=ffi/kotlin/example/android/build/outputs/apk
+          KANADE_TEST_PEER=$(ls -d "$PWD"/peer/*) python3 scripts/ffi.py --host 10.0.2.2 \
+              "scripts/android.sh $apk/debug/android-debug.apk $apk/androidTest/debug/android-debug-androidTest.apk x86_64 arm64-v8a armeabi-v7a"
+
+  # The Swift package, on a Mac and in the simulator of an iPhone.
+  apple:
+    needs: [desktop, phone]
+    name: xcframework
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      KANADE_XCFRAMEWORKS: build/apple
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: libkanade-*os-*
+          merge-multiple: true
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: peer-macos-arm64
+          path: peer
+      - run: |
+          for archive in dist/*.tar.gz; do tar xzf "$archive" -C dist; done
+          version=$(sed -n '/^\[workspace.package\]/,/^$/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          name=dist/libkanade-$version
+          mkdir -p build/apple
+          python3 scripts/xcframework.py CKanade io.github.shirabenetwork.kanade "$version" "$name-ios-arm64/include" build/apple \
+              --macos "$name"-macos-{arm64,x64}/lib/libkanade.dylib \
+              --ios "$name-ios-arm64/lib/libkanade.dylib" \
+              --simulator "$name"-ios-{arm64,x64}-simulator/lib/libkanade.dylib
+          plutil -p build/apple/CKanade.xcframework/Info.plist
+          # The other one, as the package names it.
+          url=$(grep -oE 'https://[^"]*/Cronet\.xcframework\.zip' Package.swift)
+          curl -sSfL "$url" -o build/Cronet.xcframework.zip
+          shasum -a 256 build/Cronet.xcframework.zip build/apple/CKanade.xcframework.zip
+          grep -A1 -F "$url" Package.swift | grep -F "$(shasum -a 256 build/Cronet.xcframework.zip | cut -d' ' -f1)"
+          unzip -q build/Cronet.xcframework.zip -d build/apple
+      - name: Mac
+        run: |
+          chmod +x peer/*
+          echo "KANADE_TEST_PEER=$(ls -d "$PWD"/peer/*)" >> "$GITHUB_ENV"
+          export KANADE_TEST_PEER=$(ls -d "$PWD"/peer/*)
+          swift build -Xcc -Werror --build-tests
+          swift test list --skip-build | tee tests
+          [ "$(wc -l <tests)" -eq 3 ]
+          python3 scripts/ffi.py .build/debug/kanade-example "swift test --skip-build"
+      - name: iPhone
+        run: |
+          # For a real one it only has to compile.
+          xcodebuild build -scheme Kanade -destination generic/platform=iOS -derivedDataPath build/device CODE_SIGNING_ALLOWED=NO -quiet
+          python3 scripts/ffi.py "scripts/ios.sh ."
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xcframework
+          path: build/apple/CKanade.xcframework.zip
+          if-no-files-found: error
+          retention-days: 14

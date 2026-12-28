@@ -168,7 +168,7 @@ static void refusals(void) {
 
     /* Nobody is at this port. */
     same = configured(getenv("KANADE_PASSWORD"));
-    EXPECT(!kanade_config_set_server(same, getenv("KANADE_SERVER"), 9, "a", "b"));
+    EXPECT(!kanade_config_set_server(same, getenv("KANADE_SERVER"), 47999, "a", "b"));
     EXPECT(!kanade_config_set_server_ip(same, "127.0.0.1"));
     EXPECT(!kanade_config_set_libcronet(same, getenv("KANADE_LIBCRONET")));
     EXPECT(!kanade_config_add_socks5(same, "127.0.0.1", 0, NULL, NULL));

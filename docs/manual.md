@@ -64,13 +64,15 @@ The [releases](https://github.com/ShirabeNetwork/Kanade/releases) have archives 
 
 The client needs [libcronet](#3-libcronet) in addition. On macOS the files have only an ad hoc signature, so the system refuses them if a browser downloaded them. This allows them: `xattr -d com.apple.quarantine kanade-client libcronet.dylib`.
 
+The client is also a library for programs and apps, on Android and iOS too. That is experimental; [its own documentation](../ffi/README.md) describes the C API and the packages for Go, C#, Kotlin, Java, Swift and Objective-C.
+
 `cargo build --release` builds both programs, for other systems too. It takes Rust 1.88, a C compiler and CMake.
 
 ## 2. Running the server
 
 **Breaking upgrade.** Check all clients before changing a server. The standalone 0.3.0 programs work together. For Shirabe, wait for a build that explicitly supports the 0.3.0 wire format. Upgrade both endpoints and regenerate share links. Only the [Linux Envoy deployment](#envoy-in-front-of-the-server) is supported. Remove `[fallback]` entirely, including any empty table. Stage both Envoy configurations, the private HTTP/2 socket and the loopback HTTP/3 endpoint together. Use a separate public port for staging if clients cannot move at once.
 
-Both TOML files require the top-level string `min_version = "0.3.0"` before the first table. Specify a stable SemVer triple without leading zeroes, prerelease suffix or build metadata. The minimum cannot predate the compatibility floor (0.3.0) or exceed the installed version. A version declaration alone cannot enable an obsolete topology.
+Both TOML files require the top-level string `min_version = "0.3.0"` before the first table. Specify a stable SemVer triple without leading zeroes, prerelease suffix or build metadata. The minimum cannot predate the compatibility floor (0.3.0) or exceed the installed version; a beta counts as the version that it is a beta of. A version declaration alone cannot enable an obsolete topology.
 
 ```sh
 kanade-server --config server.toml   # run
@@ -80,7 +82,7 @@ kanade-server --config server.toml --link proxy.example.org   # print links for 
 
 | Key | Default | Meaning |
 |---|---|---|
-| `min_version` | required | `"0.3.0"` (compatibility floor) or `"0.3.1"` for this release. |
+| `min_version` | required | `"0.3.0"` (compatibility floor), `"0.3.1"`, or `"0.4.0"` for this release. |
 | `listen` | required | Loopback UDP address with a fixed, nonzero port distinct from `front.port`. |
 | `front.port` | required | Public UDP port of the HTTP/3 Envoy service. |
 | `front.socket` | required | Absolute path for the private HTTP/2 Unix socket. See [service permissions](../skills/kanade/references/dual-envoy.md). |
@@ -173,11 +175,11 @@ Envoy terminates public TLS and QUIC. The website is served through Envoy on all
 
 The client needs a shared library with Cronet's C API **and** two extensions of the naiveproxy forks: the request headers `-connect-authority` and `-force-quic`. A libcronet from the Chromium project itself does not have them. UDP needs a third, the datagram functions that Kanade-Cronet adds with [a patch](https://github.com/ShirabeNetwork/Kanade-Cronet/tree/main/patches) since release `v154.0.8037.49-2`; with other libraries the client works without UDP.
 
-[ShirabeNetwork/Kanade-Cronet](https://github.com/ShirabeNetwork/Kanade-Cronet/releases) has builds for Linux and macOS (x64 and arm64) and Windows (x64), made from public source by that repository's workflow. Unpack the archive for your system and set `cronet.library` to the library in it, or put the library next to `client.toml`. `scripts/libcronet.py` does the download and compares the digest.
+[ShirabeNetwork/Kanade-Cronet](https://github.com/ShirabeNetwork/Kanade-Cronet/releases) has builds for Linux and macOS (x64 and arm64) and Windows (x64), and experimental ones for Android and iOS, made from public source by that repository's workflow. Unpack the archive for your system and set `cronet.library` to the library in it, or put the library next to `client.toml`. `scripts/libcronet.py` does the download and compares the digest.
 
 For another system, build it from a `cronet-go` branch of [SagerNet/naiveproxy](https://github.com/SagerNet/naiveproxy), as Kanade-Cronet does.
 
-The cross-platform client tests run libcronet `v154.0.8037.49-2` against a Rust test peer on loopback. The Linux front tests use the production backend and two Envoy services.
+The cross-platform client tests run libcronet `v154.0.8037.49-3` against a Rust test peer on loopback. The Linux front tests use the production backend and two Envoy services.
 
 **A limitation.** When a target ends its half of a TCP connection first and the application then sends its last data and closes, that data can be cut off, and the target sees a reset. Chromium's code resets a stream when both ends are done, even if data is still on its way. The other order, in which the application ends first, is not affected.
 
@@ -191,7 +193,7 @@ kanade-client --config client.toml
 
 | Key | Default | Meaning |
 |---|---|---|
-| `min_version` | required | `"0.3.0"` (compatibility floor) or `"0.3.1"`, including when using `--from-uri`. |
+| `min_version` | required | `"0.3.0"` (compatibility floor), `"0.3.1"` or `"0.4.0"`, including when using `--from-uri`. |
 | `server.name` | required | Domain name to connect to. It must be in the server's certificate unless `server.sni` is set. With `server.sni`, an IP address will do. |
 | `server.port` | `443` | |
 | `server.ip` | resolve the name | Address to connect to. |
@@ -910,12 +912,14 @@ Envoy and the server together took about twice the processor time of the server 
 |---|---|---|
 | `kanade-proto` | Padding, credentials, targets, links, SOCKS5, UDP datagrams, pairing, recovery | none: no sockets, clock, threads or random generator; time and randomness are arguments |
 | `kanade-link` | A recovery engine behind a lock, with a clock and a wake-up | clock only |
-| `kanade-client` | Cronet binding, relay, supervisor, listeners | all |
+| `kanade-client` | Cronet binding, relay, supervisor, listeners, private networks; the program, and `start` for other programs | all |
 | `kanade-server` | Linux backend behind Envoy | Private HTTP/2 Unix socket, loopback HTTP/3 and target connections |
+
+[`ffi/`](../ffi) has the C API (the crate `kanade-ffi`) and everything around it for other languages.
 
 The production backend observes the public IPv4 packets for optional recovery in `crates/kanade-server/src/front.rs`. The client uses a loopback UDP relay (`crates/kanade-client/src/relay.rs`) for this job. TLS runs from Chromium to the HTTP/3 Envoy service. The relay handles only encrypted packets.
 
-`cargo test --workspace` covers the protocol and local sockets. `scripts/loopback.py` uses the test binary built by CI and real libcronet. The direct test peer binds only loopback and is excluded from distribution. `scripts/policy.py` checks the actual CLI and rejects stale configurations. `scripts/front.sh` exercises both Envoy services, website content on HTTP/1.1, HTTP/2 and HTTP/3, TCP and UDP tunnels, packet repair and independent restarts. Its fourth argument is an absolute Python path with `aioquic` and `h2` installed as in CI.
+`cargo test --workspace` covers the protocol and local sockets. `scripts/loopback.py` uses the test binary built by CI and real libcronet. The direct test peer binds only loopback and is excluded from distribution. `scripts/ffi.py` does the same for programs that use the library. `scripts/policy.py` checks the actual CLI and rejects stale configurations. `scripts/front.sh` exercises both Envoy services, website content on HTTP/1.1, HTTP/2 and HTTP/3, TCP and UDP tunnels, packet repair and independent restarts. Its fourth argument is an absolute Python path with `aioquic` and `h2` installed as in CI.
 
 ## 9. Inspiration and licences
 

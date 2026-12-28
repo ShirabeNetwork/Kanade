@@ -1,5 +1,6 @@
 # Packs the programs and runs them on the systems they are for. A tag
-# publishes the archives; otherwise they only stay with the workflow run.
+# publishes the archives and what ffi.yml makes; otherwise they only stay with
+# the workflow run. A version such as 0.4.0-beta becomes a pre-release.
 name: release
 
 on:
@@ -81,13 +82,20 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  library:
+    # On a branch it runs by itself.
+    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/ffi.yml
+
   sums:
-    needs: pack
+    needs: [pack, library]
+    if: ${{ !cancelled() && needs.pack.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.library.result) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: "{linux-*,macos-*,windows-*,libkanade-*,packages,xcframework}"
           path: dist
           merge-multiple: true
       - run: |
@@ -100,7 +108,7 @@ jobs:
           retention-days: 14
 
   publish:
-    needs: sums
+    needs: [library, sums]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -118,10 +126,17 @@ jobs:
           path: dist
       # The version in the names of the archives is that of the programs.
       - run: ls dist/kanade-client-"${GITHUB_REF_NAME#v}"-linux-x64.tar.gz
+      # The Swift package names its library by the release and the checksum.
+      - run: |
+          grep -A1 -F "/$GITHUB_REF_NAME/CKanade.xcframework.zip" Package.swift |
+              grep -F "$(sha256sum dist/CKanade.xcframework.zip | cut -d' ' -f1)"
       - uses: actions/attest-build-provenance@v2
         with:
           subject-path: dist/*
-      - run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "kanade ${GITHUB_REF_NAME#v}" --notes-file .github/release-notes.md
+      - run: |
+          before=()
+          [[ $GITHUB_REF_NAME != *-* ]] || before=(--prerelease)
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag "${before[@]}" --title "kanade ${GITHUB_REF_NAME#v}" --notes-file .github/release-notes.md
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

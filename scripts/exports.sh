@@ -15,7 +15,9 @@ case $(basename "$sdk") in
     *-windows-*)
         objdump -p "$sdk/lib/kanade.dll" >"$work/all"
         # The names of the functions come after the table of their addresses.
-        sed -n '/\[Ordinal\/Name Pointer\] Table/,/^$/p' "$work/all" | grep -oE '\S+$' | grep -v Table | sort >"$work/there"
+        # A part of AWS-LC exports itself on Windows, under names of its own.
+        sed -n '/\[Ordinal\/Name Pointer\] Table/,/^$/p' "$work/all" |
+            awk '/^[[:space:]]*\[ *[0-9]+\]/ { print $NF }' | grep -v '^aws_lc_' | sort >"$work/there"
         grep 'DLL Name' "$work/all"
         ;;
     *-macos-* | *-ios-*)
