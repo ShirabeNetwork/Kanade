@@ -17,4 +17,4 @@ xcodebuild test -scheme Kanade-Package -destination "id=$phone" -derivedDataPath
     CODE_SIGNING_ALLOWED=NO 2>&1 </dev/null | tee xcodebuild.log | grep -E 'Test Case|error|Executed|\*\*|warning: ' || true
 grep -q '\*\* TEST SUCCEEDED \*\*' xcodebuild.log
 # Not skipped.
-grep -qE 'Executed 3 tests, with 0 failures' xcodebuild.log
+grep -qE 'Executed 4 tests, with 0 failures' xcodebuild.log
