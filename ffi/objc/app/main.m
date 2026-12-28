@@ -96,6 +96,8 @@ static double footprint(void) {
     configuration.server = server;
     configuration.loss = @(loss);
     configuration.socks5 = @[ [KNDSocks5 new] ];
+    NSURL *website = [NSURL URLWithString:_settings[@"KANADE_TEST_URL"]];
+    configuration.forward = @[ [[KNDForward alloc] initWithPort:0 target:[NSString stringWithFormat:@"%@:%@", website.host, website.port]] ];
     configuration.forwardUDP = @[ [[KNDForward alloc] initWithPort:0 target:_settings[@"KANADE_TEST_UDP"]] ];
     return configuration;
 }
@@ -110,13 +112,11 @@ static NSString *digest(NSData *data) {
     return text;
 }
 
-/// What comes back, through the proxy. With a body it is a POST.
+/// What comes back from the forwarded port. With a body it is a POST.
 - (NSData *)request:(NSData *)body port:(uint16_t)port {
-    NSURLSessionConfiguration *configuration = NSURLSessionConfiguration.ephemeralSessionConfiguration;
-    configuration.connectionProxyDictionary = @{@"SOCKSEnable" : @1, @"SOCKSProxy" : @"127.0.0.1", @"SOCKSPort" : @(port)};
-    configuration.timeoutIntervalForRequest = 30;
-    NSURLSession *session = [NSURLSession sessionWithConfiguration:configuration];
-    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:_settings[@"KANADE_TEST_URL"]]];
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:NSURLSessionConfiguration.ephemeralSessionConfiguration];
+    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%d/", port]];
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:30];
     if (body) {
         request.HTTPMethod = @"POST";
         request.HTTPBody = body;
@@ -133,6 +133,45 @@ static NSString *digest(NSData *data) {
     dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
     [session finishTasksAndInvalidate];
     return answer;
+}
+
+static BOOL receive(int s, void *buffer, size_t size) {
+    for (size_t got = 0; got < size;) {
+        ssize_t n = recv(s, (char *)buffer + got, size - got, 0);
+        if (n <= 0) {
+            return NO;
+        }
+        got += (size_t)n;
+    }
+    return YES;
+}
+
+/// A download through the SOCKS5 proxy. NSURLSession is no test of that: it
+/// does not take a proxy to 127.0.0.1.
+static NSData *overSocks(uint16_t port, NSURL *website) {
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in address = {.sin_len = sizeof address, .sin_family = AF_INET, .sin_port = htons(port)};
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    struct timeval limit = {.tv_sec = 30};
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit);
+    NSData *host = [website.host dataUsingEncoding:NSASCIIStringEncoding];
+    uint16_t target = htons(website.port.unsignedShortValue);
+    NSMutableData *hello = [NSMutableData dataWithBytes:(uint8_t[]){5, 1, 0, 5, 1, 0, 3, (uint8_t)host.length} length:8];
+    [hello appendData:host];
+    [hello appendBytes:&target length:sizeof target];
+    [hello appendData:[@"GET / HTTP/1.0\r\n\r\n" dataUsingEncoding:NSASCIIStringEncoding]];
+    uint8_t answer[12];
+    NSMutableData *all = [NSMutableData new];
+    if (!connect(s, (struct sockaddr *)&address, sizeof address) && send(s, hello.bytes, hello.length, 0) == (ssize_t)hello.length &&
+        receive(s, answer, sizeof answer) && !memcmp(answer, (uint8_t[]){5, 0, 5, 0, 0, 1}, 6)) {
+        char buffer[65536];
+        for (ssize_t n; (n = recv(s, buffer, sizeof buffer, 0)) > 0;) {
+            [all appendBytes:buffer length:(size_t)n];
+        }
+    }
+    close(s);
+    NSRange end = [all rangeOfData:[NSData dataWithBytes:"\r\n\r\n" length:4] options:0 range:NSMakeRange(0, all.length)];
+    return end.location == NSNotFound ? nil : [all subdataWithRange:NSMakeRange(NSMaxRange(end), all.length - NSMaxRange(end))];
 }
 
 /// How many of 40 packets come back.
@@ -157,7 +196,9 @@ static int echoes(uint16_t port) {
 }
 
 - (void)use:(KNDClient *)client {
-    uint16_t port = [client socks5PortAtIndex:0];
+    NSURL *website = [NSURL URLWithString:_settings[@"KANADE_TEST_URL"]];
+    [self expect:[digest(overSocks([client socks5PortAtIndex:0], website)) isEqual:_settings[@"KANADE_TEST_SHA256"]] what:@"SOCKS5"];
+    uint16_t port = [client forwardPortAtIndex:0];
     NSData *data = [self request:nil port:port];
     [self expect:[digest(data) isEqual:_settings[@"KANADE_TEST_SHA256"]] what:@"download"];
     NSData *answer = [self request:data port:port];
@@ -192,7 +233,7 @@ static int echoes(uint16_t port) {
     [self say:@"used, %.1f MB", footprint()];
     [_client stop];
 
-    for (int i = 0; i < 20; i++) {
+    for (int i = 0; i < 40; i++) {
         KNDClient *client = [[KNDClient alloc] initWithConfiguration:[self configurationWithPassword:password loss:(KNDLoss)(i % 2)]
                                                              timeout:10
                                                                error:&error];
@@ -203,8 +244,10 @@ static int echoes(uint16_t port) {
             [self use:client];
         }
         [client stop];
+        if (i % 10 == 9) {
+            [self say:@"started and stopped %d times, %.1f MB", i + 1, footprint()];
+        }
     }
-    [self say:@"started and stopped 20 times, %.1f MB", footprint()];
 
     KNDClient *wrong = [[KNDClient alloc] initWithConfiguration:[self configurationWithPassword:@"wrong" loss:KNDLossB2on] timeout:10 error:&error];
     [self expect:!wrong && error.code == KNDErrorRefused what:@"a wrong password"];
@@ -218,7 +261,7 @@ static int echoes(uint16_t port) {
 - (void)comeBack {
     NSError *error;
     BOOL answers = [_client checkWithTimeout:10 error:&error];
-    NSData *data = [self request:nil port:[_client socks5PortAtIndex:0]];
+    NSData *data = [self request:nil port:[_client forwardPortAtIndex:0]];
     [self say:@"back: the old client %@, its port %@", answers ? @"reaches the server" : error.localizedDescription,
               data ? @"works" : @"does not work"];
     [_client stop];

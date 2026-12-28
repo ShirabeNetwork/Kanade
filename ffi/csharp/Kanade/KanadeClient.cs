@@ -204,6 +204,9 @@ public enum KanadeLogLevel
 public sealed class KanadeClient : IDisposable
 {
     private readonly ClientHandle _client;
+    // A handle that others use all the time never gets free by itself: only
+    // the last one to use it closes it, and until then more may come.
+    private volatile bool _disposed;
 
     private KanadeClient(ClientHandle client) => _client = client;
 
@@ -230,8 +233,11 @@ public sealed class KanadeClient : IDisposable
     /// <summary>Sees whether the server answers and accepts the login now.</summary>
     /// <exception cref="KanadeException">It does not.</exception>
     /// <exception cref="ObjectDisposedException">The client has ended.</exception>
-    public unsafe void Check(TimeSpan timeout) =>
+    public unsafe void Check(TimeSpan timeout)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
         KanadeException.ThrowIfFailed(Native.kanade_check(_client, Milliseconds(timeout), out var error), error);
+    }
 
     /// <summary>The port of the SOCKS5 proxy with this index.</summary>
     public ushort Socks5Port(int index = 0) => Port(0, index);
@@ -244,6 +250,7 @@ public sealed class KanadeClient : IDisposable
 
     private ushort Port(int kind, int index)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentOutOfRangeException.ThrowIfNegative(index);
         var port = Native.kanade_port(_client, kind, (nuint)index);
         return port != 0 ? port : throw new ArgumentOutOfRangeException(nameof(index));
@@ -253,6 +260,7 @@ public sealed class KanadeClient : IDisposable
     /// closed.</summary>
     public void Dispose()
     {
+        _disposed = true;
         _client.Dispose();
         // A check on another thread may still hold it, and then ends it.
         _client.Released.Wait();

@@ -23,21 +23,16 @@ final class ClientTests: XCTestCase {
         server.ca = try URL(fileURLWithPath: get("KANADE_CA"))
         let configuration = KanadeConfiguration()
         configuration.server = server
-        configuration.socks5 = [KanadeSocks5()]
+        let website = try XCTUnwrap(URL(string: get("KANADE_TEST_URL")))
+        configuration.forward = try [KanadeForward(port: 0, target: "\(XCTUnwrap(website.host)):\(XCTUnwrap(website.port))")]
         return configuration
     }
 
-    func testDownloadsThroughTheProxyAndStartsAgain() async throws {
+    func testDownloadsAndStartsAgain() async throws {
         for _ in 0..<5 {
             let client = try KanadeClient(configuration: configuration(), timeout: 20)
-            let session = URLSessionConfiguration.ephemeral
-            session.connectionProxyDictionary = [
-                "SOCKSEnable": 1,
-                "SOCKSProxy": "127.0.0.1",
-                "SOCKSPort": Int(client.socks5Port(at: 0)),
-            ]
-            let url = try XCTUnwrap(URL(string: get("KANADE_TEST_URL")))
-            let (data, _) = try await URLSession(configuration: session).data(from: url)
+            let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(client.forwardPort(at: 0))/"))
+            let (data, _) = try await URLSession(configuration: .ephemeral).data(from: url)
             let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
             XCTAssertEqual(digest, try get("KANADE_TEST_SHA256"))
             client.stop()

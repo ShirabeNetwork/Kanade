@@ -37,7 +37,7 @@ build() {
             "$KANADE_XCFRAMEWORKS/$name.xcframework/$slice/$name.framework" "$app/Frameworks/"
         codesign --force --sign - "$app/Frameworks/$name.framework"
     done
-    xcrun -sdk "$sdk" clang "${flags[@]}" -O1 -g -Wall -Wextra -Wno-unused-parameter -Werror -fobjc-arc -fmodules \
+    xcrun -sdk "$sdk" clang "${flags[@]}" -O1 -Wall -Wextra -Wno-unused-parameter -Werror -fobjc-arc -fmodules \
         -Iffi/objc/include ffi/objc/Kanade.m ffi/objc/app/main.m -framework UIKit -framework Foundation \
         -Wl,-rpath,@executable_path/Frameworks -o "$app/KanadeTest"
     cp ffi/objc/app/Info.plist "$app/"
