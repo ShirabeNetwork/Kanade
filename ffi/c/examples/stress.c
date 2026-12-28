@@ -40,6 +40,7 @@ static int entries(const char *path) {
 }
 #if defined(__APPLE__)
 #include <mach/mach.h>
+#include <sys/socket.h>
 static int threads(void) {
     thread_act_array_t list;
     mach_msg_type_number_t count = 0;
@@ -49,26 +50,22 @@ static int threads(void) {
     return (int)count;
 }
 static int files(void) { return entries("/dev/fd"); }
-#include <sys/socket.h>
-/* Sockets that raise SIGPIPE, which ends a program that does not expect it. iOS
- * brings that about by taking the sockets of suspended apps away. */
+/* Sockets to a network that raise SIGPIPE, which ends a program that does not
+ * expect it. iOS brings that about by taking the sockets of suspended apps away.
+ * -1 if there are no sockets at all. */
 static int dangerous(void) {
-    int count = 0;
+    int all = 0, found = 0;
     for (int fd = 3; fd < 256; fd++) {
+        struct sockaddr_storage name = {0};
         int off = 1;
-        socklen_t size = sizeof off;
-        if (!getsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &off, &size) && !off) {
-            struct sockaddr_storage name = {0};
-            socklen_t length = sizeof name;
-            int type = 0;
-            size = sizeof type;
-            getsockname(fd, (struct sockaddr *)&name, &length);
-            getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size);
-            printf("socket %d, family %d, type %d can raise SIGPIPE\n", fd, name.ss_family, type);
-            count++;
+        socklen_t size = sizeof off, length = sizeof name;
+        if (!getsockname(fd, (struct sockaddr *)&name, &length) &&
+            (name.ss_family == AF_INET || name.ss_family == AF_INET6)) {
+            all++;
+            found += getsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &off, &size) || !off;
         }
     }
-    return count;
+    return all ? found : -1;
 }
 #else
 static int threads(void) { return entries("/proc/self/task"); }
