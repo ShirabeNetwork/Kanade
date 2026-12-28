@@ -14,4 +14,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "kanade"
-include(":android", ":jvm")
+include(":android")

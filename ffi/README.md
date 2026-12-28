@@ -18,7 +18,6 @@ and no VPN interface.
 | Go | the same, and the module `github.com/ShirabeNetwork/Kanade/ffi/go` | [`go`](go) |
 | C# (.NET 8 or later) | `ShirabeNetwork.Kanade.<version>.nupkg` | [`csharp`](csharp) |
 | Kotlin and Java on Android | `kanade-maven-<version>.zip`, `io.github.shirabenetwork:kanade-android` | [`kotlin`](kotlin) |
-| Kotlin and Java 11 or later on a desktop | the same, `io.github.shirabenetwork:kanade-jvm` | [`kotlin`](kotlin) |
 | Swift and Objective-C on iOS and macOS | nothing, this repository is a Swift package | [`objc`](objc) |
 | Rust | nothing, the crate `kanade-client` in this repository | [`kanade-client`](../crates/kanade-client) |
 
@@ -115,7 +114,7 @@ using var client = KanadeClient.Start(new KanadeConfig
 
 It has the libraries for Linux, macOS, Windows and Android, not for iOS.
 
-## Kotlin and Java
+## Kotlin and Java on Android
 
 Unpack `kanade-maven-<version>.zip` and use it as a repository:
 
@@ -128,7 +127,6 @@ dependencyResolutionManagement.repositories {
 // build.gradle.kts
 dependencies {
     implementation("io.github.shirabenetwork:kanade-android:0.4.0-beta")
-    // or, on a desktop: io.github.shirabenetwork:kanade-jvm:0.4.0-beta
 }
 ```
 
@@ -144,12 +142,8 @@ val client = KanadeClient.start(
 client.close()
 ```
 
-On Android it lives as long as the process of the app, so an app that needs it
-in the background needs a foreground service.
-
-On a desktop, the jar unpacks its libraries into a new temporary directory every
-time. To avoid that, set the property `kanade.libraries` to the `lib` directory
-of the archive for C with the JNI library added.
+It lives as long as the process of the app, so an app that needs it in the
+background needs a foreground service.
 
 ## Swift and Objective-C
 
@@ -201,8 +195,8 @@ for every system. [An example](../crates/kanade-client/examples/embed.rs).
 AGPL-3.0 with [an additional condition](../LICENSE), like the rest of kanade.
 It applies to a program that contains the library. The packages come with the
 licences of what is inside of them, which your program has to pass on: in
-`licenses/` in the archive and the NuGet package, in `META-INF/kanade/` in the
-jar, and in the assets below `kanade/` on Android.
+`licenses/` in the archive and the NuGet package, and in the assets below
+`kanade/` on Android.
 
 ## Building it
 

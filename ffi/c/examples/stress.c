@@ -49,6 +49,18 @@ static int threads(void) {
     return (int)count;
 }
 static int files(void) { return entries("/dev/fd"); }
+#include <sys/socket.h>
+/* Sockets that raise SIGPIPE, which ends a program that does not expect it. iOS
+ * brings that about by taking the sockets of suspended apps away. */
+static int dangerous(void) {
+    int count = 0;
+    for (int fd = 3; fd < 256; fd++) {
+        int off = 1;
+        socklen_t size = sizeof off;
+        count += !getsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &off, &size) && !off;
+    }
+    return count;
+}
 #else
 static int threads(void) { return entries("/proc/self/task"); }
 static int files(void) { return entries("/proc/self/fd"); }
@@ -194,6 +206,9 @@ static void again_and_again(int rounds) {
         kanade_client *client = NULL;
         EXPECT(!kanade_config_set_loss(config, i % 2 ? KANADE_LOSS_B2ON_RECOVERY : KANADE_LOSS_B2ON));
         EXPECT(!kanade_start(config, 10000, &client, NULL));
+#if defined(__APPLE__)
+        EXPECT(dangerous() == 0);
+#endif
         kanade_stop(client);
         /* Chromium's pool of threads is there after a few. */
         if (i == rounds / 4) {

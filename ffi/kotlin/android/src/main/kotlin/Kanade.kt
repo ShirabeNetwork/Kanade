@@ -1,5 +1,5 @@
 /**
- * A kanade client inside of a program on Android or a desktop JVM.
+ * A kanade client inside of an Android app.
  *
  * Experimental: this may still change in incompatible ways before 1.0.
  */

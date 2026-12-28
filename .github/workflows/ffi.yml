@@ -130,12 +130,6 @@ jobs:
           retention-days: 14
       - uses: actions/upload-artifact@v4
         with:
-          name: jni-${{ matrix.target }}
-          path: build/jni
-          if-no-files-found: error
-          retention-days: 3
-      - uses: actions/upload-artifact@v4
-        with:
           name: peer-${{ matrix.target }}
           path: peer
           if-no-files-found: error
@@ -280,22 +274,6 @@ jobs:
           dotnet publish ffi/csharp/Example -c Release "-p:KanadeVersion=$VERSION" -o programs/csharp
           find programs/csharp -type f
           "$PYTHON" scripts/ffi.py "dotnet programs/csharp/Example.dll" "dotnet programs/csharp/Example.dll errors"
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 17
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: ${{ env.GRADLE_VERSION }}
-      - name: Kotlin
-        run: |
-          mkdir maven
-          # Windows has no unzip.
-          "$PYTHON" -m zipfile -e packages/kanade-maven-*.zip maven
-          # Without the part for Android.
-          env -u ANDROID_HOME gradle -p ffi/kotlin/example --no-daemon "-PkanadeVersion=$VERSION" "-PkanadeMaven=$HERE/maven" :jvm:installDist
-          jars=ffi/kotlin/example/jvm/build/install/example/lib/*
-          "$PYTHON" scripts/ffi.py "java -cp '$jars' MainKt" "java -Xcheck:jni -cp '$jars' MainKt errors"
 
   # In an emulator. Its Android translates ARM programs, so it runs all three.
   use-android:

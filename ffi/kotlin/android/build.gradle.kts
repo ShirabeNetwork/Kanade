@@ -15,11 +15,9 @@ android {
         consumerProguardFiles("consumer-rules.pro")
     }
     sourceSets["main"].apply {
-        kotlin.srcDir("../src/kotlin")
         val natives = providers.gradleProperty("natives").getOrElse("natives")
-        jniLibs.srcDir("$natives/android")
-        // The licences are the same for all processors.
-        assets.srcDir("$natives/licences/android")
+        jniLibs.srcDir("$natives/jniLibs")
+        assets.srcDir("$natives/assets")
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_11

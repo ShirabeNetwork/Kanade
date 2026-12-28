@@ -1,4 +1,4 @@
-// Programs that use the packages. `kanadeMaven` is the directory of the
+// An app that uses the package. `kanadeMaven` is the directory of the
 // Maven repository, and `kanadeVersion` what to take from it.
 pluginManagement {
     repositories {
@@ -20,8 +20,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "kanade-example"
-include(":jvm")
-// Only this one needs the Android SDK.
-if (providers.environmentVariable("ANDROID_HOME").isPresent) {
-    include(":android")
-}
+include(":android")

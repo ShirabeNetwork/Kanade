@@ -11,7 +11,7 @@
 
 ### kanade inside of your program (experimental)
 
-- A C API in a shared library (`.so`, `.dylib`, `.dll`), and packages for Go, C#, Kotlin, Java, Swift and Objective-C. Rust programs use the crate.
+- A C API in a shared library (`.so`, `.dylib`, `.dll`), and packages for Go, C#, Kotlin and Java on Android, Swift and Objective-C. Rust programs use the crate.
 - Start a client with a server and a login, get the port of its SOCKS5 proxy, and stop it completely, as often as you like.
 - Linux, macOS, Windows, Android 7.0 or newer and iOS 15 or newer. The versions for phones are tested in an emulator and a simulator; **nobody has run the one for iOS on an iPhone yet**.
 - [How to use it](https://github.com/ShirabeNetwork/Kanade/blob/v0.4.0-beta/ffi/README.md).
@@ -30,7 +30,7 @@
 | `kanade-server` | ✓ | | | | |
 | `libkanade`, for C and Go | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `ShirabeNetwork.Kanade.*.nupkg`, for C# | ✓ | ✓ | ✓ | ✓ | |
-| `kanade-maven-*.zip`, for Kotlin and Java | ✓ | ✓ | ✓ | ✓ | |
+| `kanade-maven-*.zip`, for Kotlin and Java | | | | ✓ | |
 | `CKanade.xcframework.zip`, for the Swift package | | ✓ | | | ✓ |
 
 **`kanade-client` also needs libcronet**, which has archives of its own: [Kanade-Cronet v154.0.8037.49-3](https://github.com/ShirabeNetwork/Kanade-Cronet/releases/tag/v154.0.8037.49-3). Take `libcronet-154.0.8037.49-<system>-<processor>.tar.gz` for the same system and processor, and put `libcronet.so`, `libcronet.dylib` or `libcronet.dll` next to `client.toml`, which already names it. The one that 0.3.1 names works too. All packages of the library come with it.

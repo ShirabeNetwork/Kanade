@@ -14,6 +14,7 @@ import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.URL
 import java.security.MessageDigest
+import kotlin.concurrent.thread
 import org.junit.Assert.assertEquals
 import org.junit.Assert.fail
 import org.junit.Before
@@ -58,7 +59,8 @@ class ClientTest {
         for ((config, error) in listOf(
             KanadeConfig() to KanadeError.CONFIG,
             KanadeConfig(link = "kanade://nobody") to KanadeError.CONFIG,
-            config(password = "wrong") to KanadeError.REFUSED,
+            config(password = "a\u0000b") to KanadeError.ARGUMENT,
+            config(password = "wrong \uD83C\uDFB9") to KanadeError.REFUSED,
         )) {
             try {
                 KanadeClient.start(config, 20_000).close()
@@ -67,5 +69,22 @@ class ClientTest {
                 assertEquals(error, e.error)
             }
         }
+    }
+
+    @Test
+    fun stopsWhileInUse() {
+        val client = KanadeClient.start(config(), 20_000)
+        val checks = List(8) {
+            thread {
+                try {
+                    while (true) client.check(5_000)
+                } catch (_: IllegalStateException) {
+                }
+            }
+        }
+        Thread.sleep(200)
+        client.close()
+        client.close()
+        checks.forEach { it.join() }
     }
 }

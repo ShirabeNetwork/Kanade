@@ -1,11 +1,10 @@
 // scripts/kotlin.sh builds this. Properties:
 //   version    the version of kanade
-//   natives    the libraries: android/<abi>/ and jvm/<system>-<processor>/
+//   natives    a directory with the libraries in jniLibs/ and the licences in assets/
 //   into       the directory that becomes a Maven repository
 plugins {
     id("com.android.library") version "8.13.0" apply false
     kotlin("android") version "2.2.20" apply false
-    kotlin("jvm") version "2.2.20" apply false
 }
 
 subprojects {
