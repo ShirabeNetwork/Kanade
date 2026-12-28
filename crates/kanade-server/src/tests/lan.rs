@@ -112,8 +112,8 @@ async fn tcp_through_a_gateway() {
 
     // Another port of the same host.
     let other = echo().await;
-    let error = visitor.open(&client, &other.to_string().parse().unwrap());
-    let error = error.await.unwrap_err();
+    let to_other = other.to_string().parse().unwrap();
+    let error = visitor.open(&client, &to_other).await.unwrap_err();
     assert!(error.to_string().contains("not allow"), "{error:#}");
     assert_eq!(socks5(socks, other).await.1, 1);
 }
@@ -200,7 +200,8 @@ async fn udp_through_a_gateway() {
     }
     let packet = socks5_packet(secret, b"hello");
     socket.send(&packet).await.unwrap();
-    let nothing = timeout(Duration::from_millis(500), socket.recv(&mut [0; 9]));
+    let mut buf = [0; 9];
+    let nothing = timeout(Duration::from_millis(500), socket.recv(&mut buf));
     assert!(nothing.await.is_err(), "no rule for this one");
     drop(tcp);
     all_closed(&client).await;
