@@ -275,7 +275,8 @@ jobs:
           dotnet-version: 8.0.x
       - name: C#
         run: |
-          dotnet nuget add source "$HERE/packages" --name here
+          # Windows wants its own kind of path here.
+          dotnet nuget add source "$("$PYTHON" -c 'import os; print(os.path.abspath("packages"))')" --name here
           dotnet publish ffi/csharp/Example -c Release "-p:KanadeVersion=$VERSION" -o programs/csharp
           find programs/csharp -type f
           "$PYTHON" scripts/ffi.py "dotnet programs/csharp/Example.dll" "dotnet programs/csharp/Example.dll errors"
@@ -398,11 +399,10 @@ jobs:
           python3 scripts/ffi.py "scripts/ios.sh ."
       # In the sandbox of an app, which tests do not have. The one for a phone
       # is for somebody who has one.
-      - name: app
+      - name: build an app
         run: |
           scripts/ios-app.sh build iphonesimulator build/simulator
           scripts/ios-app.sh build iphoneos build/phone
-          python3 scripts/ffi.py "scripts/ios-app.sh run build/simulator"
           tar czf build/KanadeTest.app.tar.gz -C build/phone KanadeTest.app
       - uses: actions/upload-artifact@v4
         with:
@@ -410,6 +410,8 @@ jobs:
           path: build/KanadeTest.app.tar.gz
           if-no-files-found: error
           retention-days: 14
+      - name: run the app
+        run: python3 scripts/ffi.py "scripts/ios-app.sh run build/simulator"
       - uses: actions/upload-artifact@v4
         with:
           name: xcframework
