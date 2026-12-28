@@ -534,7 +534,7 @@ dependencies = [
 
 [[package]]
 name = "kanade-client"
-version = "0.3.1"
+version = "0.4.0-beta"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -554,8 +554,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "kanade-ffi"
+version = "0.4.0-beta"
+dependencies = [
+ "anyhow",
+ "kanade-client",
+ "kanade-proto",
+ "libc",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "kanade-link"
-version = "0.3.1"
+version = "0.4.0-beta"
 dependencies = [
  "getrandom 0.3.4",
  "kanade-proto",
@@ -564,11 +576,11 @@ dependencies = [
 
 [[package]]
 name = "kanade-proto"
-version = "0.3.1"
+version = "0.4.0-beta"
 
 [[package]]
 name = "kanade-server"
-version = "0.3.1"
+version = "0.4.0-beta"
 dependencies = [
  "anyhow",
  "aws-lc-rs",

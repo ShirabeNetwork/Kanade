@@ -1,0 +1,444 @@
+//! The C API. `include/kanade.h` documents it, and what it asks of callers is
+//! what the unsafe code here relies on.
+#![expect(
+    clippy::missing_safety_doc,
+    reason = "the header says what each function expects"
+)]
+
+mod config;
+mod libcronet;
+mod log;
+
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::ptr;
+use std::time::Duration;
+
+use kanade_client::{ErrorKind, Running};
+use tokio::runtime::{Builder, Runtime};
+
+use config::Config;
+
+const API_VERSION: u32 = 1;
+
+/// How long to wait for a thread that is resolving a name.
+const RESOLVER: Duration = Duration::from_secs(1);
+
+type Status = i32;
+const OK: Status = 0;
+const ARGUMENT: Status = 1;
+const CONFIG: Status = 2;
+const LISTEN: Status = 3;
+const LIBCRONET: Status = 4;
+const UNREACHABLE: Status = 5;
+const REFUSED: Status = 6;
+const INTERNAL: Status = 7;
+
+/// A status that is not `OK`, and why.
+struct Failure(Status, String);
+
+impl Failure {
+    fn argument(why: impl ToString) -> Self {
+        Self(ARGUMENT, why.to_string())
+    }
+
+    fn config(why: impl ToString) -> Self {
+        Self(CONFIG, why.to_string())
+    }
+}
+
+impl From<kanade_client::Error> for Failure {
+    fn from(error: kanade_client::Error) -> Self {
+        let status = match error.kind() {
+            ErrorKind::Config => CONFIG,
+            ErrorKind::Listen => LISTEN,
+            ErrorKind::Libcronet => LIBCRONET,
+            ErrorKind::Unreachable => UNREACHABLE,
+            ErrorKind::Refused => REFUSED,
+            _ => INTERNAL,
+        };
+        Self(status, error.to_string())
+    }
+}
+
+/// Run the body of a function. A panic must not get into the caller's code.
+///
+/// # Safety
+/// `error` is null or takes a pointer.
+unsafe fn guard(error: *mut *mut c_char, body: impl FnOnce() -> Result<(), Failure>) -> Status {
+    let result = catch_unwind(AssertUnwindSafe(body))
+        .unwrap_or_else(|_| Err(Failure(INTERNAL, "a mistake in kanade: it panicked".into())));
+    let (status, message) = match result {
+        Ok(()) => (OK, ptr::null_mut()),
+        Err(Failure(status, why)) if !error.is_null() => {
+            let why = CString::new(why.replace('\0', "?")).unwrap_or_default();
+            (status, why.into_raw())
+        }
+        Err(Failure(status, _)) => (status, ptr::null_mut()),
+    };
+    if !error.is_null() {
+        // SAFETY: the caller vouches for it.
+        unsafe { error.write(message) };
+    }
+    status
+}
+
+/// # Safety
+/// `text` is null or a C string that nobody changes during the call.
+unsafe fn optional<'a>(text: *const c_char, what: &str) -> Result<Option<&'a str>, Failure> {
+    if text.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: just checked, and the caller vouches for the rest.
+    let text = unsafe { CStr::from_ptr(text) }.to_str();
+    text.map(Some)
+        .map_err(|_| Failure::argument(format!("{what} is not UTF-8")))
+}
+
+/// # Safety
+/// As for [`optional`].
+unsafe fn required<'a>(text: *const c_char, what: &str) -> Result<&'a str, Failure> {
+    // SAFETY: the caller vouches for it.
+    let text = unsafe { optional(text, what) }?;
+    text.ok_or_else(|| Failure::argument(format!("{what} is NULL")))
+}
+
+/// # Safety
+/// `config` is null or came from this library and has not been freed. Nobody
+/// else uses it during the call.
+unsafe fn change(
+    config: *mut Config,
+    body: impl FnOnce(&mut Config) -> Result<(), Failure>,
+) -> Status {
+    // SAFETY: no message goes anywhere. The caller vouches for the pointer.
+    unsafe {
+        guard(ptr::null_mut(), || {
+            let config = config.as_mut();
+            body(config.ok_or_else(|| Failure::argument("config is NULL"))?)
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kanade_api_version() -> u32 {
+    API_VERSION
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kanade_version() -> *const c_char {
+    const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\0");
+    VERSION.as_ptr().cast()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kanade_string_free(text: *mut c_char) {
+    if !text.is_null() {
+        // SAFETY: it came from `into_raw` in `guard`.
+        drop(unsafe { CString::from_raw(text) });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kanade_config_new() -> *mut Config {
+    Box::into_raw(Box::new(Config::new()))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kanade_config_load(
+    path: *const c_char,
+    config: *mut *mut Config,
+    error: *mut *mut c_char,
+) -> Status {
+    // SAFETY: the pointers are as the header demands.
+    unsafe {
+        guard(error, || {
+            let out = config
+                .as_mut()
+                .ok_or_else(|| Failure::argument("config is NULL"))?;
+            *out = ptr::null_mut();
+            let loaded = Config::load(required(path, "path")?)?;
+            *out = Box::into_raw(Box::new(loaded));
+            Ok(())
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kanade_config_free(config: *mut Config) {
+    if !config.is_null() {
+        // SAFETY: it came from `into_raw` in one of the two functions above.
+        drop(unsafe { Box::from_raw(config) });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kanade_config_set_server(
+    config: *mut Config,
+    name: *const c_char,
+    port: u16,
+    username: *const c_char,
+    password: *const c_char,
+) -> Status {
+    // SAFETY: the pointers are as the header demands.
+    unsafe {
+        change(config, |config| {
+            let name = required(name, "name")?;
+            let login = (
+                required(username, "username")?,
+                required(password, "password")?,
+            );
+            config.set_server(name, port, login)
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kanade_config_set_link(
+    config: *mut Config,
+    link: *const c_char,
+    error: *mut *mut c_char,
+) -> Status {
+    // SAFETY: the pointers are as the header demands.
+    unsafe {
+        guard(error, || {
+            let config = config.as_mut();
+            let config = config.ok_or_else(|| Failure::argument("config is NULL"))?;
+            config.set_link(required(link, "link")?)
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kanade_config_set_server_ip(
+    config: *mut Config,
+    ip: *const c_char,
+) -> Status {
+    // SAFETY: the pointers are as the header demands.
+    unsafe { change(config, |config| config.set_ip(optional(ip, "ip")?)) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kanade_config_set_server_sni(
+    config: *mut Config,
+    sni: *const c_char,
+) -> Status {
+    // SAFETY: the pointers are as the header demands.
+    unsafe {
+        change(config, |config| {
+            config.set_sni(optional(sni, "sni")?);
+            Ok(())
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kanade_config_set_server_ca(
+    config: *mut Config,
+    path: *const c_char,
+) -> Status {
+    // SAFETY: the pointers are as the header demands.
+    unsafe {
+        change(config, |config| {
+            config.set_ca(optional(path, "path")?);
+            Ok(())
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kanade_config_set_loss(config: *mut Config, loss: i32) -> Status {
+    // SAFETY: the pointer is as the header demands.
+    unsafe { change(config, |config| config.set_loss(loss)) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kanade_config_set_libcronet(
+    config: *mut Config,
+    path: *const c_char,
+) -> Status {
+    // SAFETY: the pointers are as the header demands.
+    unsafe {
+        change(config, |config| {
+            config.set_libcronet(optional(path, "path")?);
+            Ok(())
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kanade_config_add_socks5(
+    config: *mut Config,
+    address: *const c_char,
+    port: u16,
+    username: *const c_char,
+    password: *const c_char,
+) -> Status {
+    // SAFETY: the pointers are as the header demands.
+    unsafe {
+        change(config, |config| {
+            let login = (
+                optional(username, "username")?,
+                optional(password, "password")?,
+            );
+            config.add_socks5(required(address, "address")?, port, login)
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kanade_config_add_forward(
+    config: *mut Config,
+    address: *const c_char,
+    port: u16,
+    target: *const c_char,
+) -> Status {
+    // SAFETY: the pointers are as the header demands.
+    unsafe {
+        change(config, |config| {
+            let target = required(target, "target")?;
+            config.add_forward(required(address, "address")?, port, target, false)
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kanade_config_add_forward_udp(
+    config: *mut Config,
+    address: *const c_char,
+    port: u16,
+    target: *const c_char,
+) -> Status {
+    // SAFETY: the pointers are as the header demands.
+    unsafe {
+        change(config, |config| {
+            let target = required(target, "target")?;
+            config.add_forward(required(address, "address")?, port, target, true)
+        })
+    }
+}
+
+/// `kanade_client`.
+pub struct Client {
+    running: Running,
+    /// Its own, so that a client brings its threads and takes them away.
+    runtime: Runtime,
+}
+
+impl Client {
+    fn start(config: &Config, timeout: Duration) -> Result<Self, Failure> {
+        let config = config.complete()?;
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(threads)
+            .thread_name("kanade")
+            .enable_all()
+            .build()
+            .map_err(|e| Failure(INTERNAL, format!("no threads: {e}")))?;
+        let started = runtime.block_on(async {
+            let running = kanade_client::start(config).await?;
+            if !timeout.is_zero()
+                && let Err(e) = running.check(timeout).await
+            {
+                running.stop().await;
+                return Err(e);
+            }
+            Ok(running)
+        });
+        match started {
+            Ok(running) => Ok(Self { running, runtime }),
+            Err(e) => {
+                runtime.shutdown_timeout(RESOLVER);
+                Err(e.into())
+            }
+        }
+    }
+
+    fn stop(self) {
+        self.runtime.block_on(self.running.stop());
+        self.runtime.shutdown_timeout(RESOLVER);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kanade_start(
+    config: *const Config,
+    timeout_ms: u32,
+    client: *mut *mut Client,
+    error: *mut *mut c_char,
+) -> Status {
+    // SAFETY: the pointers are as the header demands.
+    unsafe {
+        guard(error, || {
+            let out = client
+                .as_mut()
+                .ok_or_else(|| Failure::argument("client is NULL"))?;
+            *out = ptr::null_mut();
+            let config = config
+                .as_ref()
+                .ok_or_else(|| Failure::argument("config is NULL"))?;
+            let started = Client::start(config, Duration::from_millis(timeout_ms.into()))?;
+            *out = Box::into_raw(Box::new(started));
+            Ok(())
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kanade_check(
+    client: *const Client,
+    timeout_ms: u32,
+    error: *mut *mut c_char,
+) -> Status {
+    // SAFETY: the pointers are as the header demands.
+    unsafe {
+        guard(error, || {
+            let client = client
+                .as_ref()
+                .ok_or_else(|| Failure::argument("client is NULL"))?;
+            let timeout = Duration::from_millis(timeout_ms.into());
+            let answer = client.running.check(timeout);
+            Ok(client.runtime.block_on(answer)?)
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kanade_port(client: *const Client, kind: i32, index: usize) -> u16 {
+    // SAFETY: the pointer is as the header demands.
+    let Some(client) = (unsafe { client.as_ref() }) else {
+        return 0;
+    };
+    let listening = client.running.listening();
+    let addresses = match kind {
+        0 => &listening.socks5,
+        1 => &listening.forward,
+        2 => &listening.forward_udp,
+        _ => return 0,
+    };
+    addresses.get(index).map_or(0, |address| address.port())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kanade_stop(client: *mut Client) {
+    if client.is_null() {
+        return;
+    }
+    // SAFETY: it came from `into_raw` in `kanade_start`, and no message goes
+    // anywhere.
+    unsafe {
+        let client = Box::from_raw(client);
+        guard(ptr::null_mut(), || {
+            client.stop();
+            Ok(())
+        });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kanade_set_log(
+    level: i32,
+    function: Option<log::Function>,
+    context: *mut c_void,
+) {
+    log::set(level, function, context);
+}

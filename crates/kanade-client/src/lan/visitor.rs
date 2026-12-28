@@ -49,6 +49,11 @@ impl Visitor {
         })
     }
 
+    /// The ID of the gateway.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
     fn headers(&self) -> Vec<(&'static str, String)> {
         vec![(lan::GATEWAY_HEADER, self.id.clone())]
     }
@@ -72,7 +77,7 @@ impl Visitor {
     ) -> Result<TlsStream<DuplexStream>> {
         let tunnel = client.open_with(lan::CALL_AUTHORITY, self.headers()).await;
         let tunnel = tunnel.map_err(|e| self.explain(e))?;
-        let tls = self.tls.connect(nobody(), tunnel.into_stream());
+        let tls = self.tls.connect(nobody(), tunnel.into_stream(client));
         let mut tls = timeout(HANDSHAKE_TIMEOUT, tls)
             .await
             .context("the gateway does not speak")?

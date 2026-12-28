@@ -1,4 +1,4 @@
-//! The configuration file.
+//! The settings of a client, and the file they can come from.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -14,7 +14,7 @@ use serde::Deserialize;
 use crate::lan::gateway::Guest;
 use crate::relay::Upstream;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub min_version: String,
@@ -38,14 +38,14 @@ pub struct Config {
     pub gateway: Option<Gateway>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Device {
     /// The file with its key, from `--device-key`.
     pub key: PathBuf,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Network {
     /// The ID of its gateway.
@@ -60,7 +60,7 @@ impl Network {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Gateway {
     /// How the server and visitors call it. The server has to allow it.
@@ -68,7 +68,7 @@ pub struct Gateway {
     pub visitor: Vec<Visitor>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Visitor {
     /// For the log.
@@ -102,7 +102,7 @@ impl Gateway {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Server {
     /// Where to connect. Also the name in the server's certificate, unless
@@ -157,14 +157,14 @@ impl Server {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Cronet {
     /// The libcronet shared library.
     pub library: PathBuf,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Transport {
     #[serde(default)]
@@ -184,7 +184,7 @@ pub enum Loss {
     B2onRecovery,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Socks5 {
     pub listen: SocketAddr,
@@ -211,7 +211,7 @@ impl Socks5 {
 }
 
 /// Everything that connects to `listen` goes to `target`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Forward {
     pub listen: SocketAddr,
@@ -232,7 +232,86 @@ fn default_port() -> u16 {
     443
 }
 
+impl Server {
+    /// The server at port 443 of the domain name in its certificate.
+    pub fn new(
+        name: impl Into<String>,
+        username: impl Into<String>,
+        password: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            port: default_port(),
+            ip: None,
+            sni: None,
+            ech: false,
+            username: username.into(),
+            password: password.into(),
+            ca: None,
+        }
+    }
+}
+
+impl Socks5 {
+    /// Without a login. Port 0 lets the system choose one.
+    pub fn new(listen: SocketAddr) -> Self {
+        Self {
+            listen,
+            username: None,
+            password: None,
+            via: None,
+        }
+    }
+}
+
+impl Forward {
+    /// `target` is a name or an address, with a port.
+    pub fn new(listen: SocketAddr, target: impl Into<String>) -> Self {
+        Self {
+            listen,
+            target: target.into(),
+            via: None,
+        }
+    }
+}
+
 impl Config {
+    /// Only the server and the path of libcronet. It has to listen on
+    /// something too.
+    pub fn new(server: Server, libcronet: impl Into<PathBuf>) -> Self {
+        Self {
+            min_version: kanade_proto::version::MINIMUM.to_owned(),
+            server,
+            cronet: Cronet {
+                library: libcronet.into(),
+            },
+            transport: Transport::default(),
+            socks5: Vec::new(),
+            forward: Vec::new(),
+            forward_udp: Vec::new(),
+            device: None,
+            network: Vec::new(),
+            gateway: None,
+        }
+    }
+
+    /// Take the server and the loss strategy from a `kanade://` link, and
+    /// forget the ones that were there, `ca` and `ip` included.
+    pub fn set_link(&mut self, link: &KanadeUri) -> Result<()> {
+        #[derive(Deserialize)]
+        struct Fragment {
+            min_version: String,
+            server: Server,
+            transport: Transport,
+        }
+        let fragment: Fragment = toml::from_str(&link.to_client_toml_fragment())?;
+        kanade_proto::version::check(&fragment.min_version).map_err(anyhow::Error::msg)?;
+        self.min_version = fragment.min_version;
+        self.server = fragment.server;
+        self.transport = fragment.transport;
+        Ok(())
+    }
+
     /// Read the file. With a link, the server and the loss strategy come from
     /// it. Local trust and address overrides are scoped to one endpoint.
     pub fn load(path: &Path, link: Option<&KanadeUri>) -> Result<Self> {
@@ -451,6 +530,28 @@ mod tests {
             assert!(MINIMAL.contains(from));
             assert!(parse(&MINIMAL.replace(from, to)).is_err(), "{to}");
         }
+    }
+
+    #[test]
+    fn settings_without_a_file() {
+        let mut config = Config::new(Server::new("proxy.example.org", "a", "b"), "x.so");
+        assert!(config.check().is_err());
+        config
+            .socks5
+            .push(Socks5::new("127.0.0.1:0".parse().unwrap()));
+        config.check().unwrap();
+
+        config.server.ca = Some("ca.pem".into());
+        let link = "kanade://c:d@h.example:8443?min_version=0.3.0&loss=b2on%2Brecovery";
+        config.set_link(&link.parse().unwrap()).unwrap();
+        config.check().unwrap();
+        assert_eq!(config.server.name, "h.example");
+        assert_eq!(config.server.port, 8443);
+        assert_eq!(config.server.ca, None);
+        assert_eq!(config.transport.loss, Loss::B2onRecovery);
+        assert_eq!(config.socks5.len(), 1);
+        let new = link.replace("min_version=0.3.0", "min_version=9.0.0");
+        assert!(new.parse().is_err() || config.set_link(&new.parse().unwrap()).is_err());
     }
 
     #[test]

@@ -47,6 +47,12 @@ pub trait Transport: Send + Sync + 'static {
         path: &str,
         headers: Headers,
     ) -> impl Future<Output = io::Result<(Head, Self::Stream, Self::Datagrams)>> + Send;
+
+    /// End the connection. The streams must have been dropped or be about to.
+    /// Requests fail after that.
+    fn close(&self) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
 }
 
 /// The HTTP datagrams (RFC 9297) of one request.

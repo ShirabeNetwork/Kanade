@@ -116,9 +116,9 @@ impl Gateway {
                             tracing::warn!("too many visits at once");
                             continue;
                         };
-                        let (gateway, client) = (Arc::clone(self), Arc::clone(client));
-                        tokio::spawn(async move {
-                            if let Err(e) = gateway.answer(&client, token).await {
+                        let (gateway, shared) = (Arc::clone(self), Arc::clone(client));
+                        client.spawn(async move {
+                            if let Err(e) = gateway.answer(&shared, token).await {
                                 tracing::debug!("a visit: {e:#}");
                             }
                             drop(permit);
@@ -132,10 +132,13 @@ impl Gateway {
     async fn answer<T: Transport>(&self, client: &Client<T>, token: Token) -> Result<()> {
         let headers = vec![(lan::CALL_HEADER, token.to_hex())];
         let tunnel = client.open_with(lan::ANSWER_AUTHORITY, headers).await?;
-        let mut tls = timeout(HANDSHAKE_TIMEOUT, self.tls.accept(tunnel.into_stream()))
-            .await
-            .context("the visitor does not speak")?
-            .context("no session with the visitor")?;
+        let mut tls = timeout(
+            HANDSHAKE_TIMEOUT,
+            self.tls.accept(tunnel.into_stream(client)),
+        )
+        .await
+        .context("the visitor does not speak")?
+        .context("no session with the visitor")?;
         let key = tls.get_ref().1.peer_certificates();
         let key = key.and_then(|chain| PublicKey::from_spki(chain.first()?));
         // The handshake has checked that already.

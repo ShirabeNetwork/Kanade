@@ -61,11 +61,11 @@ pub async fn serve<T: Transport>(
                 continue;
             }
         };
-        let (kind, client, flows) = (Arc::clone(&kind), Arc::clone(&client), flows.clone());
+        let (kind, shared, flows) = (Arc::clone(&kind), Arc::clone(&client), flows.clone());
         let via = via.clone();
-        tokio::spawn(async move {
+        client.spawn(async move {
             let (flows, via) = (flows.as_deref(), via.as_deref());
-            if let Err(e) = connection(tcp, &kind, &client, flows, via).await {
+            if let Err(e) = connection(tcp, &kind, &shared, flows, via).await {
                 tracing::debug!("{peer}: {e:#}");
             }
         });

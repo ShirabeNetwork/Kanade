@@ -1,6 +1,8 @@
 //! CONNECT tunnels with padding, and UDP flows.
 
+use std::future::Future;
 use std::io;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -9,11 +11,12 @@ use kanade_proto::basic::Credentials;
 use kanade_proto::bound::{self, Capsule};
 use kanade_proto::padding::{self, Padder, Unpadder, Writer};
 use kanade_proto::target::Target;
-use kanade_proto::{datagram, version};
+use kanade_proto::{datagram, pairing, version};
 use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::lan::Session;
@@ -32,6 +35,8 @@ pub struct Client<T> {
     transport: T,
     credentials: Credentials,
     open: watch::Sender<usize>,
+    /// Whatever may have a stream. None once the client is closed.
+    tasks: Mutex<Option<JoinSet<()>>>,
 }
 
 /// An accepted CONNECT request. Counts as open until dropped.
@@ -125,6 +130,43 @@ impl<T: Transport> Client<T> {
             transport,
             credentials,
             open: watch::Sender::new(0),
+            tasks: Mutex::new(Some(JoinSet::new())),
+        }
+    }
+
+    fn tasks(&self) -> MutexGuard<'_, Option<JoinSet<()>>> {
+        self.tasks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Run a task until it ends or the client is closed.
+    pub(crate) fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
+        if let Some(tasks) = &mut *self.tasks() {
+            // Forget those that have ended.
+            while tasks.try_join_next().is_some() {}
+            tasks.spawn(task);
+        }
+    }
+
+    /// End all tunnels without waiting for it. No new ones can open.
+    pub fn abort(&self) {
+        self.tasks().take();
+    }
+
+    /// End all tunnels, then the connection.
+    pub async fn close(&self) {
+        let tasks = self.tasks().take();
+        if let Some(mut tasks) = tasks {
+            tasks.shutdown().await;
+        }
+        self.transport.close().await;
+    }
+
+    /// Whether the server answers and accepts the user. Asks for a pairing,
+    /// which every server understands; one without recovery says 501.
+    pub async fn check(&self) -> Result<()> {
+        match self.request(pairing::PAIR_AUTHORITY, Vec::new()).await {
+            Err(e) if matches!(e.downcast_ref(), Some(Refused(501))) => Ok(()),
+            result => result.map(drop),
         }
     }
 
@@ -307,9 +349,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Tunnel<S> {
 impl<S: AsyncRead + AsyncWrite + Send + Unpin + 'static> Tunnel<S> {
     /// The tunnel without its padding. Does not tell a failure from an end,
     /// so what it carries has to.
-    pub(crate) fn into_stream(self) -> DuplexStream {
+    pub(crate) fn into_stream<T: Transport>(self, client: &Client<T>) -> DuplexStream {
         let (near, far) = tokio::io::duplex(PIPE);
-        tokio::spawn(async move {
+        client.spawn(async move {
             let (mut from, mut to) = tokio::io::split(far);
             if let Err(e) = self.copy(&mut from, &mut to, Vec::new()).await {
                 tracing::debug!("inner tunnel: {e:#}");

@@ -10,13 +10,26 @@ mod stream;
 use std::ffi::{CStr, CString};
 use std::io;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow};
+use tokio::sync::watch;
+use tokio::time::timeout;
 
 use crate::config::Server;
+use crate::error::{Error, ErrorKind, Kind};
 use crate::transport::{Head, Headers, Transport};
 pub use stream::{Datagrams, Stream};
+
+/// How long streams may take to end when the engine closes. They need one turn
+/// of Cronet's thread.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// Every libcronet that has been loaded, so that a program that starts many
+/// clients loads it once.
+static LOADED: Mutex<Vec<(PathBuf, Library)>> = Mutex::new(Vec::new());
 
 /// A loaded libcronet. It stays loaded: Cronet cannot be unloaded.
 #[derive(Debug, Clone, Copy)]
@@ -29,10 +42,20 @@ pub struct Library {
 impl Library {
     pub fn open(path: &Path) -> Result<Self> {
         let path = std::path::absolute(path)?;
+        let mut loaded = LOADED.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, library)) = loaded.iter().find(|(p, _)| *p == path) {
+            return Ok(*library);
+        }
+        let library = Self::load(&path)?;
+        loaded.push((path, library));
+        Ok(library)
+    }
+
+    fn load(path: &Path) -> Result<Self> {
         // SAFETY: loading runs the library's initializers. The user chose
         // the file, and Chromium's do nothing that a process must prepare
         // for.
-        let library = unsafe { libloading::Library::new(&path) }
+        let library = unsafe { libloading::Library::new(path) }
             .with_context(|| format!("cannot load {}", path.display()))?;
         let library = Box::leak(Box::new(library));
         // SAFETY: a library that has all of these names is a libcronet.
@@ -68,21 +91,61 @@ impl Library {
     }
 }
 
-/// One set of connections. It runs until the process ends.
+/// One set of connections, which clones share. It runs until it is
+/// [closed](Transport::close) or the process ends.
+#[derive(Debug, Clone)]
+pub struct Engine(Arc<Inner>);
+
 #[derive(Debug)]
-pub struct Engine {
+struct Inner {
     api: ffi::Api,
+    engine: *mut ffi::Opaque,
     streams: *mut ffi::Opaque,
     datagrams: Option<ffi::Datagrams>,
     /// Without a path.
     url: String,
+    count: Arc<Count>,
 }
 
-// SAFETY: the stream engine is only passed back to Cronet, whose functions
-// may be called on any thread.
-unsafe impl Send for Engine {}
+// SAFETY: the engine and its stream engine are only passed back to Cronet,
+// whose functions may be called on any thread.
+unsafe impl Send for Inner {}
 // SAFETY: as above; nothing is changed through a shared reference.
-unsafe impl Sync for Engine {}
+unsafe impl Sync for Inner {}
+
+/// The streams that Cronet has. An engine must outlive them.
+#[derive(Debug)]
+struct Count(watch::Sender<Streams>);
+
+#[derive(Debug, Default)]
+struct Streams {
+    alive: usize,
+    /// No new ones.
+    closed: bool,
+}
+
+impl Count {
+    /// One more, unless the engine is closing.
+    fn enter(&self) -> bool {
+        self.0.send_if_modified(|streams| {
+            if !streams.closed {
+                streams.alive += 1;
+            }
+            !streams.closed
+        })
+    }
+
+    /// Cronet has freed one, or will before it does anything else.
+    fn leave(&self) {
+        self.0.send_modify(|streams| streams.alive -= 1);
+    }
+
+    /// Whether this was the first time.
+    fn close(&self) -> bool {
+        let close = |streams: &mut Streams| !std::mem::replace(&mut streams.closed, true);
+        self.0.send_if_modified(close)
+    }
+}
 
 impl Engine {
     /// `connect_to`: the address to connect to. Without one, Chromium
@@ -92,7 +155,7 @@ impl Engine {
         library: Library,
         server: &Server,
         connect_to: Option<SocketAddr>,
-    ) -> Result<Self> {
+    ) -> Result<Self, Error> {
         let Library {
             api,
             roots,
@@ -101,29 +164,39 @@ impl Engine {
         // Chromium takes the names for TLS, the certificate and HTTP from the
         // URL. Only its resolver learns that the server is somewhere else.
         let identity = server.identity();
-        let host = CString::new(identity)?;
+        let host = CString::new(identity).kind(ErrorKind::Config)?;
         let port = i32::from(server.port);
         let destination = destination(server, connect_to);
-        let options = CString::new(experimental_options(identity, destination.as_deref()))?;
+        let options = CString::new(experimental_options(identity, destination.as_deref()))
+            .kind(ErrorKind::Config)?;
         let trusted = match (&server.ca, roots) {
             (None, _) => None,
-            (Some(_), None) => anyhow::bail!("this libcronet does not support server.ca"),
+            (Some(_), None) => {
+                return Err(anyhow!("this libcronet does not support server.ca"))
+                    .kind(ErrorKind::Libcronet);
+            }
             (Some(path), Some(roots)) => {
                 let pem = std::fs::read(path)
-                    .with_context(|| format!("cannot read {}", path.display()))?;
-                Some((roots, CString::new(pem).context("server.ca is not PEM")?))
+                    .with_context(|| format!("cannot read {}", path.display()))
+                    .kind(ErrorKind::Config)?;
+                let pem = CString::new(pem).context("server.ca is not PEM");
+                Some((roots, pem.kind(ErrorKind::Config)?))
             }
         };
         // SAFETY: the objects are used as Cronet documents: created here,
         // filled in with strings that it copies, and destroyed once the
         // engine has read them. The verifier belongs to the engine after it
-        // is set. The engine itself is never destroyed, so its stream engine
-        // stays valid.
-        let (result, streams) = unsafe {
+        // is set. The stream engine is valid until the engine is shut down,
+        // which `Inner::end` does.
+        let (engine, result, streams) = unsafe {
             let engine = (api.engine_create)();
             if let Some((roots, pem)) = &trusted {
                 let verifier = (roots.create_verifier)(pem.as_ptr());
-                ensure!(!verifier.is_null(), "server.ca has no usable certificate");
+                if verifier.is_null() {
+                    (api.engine_destroy)(engine);
+                    return Err(anyhow!("server.ca has no usable certificate"))
+                        .kind(ErrorKind::Config);
+                }
                 (roots.set_verifier)(engine, verifier);
             }
             let params = (api.params_create)();
@@ -141,16 +214,39 @@ impl Engine {
             let result = (api.engine_start)(engine, params);
             (api.hint_destroy)(hint);
             (api.params_destroy)(params);
-            (result, (api.engine_streams)(engine))
+            (engine, result, (api.engine_streams)(engine))
         };
-        ensure!(result == 0, "Cronet does not start (result {result})");
-        ensure!(!streams.is_null(), "Cronet has no stream engine");
-        Ok(Self {
+        let inner = Inner {
             api,
+            engine,
             streams,
             datagrams,
             url: format!("https://{identity}:{port}"),
-        })
+            count: Arc::new(Count(watch::Sender::default())),
+        };
+        if result != 0 || streams.is_null() {
+            inner.end();
+            return Err(anyhow!("Cronet does not start (result {result})"))
+                .kind(ErrorKind::Libcronet);
+        }
+        Ok(Self(Arc::new(inner)))
+    }
+}
+
+impl Inner {
+    /// Waits for Cronet's thread. Only without streams, and only once.
+    fn end(&self) {
+        // SAFETY: without streams nothing uses the engine any longer, and
+        // `Count` lets no new ones in. This is not Cronet's thread, on which
+        // it could not wait for itself.
+        unsafe {
+            let result = (self.api.engine_shutdown)(self.engine);
+            if result != 0 {
+                tracing::warn!("Cronet does not end (result {result})");
+                return;
+            }
+            (self.api.engine_destroy)(self.engine);
+        }
     }
 }
 
@@ -168,7 +264,7 @@ impl Transport for Engine {
         path: &str,
         headers: Headers,
     ) -> io::Result<(Head, Stream, Datagrams)> {
-        if self.datagrams.is_none() {
+        if self.0.datagrams.is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "this libcronet has no datagrams",
@@ -178,6 +274,24 @@ impl Transport for Engine {
         let (head, stream) = Stream::connect(self, path, kind, headers).await?;
         let datagrams = stream.datagrams();
         Ok((head, stream, datagrams))
+    }
+
+    /// Ends the connections and Cronet's thread as soon as all streams have
+    /// been dropped.
+    async fn close(&self) {
+        let count = &self.0.count;
+        if !count.close() {
+            return;
+        }
+        let mut streams = count.0.subscribe();
+        let none = timeout(PATIENCE, streams.wait_for(|s| s.alive == 0));
+        if none.await.is_err() {
+            // Better to keep the engine than to take it from under them.
+            tracing::warn!("some streams do not end, so Cronet keeps running");
+            return;
+        }
+        let inner = Arc::clone(&self.0);
+        let _ = tokio::task::spawn_blocking(move || inner.end()).await;
     }
 }
 
@@ -241,6 +355,18 @@ fn net_error(code: i32) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_closed_engine_takes_no_streams() {
+        let count = Count(watch::Sender::default());
+        assert!(count.enter() && count.enter());
+        count.leave();
+        assert!(count.close());
+        assert!(!count.enter() && !count.close());
+        assert_eq!(count.0.borrow().alive, 1);
+        count.leave();
+        assert_eq!(count.0.borrow().alive, 0);
+    }
 
     fn server(keys: &str) -> Server {
         toml::from_str(&format!("username = 'a'\npassword = 'b'\n{keys}")).unwrap()
