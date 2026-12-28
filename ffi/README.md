@@ -186,7 +186,7 @@ A client that has to go on belongs into a Network Extension, a packet tunnel
 provider, which iOS does not suspend. That needs a paid Apple developer account,
 and the user has to allow a VPN. [An example](objc/app/Tunnel.m) starts a client
 there and tells the app its ports. iOS ends a tunnel that uses more than 50 MB;
-the example had 4 MB, and at most 9 MB with 32 downloads at once, and reached
+the example had 4 MB, and at most 12 MB with 32 downloads at once, and reached
 its server all the time while the phone was locked.
 
 The example routes nothing. For a VPN, something of yours has to turn the

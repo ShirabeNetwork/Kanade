@@ -275,7 +275,7 @@ jobs:
           find programs/csharp -type f
           "$PYTHON" scripts/ffi.py "dotnet programs/csharp/Example.dll" "dotnet programs/csharp/Example.dll errors"
 
-  # In an emulator. Its Android translates ARM programs, so it runs all three.
+  # In emulators.
   use-android:
     needs: packages
     strategy:
