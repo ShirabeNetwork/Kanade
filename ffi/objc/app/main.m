@@ -177,10 +177,15 @@ static int echoes(uint16_t port) {
 
 - (void)useSocks:(uint16_t)socks forward:(uint16_t)port udp:(uint16_t)udp {
     NSURL *website = [NSURL URLWithString:_settings[@"KANADE_TEST_URL"]];
+    NSDate *start = NSDate.date;
     [self expect:[digest(overSocks(socks, website)) isEqual:_settings[@"KANADE_TEST_SHA256"]] what:@"SOCKS5"];
+    NSDate *downloads = NSDate.date;
     NSData *data = [self request:nil port:port];
     [self expect:[digest(data) isEqual:_settings[@"KANADE_TEST_SHA256"]] what:@"download"];
+    NSDate *upload = NSDate.date;
     NSData *answer = [self request:data port:port];
+    [self say:@"SOCKS5 %.2f s, download %.2f s, upload %.2f s", [downloads timeIntervalSinceDate:start],
+              [upload timeIntervalSinceDate:downloads], -upload.timeIntervalSinceNow];
     [self expect:[[[NSString alloc] initWithData:answer ?: NSData.data encoding:NSUTF8StringEncoding] isEqual:digest(data)]
             what:@"upload"];
     int back = echoes(udp);
