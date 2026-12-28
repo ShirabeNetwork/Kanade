@@ -4,6 +4,10 @@
     clippy::missing_safety_doc,
     reason = "the header says what each function expects"
 )]
+#![expect(
+    missing_debug_implementations,
+    reason = "C cannot print them, and one holds a password"
+)]
 
 mod config;
 mod libcronet;
@@ -35,7 +39,7 @@ const REFUSED: Status = 6;
 const INTERNAL: Status = 7;
 
 /// A status that is not `OK`, and why.
-struct Failure(Status, String);
+pub struct Failure(Status, String);
 
 impl Failure {
     fn argument(why: impl ToString) -> Self {

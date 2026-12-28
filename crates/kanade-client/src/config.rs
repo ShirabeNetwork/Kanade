@@ -551,7 +551,8 @@ mod tests {
         assert_eq!(config.transport.loss, Loss::B2onRecovery);
         assert_eq!(config.socks5.len(), 1);
         let new = link.replace("min_version=0.3.0", "min_version=9.0.0");
-        assert!(new.parse().is_err() || config.set_link(&new.parse().unwrap()).is_err());
+        let new = new.parse::<KanadeUri>();
+        assert!(new.is_err() || config.set_link(&new.unwrap()).is_err());
     }
 
     #[test]
