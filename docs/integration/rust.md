@@ -27,6 +27,8 @@ shasum -a 256 --check --ignore-missing SHA256SUMS
 tar xzf libcronet-154.0.8037.49-$target.tar.gz
 ```
 
+Git Bash on Windows has `sha256sum` in place of `shasum -a 256`.
+
 ## Use it
 
 This starts a client, loads a page through it, and stops it.

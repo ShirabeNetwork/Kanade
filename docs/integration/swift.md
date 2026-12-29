@@ -68,7 +68,7 @@ final class Tunnel: @unchecked Sendable {
         self.client = client
 
         let port = NWEndpoint.Port(integerLiteral: client.socks5Port(at: 0))
-        var proxy = ProxyConfiguration(socksv5Proxy: .hostPort(host: "127.0.0.1", port: port))
+        let proxy = ProxyConfiguration(socksv5Proxy: .hostPort(host: "127.0.0.1", port: port))
         proxy.applyCredential(username: "app", password: login)
         let session = URLSessionConfiguration.ephemeral
         session.proxyConfigurations = [proxy]

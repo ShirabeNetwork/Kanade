@@ -1,11 +1,17 @@
 [package]
-name = "kanade-client"
+name = "shirabe-kanade"
 description = "Minimal kanade client, as a program and a library: SOCKS5 in, HTTP/3 CONNECT out through libcronet"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license-file.workspace = true
-publish.workspace = true
+repository.workspace = true
+documentation = "https://github.com/ShirabeNetwork/Kanade/blob/main/docs/integration/rust.md"
+keywords = ["kanade", "proxy", "http3", "quic", "socks5"]
+categories = ["network-programming"]
+
+[lib]
+name = "kanade_client"
 
 [[bin]]
 name = "kanade-client"

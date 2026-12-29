@@ -138,6 +138,7 @@ For more detail, take the log:
 
 ```c
 static void on_log(void *context, kanade_log_level level, const char *message) {
+    (void)context;
     fprintf(stderr, "kanade[%d]: %s\n", (int)level, message);
 }
 

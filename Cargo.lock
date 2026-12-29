@@ -533,50 +533,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "kanade-client"
-version = "0.4.0-beta"
-dependencies = [
- "anyhow",
- "aws-lc-rs",
- "clap",
- "kanade-link",
- "kanade-proto",
- "libloading",
- "quinn-udp",
- "rustls",
- "serde",
- "socket2",
- "tokio",
- "tokio-rustls",
- "toml",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "kanade-ffi"
 version = "0.4.0-beta"
 dependencies = [
  "anyhow",
- "kanade-client",
- "kanade-proto",
  "libc",
+ "shirabe-kanade",
+ "shirabe-kanade-proto",
  "tokio",
  "tracing",
 ]
-
-[[package]]
-name = "kanade-link"
-version = "0.4.0-beta"
-dependencies = [
- "getrandom 0.3.4",
- "kanade-proto",
- "tokio",
-]
-
-[[package]]
-name = "kanade-proto"
-version = "0.4.0-beta"
 
 [[package]]
 name = "kanade-server"
@@ -590,15 +556,15 @@ dependencies = [
  "h3",
  "h3-quinn",
  "http",
- "kanade-client",
- "kanade-link",
- "kanade-proto",
  "libc",
  "quinn",
  "quinn-proto",
  "rcgen",
  "rustls",
  "serde",
+ "shirabe-kanade",
+ "shirabe-kanade-link",
+ "shirabe-kanade-proto",
  "socket2",
  "tokio",
  "toml",
@@ -1031,6 +997,40 @@ checksum = "f40ca3c46823713e0d4209592e8d6e826aa57e928f09752619fc696c499637f6"
 dependencies = [
  "lazy_static",
 ]
+
+[[package]]
+name = "shirabe-kanade"
+version = "0.4.0-beta"
+dependencies = [
+ "anyhow",
+ "aws-lc-rs",
+ "clap",
+ "libloading",
+ "quinn-udp",
+ "rustls",
+ "serde",
+ "shirabe-kanade-link",
+ "shirabe-kanade-proto",
+ "socket2",
+ "tokio",
+ "tokio-rustls",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "shirabe-kanade-link"
+version = "0.4.0-beta"
+dependencies = [
+ "getrandom 0.3.4",
+ "shirabe-kanade-proto",
+ "tokio",
+]
+
+[[package]]
+name = "shirabe-kanade-proto"
+version = "0.4.0-beta"
 
 [[package]]
 name = "shlex"

@@ -50,6 +50,8 @@ jobs:
             target
           key: test-${{ hashFiles('Cargo.lock') }}
       - run: cargo test --workspace --locked
+      # What goes to crates.io builds without the rest of the repository.
+      - run: cargo publish --dry-run --locked -p shirabe-kanade-proto -p shirabe-kanade-link -p shirabe-kanade
 
   # The end-to-end tests above use quinn as the client; this uses Chromium.
   interop:
@@ -114,7 +116,7 @@ jobs:
           curl -sSfL "$ENVOY" -o envoy
           echo "$ENVOY_SHA256  envoy" | sha256sum --check
           chmod +x envoy
-      - run: cargo build --release --locked -p kanade-client -p kanade-server --bins --example embed
+      - run: cargo build --release --locked -p shirabe-kanade -p kanade-server --bins --example embed
       - uses: actions/upload-artifact@v4
         with:
           name: programs

@@ -1,0 +1,1 @@
+../../../licenses/naiveproxy-BSD-3-Clause.txt

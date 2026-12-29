@@ -32,7 +32,7 @@ h2.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
-kanade-client = { path = "../kanade-client" }
+kanade-client = { package = "shirabe-kanade", path = "../kanade-client" }
 h3-quinn.workspace = true
 rcgen.workspace = true
 

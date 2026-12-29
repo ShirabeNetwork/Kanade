@@ -95,7 +95,7 @@ jobs:
           "$PYTHON" scripts/ffi.py programs/example programs/stress
       - name: Rust
         run: |
-          cargo build --release --locked -p kanade-client --example embed
+          cargo build --release --locked -p shirabe-kanade --example embed
           library=$(ls -d "$SDK"/lib/libcronet.*)
           KANADE_LIBCRONET=$library "$PYTHON" scripts/ffi.py target/release/examples/embed
       - uses: actions/setup-go@v5

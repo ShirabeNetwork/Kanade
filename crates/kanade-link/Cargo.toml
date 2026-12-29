@@ -1,11 +1,16 @@
 [package]
-name = "kanade-link"
+name = "shirabe-kanade-link"
 description = "Drives one end of the kanade recovery protocol on tokio"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license-file.workspace = true
-publish.workspace = true
+repository.workspace = true
+keywords = ["kanade", "quic", "tokio"]
+categories = ["network-programming"]
+
+[lib]
+name = "kanade_link"
 
 [dependencies]
 kanade-proto.workspace = true

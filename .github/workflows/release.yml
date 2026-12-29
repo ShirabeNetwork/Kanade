@@ -53,7 +53,7 @@ jobs:
         with:
           persist-credentials: false
       - run: echo "PYTHON=$(command -v python3 || command -v python)" >> "$GITHUB_ENV"
-      - run: cargo build --release --locked -p kanade-client -p kanade-server --target ${{ matrix.triple }}
+      - run: cargo build --release --locked -p shirabe-kanade -p kanade-server --target ${{ matrix.triple }}
       - run: |
           "$PYTHON" scripts/package.py kanade-client ${{ matrix.triple }} ${{ matrix.target }}
       - if: runner.os == 'Linux'

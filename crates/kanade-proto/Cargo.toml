@@ -1,11 +1,16 @@
 [package]
-name = "kanade-proto"
+name = "shirabe-kanade-proto"
 description = "Sans-IO protocol core of kanade: loss recovery, session pairing, tunnel padding, SOCKS5"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license-file.workspace = true
-publish.workspace = true
+repository.workspace = true
+keywords = ["kanade", "quic", "sans-io"]
+categories = ["network-programming"]
+
+[lib]
+name = "kanade_proto"
 
 # No runtime dependencies on purpose: this crate has no sockets, no clock and
 # no random number generator. Callers pass time and entropy in.

@@ -18,7 +18,7 @@ One client, and an `NSURLSession` that uses it. That needs iOS 17 or macOS 14. O
 
 ```objc
 #import <Kanade/Kanade.h>
-#import <Network/Network.h>
+#import <Network/NSURLSession+Network.h>
 
 static NSString *advice(NSError *error) {
     if (![error.domain isEqualToString:KNDErrorDomain]) {
