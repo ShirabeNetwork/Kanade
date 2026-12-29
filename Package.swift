@@ -15,12 +15,12 @@ let libraries: [Target] =
             .binaryTarget(
                 name: "CKanade",
                 url: "https://github.com/ShirabeNetwork/Kanade/releases/download/v0.4.0-beta/CKanade.xcframework.zip",
-                checksum: "0000000000000000000000000000000000000000000000000000000000000000"
+                checksum: "6417dafd6cfe699a18ead32cc73bb9133dd081ef78b0d26f901efb27affa380e"
             ),
             .binaryTarget(
                 name: "Cronet",
                 url: "https://github.com/ShirabeNetwork/Kanade-Cronet/releases/download/v154.0.8037.49-3/Cronet.xcframework.zip",
-                checksum: "0000000000000000000000000000000000000000000000000000000000000000"
+                checksum: "16f6339261cdf3d4cf14d7c779cb49e477f2a2b5fb511f9fa9aa7811a57fd250"
             ),
         ]
     }
