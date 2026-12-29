@@ -39,6 +39,8 @@
 | `kanade-maven-*.zip`, for Kotlin and Java | | | | ✓ | |
 | `CKanade.xcframework.zip`, for the Swift package | | ✓ | | | ✓ |
 
+On macOS and Linux, Homebrew has both programs of this beta together with libcronet: `brew install shirabenetwork/tap/kanade-beta`. `shirabenetwork/tap/kanade` stays at the stable version.
+
 **`kanade-client` also needs libcronet**, which has archives of its own: [Kanade-Cronet v154.0.8037.49-3](https://github.com/ShirabeNetwork/Kanade-Cronet/releases/tag/v154.0.8037.49-3). Take `libcronet-154.0.8037.49-<system>-<processor>.tar.gz` for the same system and processor, and put `libcronet.so`, `libcronet.dylib` or `libcronet.dll` next to `client.toml`, which already names it. The one that 0.3.1 names works too. All packages of the library come with it.
 
 - **Linux:** glibc 2.34 or newer, as in Debian 12, Ubuntu 22.04 and RHEL 9.

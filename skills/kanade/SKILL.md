@@ -29,12 +29,13 @@ Before an upgrade, read the [notes of every release](https://github.com/ShirabeN
 ### Option A — Homebrew (macOS 13+ arm64/x64 & Linux x64/arm64, Recommended)
 
 ```sh
-brew install shirabenetwork/tap/kanade
+brew install shirabenetwork/tap/kanade        # stable
+# or: brew install shirabenetwork/tap/kanade-beta   (the newest version, betas included)
 # Inspect the installed libcronet library path (printed in caveats):
-brew info kanade
+brew info kanade    # or kanade-beta
 ```
 
-The formula follows stable versions, so it has no private networks yet. Those need the 0.4.0-beta archives (Option B).
+Only one of the two can be installed. Take the stable one unless the user wants something that only a beta has, such as private networks. To switch, `brew uninstall` the other first, then change `[cronet] library` in `client.toml`: the path has the name of the formula in it.
 
 - **macOS:** installs `kanade-client` + `libcronet.dylib`.
 - **Linux:** installs `kanade-client`, `kanade-server`, and `libcronet.so`.

@@ -45,7 +45,8 @@ UDP 经由 QUIC Datagram 传输，单个丢包不会阻塞后续数据包，适�
 在 macOS（13+）或 Linux 上通过 Homebrew 安装（自带匹配的 `libcronet`）：
 
 ```sh
-brew install shirabenetwork/tap/kanade
+brew install shirabenetwork/tap/kanade        # 正式版
+brew install shirabenetwork/tap/kanade-beta   # 或最新版本，含 beta
 ```
 
 或从 [Releases](https://github.com/ShirabeNetwork/Kanade/releases) 下载预编译归档（客户端支持 Linux/macOS x64 与 arm64 及 Windows x64；服务端支持 Linux），也可使用 Rust 1.88+、C 编译器与 CMake 从源码编译：
@@ -94,7 +95,7 @@ kanade-client --config client.toml --from-uri < link.txt
 - **两道权限。** 服务器决定哪个用户能进入哪个内网，网关决定哪台设备能访问哪个地址和端口。
 - **服务器看不到内容。** 两端客户端之间另有一层 TLS，密钥由你自己在设备之间传递。这部分还没有经过项目以外的人审查。
 
-不配置就完全不启用。两端客户端和服务器都需要 [0.4.0-beta](https://github.com/ShirabeNetwork/Kanade/releases/tag/v0.4.0-beta)，Homebrew 里暂时还没有。三方的配置见手册的 [Private networks](docs/manual.md#private-networks-experimental) 一节（英文）；[Skill](skills/kanade/references/private-networks.md) 里有分步做法、检查方法和报错说明。
+不配置就完全不启用。两端客户端和服务器都需要 [0.4.0-beta](https://github.com/ShirabeNetwork/Kanade/releases/tag/v0.4.0-beta)，在 Homebrew 里是 `kanade-beta`。三方的配置见手册的 [Private networks](docs/manual.md#private-networks-experimental) 一节（英文）；[Skill](skills/kanade/references/private-networks.md) 里有分步做法、检查方法和报错说明。
 
 ## 嵌入你自己的程序
 

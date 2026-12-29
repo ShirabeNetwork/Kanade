@@ -26,11 +26,12 @@ loss = "b2on"
 
 [cronet]
 # Homebrew macOS Apple Silicon example:
-#   /opt/homebrew/opt/kanade/libexec/libcronet.dylib
+#   /opt/homebrew/opt/kanade/libexec/libcronet/libcronet.dylib
 # Homebrew macOS Intel example:
-#   /usr/local/opt/kanade/libexec/libcronet.dylib
+#   /usr/local/opt/kanade/libexec/libcronet/libcronet.dylib
 # Homebrew Linux example:
-#   /home/linuxbrew/.linuxbrew/opt/kanade/libexec/libcronet.so
+#   /home/linuxbrew/.linuxbrew/opt/kanade/libexec/libcronet/libcronet.so
+# For the formula kanade-beta, write kanade-beta in place of kanade.
 library = "libcronet.so"
 
 # Local SOCKS5 listener (TCP CONNECT + UDP ASSOCIATE)

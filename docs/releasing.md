@@ -24,7 +24,7 @@ It is if somebody has to change anything besides the version, or if an old and a
    | `Package.swift` | the address and checksum of `CKanade.xcframework.zip`, and of `Cronet.xcframework.zip` if libcronet is another one. The workflow `ffi` makes the first and prints its checksum. A release with another one stops before it is published. |
    | `crates/kanade-client/README.md`, `docs/integration/*.md`, `README*.md` | the version in the commands |
    | `skills/kanade/SKILL.md` and its references | the version in the commands, `compatibility`, and which versions work together |
-   | [the Homebrew formula](https://github.com/ShirabeNetwork/homebrew-tap) | after the release, only for stable versions |
+   | [the Homebrew formulas](https://github.com/ShirabeNetwork/homebrew-tap) | after the release: a stable version into `kanade` and `kanade-beta`, a beta only into `kanade-beta` |
 
 3. **If the wire format or the configuration changes**, also `crates/kanade-proto/src/version.rs`, `min_version` in `examples/`, in the manual and in the skill, `skills/kanade/scripts/verify-deployment.py`, and the warning at the top of both READMEs. An old part has to refuse with a message that says what to do, and not fail in some other way.
 4. **If the C API changes**, raise `KANADE_API_VERSION` and change all packages around it and their guides in the same commit.
@@ -39,5 +39,7 @@ Go and Rust by hand, from the same commit:
 git tag ffi/go/v<version> 'v<version>^{}' && git push origin ffi/go/v<version>
 cargo publish --locked -p shirabe-kanade-proto -p shirabe-kanade-link -p shirabe-kanade
 ```
+
+Homebrew has two lines, `kanade` for stable versions and `kanade-beta` for the newest of all, so every release goes there too. In [its repository](https://github.com/ShirabeNetwork/homebrew-tap#update-a-formula), `update.py` writes the release into a formula, and the workflow installs and tests both.
 
 At last, install each package as its guide says.

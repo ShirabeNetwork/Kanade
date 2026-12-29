@@ -45,7 +45,8 @@ The client offers two loss modes for HTTP/3 uploads.
 Install via Homebrew on macOS (13+) or Linux (bundles a matching `libcronet`):
 
 ```sh
-brew install shirabenetwork/tap/kanade
+brew install shirabenetwork/tap/kanade        # stable
+brew install shirabenetwork/tap/kanade-beta   # or the newest version, betas included
 ```
 
 Or download prebuilt archives from [releases](https://github.com/ShirabeNetwork/Kanade/releases) (client for Linux and macOS x64/arm64 and Windows x64; server for Linux), or build both with a stable Rust toolchain (1.88 or later), a C compiler and CMake:
@@ -94,7 +95,7 @@ laptop ──► kanade-server ◄── client at home, the gateway ──► 1
 - **Two locks.** The server says which user may enter which network. The gateway says which device may reach which address and port.
 - **The server cannot read it.** The two clients have a TLS session of their own, with keys that you carry from one to the other. Nobody outside this project has reviewed this yet.
 
-Without configuration, nothing of this is active. Both clients and the server need [0.4.0-beta](https://github.com/ShirabeNetwork/Kanade/releases/tag/v0.4.0-beta); Homebrew does not have it yet. The section [Private networks](docs/manual.md#private-networks-experimental) of the manual has the configuration of all three. The [skill](skills/kanade/references/private-networks.md) has it step by step, with checks and errors.
+Without configuration, nothing of this is active. Both clients and the server need [0.4.0-beta](https://github.com/ShirabeNetwork/Kanade/releases/tag/v0.4.0-beta), which is `kanade-beta` in Homebrew. The section [Private networks](docs/manual.md#private-networks-experimental) of the manual has the configuration of all three. The [skill](skills/kanade/references/private-networks.md) has it step by step, with checks and errors.
 
 ## Inside of your own program
 
