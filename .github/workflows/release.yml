@@ -161,3 +161,24 @@ jobs:
       - run: scripts/github-packages.sh dist/kanade-maven-*.zip
         env:
           GITHUB_TOKEN: ${{ github.token }}
+
+  # The same for nuget.org. It trusts this file in this repository, so there is
+  # no key (Trusted Publishing). The user is the owner of the package there.
+  nuget:
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: dist
+      - uses: NuGet/login@v1
+        id: login
+        with:
+          user: chen234
+      - run: dotnet nuget push dist/ShirabeNetwork.Kanade.*.nupkg --source https://api.nuget.org/v3/index.json --api-key "$KEY"
+        env:
+          KEY: ${{ steps.login.outputs.NUGET_API_KEY }}

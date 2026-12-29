@@ -31,12 +31,13 @@ It is if somebody has to change anything besides the version, or if an old and a
 
 ## Publish
 
-Pushing the tag `v<version>` makes the release and puts the package for Android into GitHub Packages. Nothing published can be replaced, only followed by a newer version. The others by hand, from the same commit:
+Pushing the tag `v<version>` makes the release, and puts the package for Android into GitHub Packages and the one for C# on nuget.org. If one of the last two fails, run only that job again. Nothing published can be replaced, only followed by a newer version. nuget.org has no key for this: it trusts `release.yml` of this repository, so a new name for that file needs a new policy there.
+
+Go and Rust by hand, from the same commit:
 
 ```sh
 git tag ffi/go/v<version> 'v<version>^{}' && git push origin ffi/go/v<version>
 cargo publish --locked -p shirabe-kanade-proto -p shirabe-kanade-link -p shirabe-kanade
-dotnet nuget push ShirabeNetwork.Kanade.<version>.nupkg --source https://api.nuget.org/v3/index.json --api-key <key>
 ```
 
 At last, install each package as its guide says.
