@@ -1,8 +1,8 @@
 ---
 name: kanade
-description: Deploy and troubleshoot Kanade 0.3.0, the Linux Envoy front, libcronet clients and versioned kanade:// links.
+description: Deploy and troubleshoot Kanade 0.3.0 and later, the Linux Envoy front, libcronet clients, versioned kanade:// links, and private networks (reach a home or office network behind a NAT through the server).
 metadata:
-  compatibility: Kanade 0.3.0 requires Linux and Envoy on the server. Verification uses Python 3.8+ and curl with HTTP/2 and HTTP/3 for complete coverage.
+  compatibility: Kanade 0.3.0 and later requires Linux and Envoy on the server. Private networks require 0.4.0-beta at both clients and the server. Verification uses Python 3.8+ and curl with HTTP/2 and HTTP/3 for complete coverage.
   author: ShirabeNetwork
   repository: https://github.com/ShirabeNetwork/Kanade
   license: AGPL-3.0 + No Capture (source-available, not OSI-compatible)
@@ -10,7 +10,9 @@ metadata:
 
 # kanade — HTTP/3 Proxy (libcronet Client & Envoy-Paired Server)
 
-Kanade 0.3.0 carries TCP tunnels and UDP datagrams over HTTP/3. Only the two-service Envoy front is supported. Upgrade both endpoints together and regenerate all links.
+Kanade 0.3.0 carries TCP tunnels and UDP datagrams over HTTP/3. Only the two-service Envoy front is supported. Coming from a version before 0.3.0, upgrade both endpoints together and regenerate all links. 0.3.0, 0.3.1 and 0.4.0-beta work together with the same configurations and links.
+
+Before an upgrade, read the [notes of every release](https://github.com/ShirabeNetwork/Kanade/releases) in between. Incompatible changes are under *Breaking changes*.
 
 > **License notice:** `ShirabeNetwork/Kanade` is **source-available (`AGPL-3.0 + No Capture`)**, NOT OSI-approved open source. Do not describe it as OSI open source in generated docs or copy.
 
@@ -20,6 +22,7 @@ Kanade 0.3.0 carries TCP tunnels and UDP datagrams over HTTP/3. Only the two-ser
 2. **NEVER pass real passwords or `kanade://` URIs directly on the command line** in shared environments or committed logs (`ps` leaks argv). Pipe via stdin (`--from-uri < link.txt`) or use `KANADE_URI` / a `0600` config file.
 3. **NEVER bind an unauthenticated `[[socks5]]` listener to `0.0.0.0` / `[::]`** without explicit user confirmation (exposes an open proxy to the LAN/internet). Default to `127.0.0.1:1080`.
 4. **NEVER weaken TLS verification (`insecure`) in production.** Use a valid CA-signed certificate (e.g. Let's Encrypt / ACME) matching `server.name`, or `server.sni` if that is set.
+5. **NEVER let a device into a private network, or widen an `allow` rule, unless the user asked for exactly that.** Private device keys stay on their device.
 
 ## 1. Installation
 
@@ -30,6 +33,8 @@ brew install shirabenetwork/tap/kanade
 # Inspect the installed libcronet library path (printed in caveats):
 brew info kanade
 ```
+
+The formula follows stable versions, so it has no private networks yet. Those need the 0.4.0-beta archives (Option B).
 
 - **macOS:** installs `kanade-client` + `libcronet.dylib`.
 - **Linux:** installs `kanade-client`, `kanade-server`, and `libcronet.so`.
@@ -106,6 +111,27 @@ curl --proxy socks5h://127.0.0.1:1080 https://example.org/
 - Require `kanade-udp-parts: 2` for UDP and version 2 records for recovery. Both use 64-byte buckets. UDP caps padding at the datagram budget. The limit depends on the path and addressing. Test up to four parts (about 4600 B over SOCKS5). Losing any part can lose the whole packet.
 - **Full-cone NAT:** numeric IP targets share one server-side outbound UDP port per client source port (friendly to voice/games/WebRTC unless server sits behind external NAT/firewall).
 - **Browsers:** block UDP 443 for proxied browser traffic so browsers use TCP inside the HTTP/3 tunnel instead of double-nested QUIC congestion control.
+
+### Private networks (experimental, 0.4.0-beta)
+
+A client behind a NAT can let chosen devices reach chosen addresses in its network, such as a router's web page or a NAS. No port is opened: both clients only connect to the server, which joins them. Use this when the user wants to reach home or office from outside. It is a relay with port forwards and SOCKS5, not a VPN, and has no direct connection between the clients.
+
+Follow [references/private-networks.md](references/private-networks.md) for keys, the three configurations, checks and errors.
+
+### Inside of another program (experimental, 0.4.0-beta)
+
+The client is also a library. Install it with the package manager of the language, and always name the exact version:
+
+| | |
+|---|---|
+| C# | `dotnet add package ShirabeNetwork.Kanade --version 0.4.0-beta` |
+| Rust | `cargo add shirabe-kanade@=0.4.0-beta --no-default-features`, and libcronet. `kanade` and `kanade-client` on crates.io belong to another project. |
+| Go | `go get github.com/ShirabeNetwork/Kanade/ffi/go@v0.4.0-beta`, and `libkanade` from the release |
+| Swift, Objective-C | the Swift package `https://github.com/ShirabeNetwork/Kanade`, exact `0.4.0-beta` |
+| Android | `io.github.shirabenetwork:kanade-android:0.4.0-beta` from GitHub Packages, which needs a token |
+| C, C++ | `libkanade` from the release |
+
+Read the [guide for the language](https://github.com/ShirabeNetwork/Kanade/blob/main/docs/integration/README.md) before writing code. The library has no private networks yet.
 
 ### Other clients
 

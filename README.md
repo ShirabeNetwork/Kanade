@@ -20,7 +20,7 @@ A proxy protocol that reuses Chromium's network stack (`libcronet`) talking HTTP
 - `kanade-proto`, the protocol without any I/O, for other implementations.
 - [`ffi`](ffi/README.md), **experimental**: the client as a library for your program or app, with a C API and packages for Go, C#, Swift, Objective-C, and Kotlin and Java on Android. For Linux, macOS, Windows, Android and iOS. [Third-party integration](docs/integration/README.md) has a guide for each.
 
-Also **experimental**: a client can [let others into its private network](docs/manual.md#private-networks-experimental), for example at home behind a NAT. Both ends only connect to the server, which says per user who may enter what. Without configuration, nothing of this is active.
+Also **experimental**: reach a network behind a NAT, such as the one at home, through your server. See [Private networks](#private-networks).
 
 The 0.3.0 wire format requires padded UDP datagrams and version 2 recovery records. Each uses 64-byte buckets. UDP padding is capped by the available datagram space. Sizes are less precise, but timing and traffic volume remain visible.
 
@@ -81,10 +81,41 @@ kanade-server --config server.toml --link proxy.example.org > link.txt
 kanade-client --config client.toml --from-uri < link.txt
 ```
 
+## Private networks
+
+**Experimental, from 0.4.0-beta on.** A client at home or in an office, behind a NAT, can let your other devices reach what is in its network, such as the web page of the router, a NAS or a DNS server:
+
+```text
+laptop ──► kanade-server ◄── client at home, the gateway ──► 192.168.1.1:80
+```
+
+- **No open port.** Both clients only connect to your server, which joins them. All traffic goes through the server; there is no direct connection between the clients and no hole punching.
+- **TCP and UDP** to IPv4 addresses, through a port forward or a SOCKS5 proxy. It is not a VPN.
+- **Two locks.** The server says which user may enter which network. The gateway says which device may reach which address and port.
+- **The server cannot read it.** The two clients have a TLS session of their own, with keys that you carry from one to the other. Nobody outside this project has reviewed this yet.
+
+Without configuration, nothing of this is active. Both clients and the server need [0.4.0-beta](https://github.com/ShirabeNetwork/Kanade/releases/tag/v0.4.0-beta); Homebrew does not have it yet. The section [Private networks](docs/manual.md#private-networks-experimental) of the manual has the configuration of all three. The [skill](skills/kanade/references/private-networks.md) has it step by step, with checks and errors.
+
+## Inside of your own program
+
+**Experimental, from 0.4.0-beta on.** Install the client as a library with the package manager of your language:
+
+| | |
+|---|---|
+| C# | `dotnet add package ShirabeNetwork.Kanade --version 0.4.0-beta` |
+| Rust | `cargo add shirabe-kanade@=0.4.0-beta --no-default-features` |
+| Go | `go get github.com/ShirabeNetwork/Kanade/ffi/go@v0.4.0-beta` |
+| Swift, Objective-C | the Swift package `https://github.com/ShirabeNetwork/Kanade`, exact version `0.4.0-beta` |
+| Android | `io.github.shirabenetwork:kanade-android:0.4.0-beta`, from GitHub Packages |
+
+C, Go and Rust need one more file. [The guides](docs/integration/README.md) say which, and go on to the first request and the handling of errors.
+
 ## Documentation
 
 - [Technical manual](docs/manual.md) — every option, the wire protocol with test vectors, what the design does and does not protect against, and the measurements behind the defaults.
 - [Agent Skill (`skills/kanade/SKILL.md`)](skills/kanade/SKILL.md) — deployment, link generation, and troubleshooting reference.
+- [Third-party integration](docs/integration/README.md) — kanade inside of your own program, one guide per language.
+- [Releases](https://github.com/ShirabeNetwork/Kanade/releases) — what is new. Incompatible changes are under *Breaking changes*, with what to do.
 - [Self-hosting guide on docs.shirabe.de](https://docs.shirabe.de/proxy/proxy-protocols/kanade)
 
 ## Credits, License, No-Capture Exclusion, and Moral Declaration

@@ -2,25 +2,25 @@
 
 How to put a kanade client inside of your own program or app, one guide for each way to do it. Each goes from the installation over the first request to the handling of errors, and needs none of the others.
 
-| Your program | Guide | What you install |
-|---|---|---|
-| C, C++, and languages that can call C | [c.md](c.md) | `libkanade-<version>-<system>-<processor>` |
-| Go | [go.md](go.md) | the same, and a Go module |
-| C#, .NET 8 or later | [csharp.md](csharp.md) | a NuGet package |
-| Android, in Kotlin or Java | [android.md](android.md) | a Maven repository with an AAR |
-| iOS and macOS, in Swift | [swift.md](swift.md) | a Swift package |
-| iOS and macOS, in Objective-C | [objective-c.md](objective-c.md) | the same Swift package |
-| Rust | [rust.md](rust.md) | a crate, and libcronet |
+| Your program | Guide | Install it with | |
+|---|---|---|---|
+| C#, .NET 8 or later | [csharp.md](csharp.md) | [NuGet](https://www.nuget.org/packages/ShirabeNetwork.Kanade) | `dotnet add package ShirabeNetwork.Kanade --version 0.4.0-beta` |
+| Android, in Kotlin or Java | [android.md](android.md) | Gradle, from [GitHub Packages](https://github.com/ShirabeNetwork/Kanade/packages) | `implementation("io.github.shirabenetwork:kanade-android:0.4.0-beta")` |
+| iOS and macOS, in Swift | [swift.md](swift.md) | the Swift Package Manager | `.package(url: "https://github.com/ShirabeNetwork/Kanade", exact: "0.4.0-beta")` |
+| iOS and macOS, in Objective-C | [objective-c.md](objective-c.md) | the same, in Xcode | |
+| Rust | [rust.md](rust.md) | Cargo, from [crates.io](https://crates.io/crates/shirabe-kanade) | `cargo add shirabe-kanade@=0.4.0-beta --no-default-features` |
+| Go | [go.md](go.md) | Go modules | `go get github.com/ShirabeNetwork/Kanade/ffi/go@v0.4.0-beta` |
+| C, C++, and languages that can call C | [c.md](c.md) | an archive from the [releases](https://github.com/ShirabeNetwork/Kanade/releases) | |
 
-C# has its package on [nuget.org](https://www.nuget.org/packages/ShirabeNetwork.Kanade), Rust on [crates.io](https://crates.io/crates/shirabe-kanade), Android on [GitHub Packages](https://github.com/ShirabeNetwork/Kanade/packages), and Go gets the module from this repository. Everything else comes from the [releases](https://github.com/ShirabeNetwork/Kanade/releases).
+The packages for C#, Android, iOS and macOS have everything in them. Go needs the archive for C too, and Rust needs libcronet; their guides say where to get it. For Android, GitHub wants an account. The guide has a way without one.
 
-**All of this is experimental.** It may change in incompatible ways, so name the exact version. What goes over the network is that of 0.3.0, so every server from 0.3.0 on works with it.
+**All of this is experimental.** It may change in incompatible ways, so name the exact version, and read the [notes of the release](https://github.com/ShirabeNetwork/Kanade/releases) before you take a newer one: what you have to change is under *Breaking changes*. What goes over the network is that of 0.3.0, so every server from 0.3.0 on works with it.
 
 ## What you get
 
 Your program gives the library a server and a login, and gets a SOCKS5 proxy for TCP and UDP on a port of its own, or ports that lead to one target each. You point your HTTP client, or whatever else you have, at that port. When you stop the client, the ports are free and all connections are closed.
 
-There is no VPN, no routing and no DNS in it. If your program needs a VPN, it has to turn packets into connections to the SOCKS5 proxy itself.
+There is no VPN, no routing and no DNS in it, and no [private networks](../manual.md#private-networks-experimental) yet. If your program needs a VPN, it has to turn packets into connections to the SOCKS5 proxy itself.
 
 You also need a server. [The manual](../manual.md#2-running-the-server) says how to run one.
 

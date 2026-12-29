@@ -20,7 +20,7 @@
 - `kanade-proto`：无 I/O 协议核心库，供其他实现接入。
 - [`ffi`](ffi/README.md)（**实验性**）：把客户端作为库嵌入你自己的程序或 App，提供 C API，以及 Go、C#、Swift、Objective-C 的包和 Android 上的 Kotlin、Java 包，支持 Linux、macOS、Windows、Android 和 iOS。每种语言的接入方法见[第三方集成指南](docs/integration/README.md)（英文），从安装写到调用和错误处理。
 
-另一项**实验性**功能：客户端可以[让其他客户端进入它所在的内网](docs/manual.md#private-networks-experimental)，例如家里 NAT 后面的网络。两端都只连接服务器，由服务器按用户决定谁能进入哪里。不配置就完全不启用。
+另一项**实验性**功能是**内网穿透**：通过你的服务器访问 NAT 后面的网络，例如家里的内网。见[内网穿透（Private networks）](#内网穿透private-networks)。
 
 0.3.0 协议格式要求对 UDP 数据报和第 2 版恢复记录进行 64 字节桶填充（UDP 填充受可用数据报空间限制）。包长粒度更粗，但时序与流量体积仍可见。
 
@@ -81,10 +81,41 @@ kanade-server --config server.toml --link proxy.example.org > link.txt
 kanade-client --config client.toml --from-uri < link.txt
 ```
 
+## 内网穿透（Private networks）
+
+**实验性，0.4.0-beta 起提供。** 放在家里或办公室 NAT 后面的客户端，可以让你的其他设备访问它所在的内网，例如路由器的管理页面、NAS 或 DNS 服务器：
+
+```text
+笔记本 ──► kanade-server ◄── 家里的客户端（网关）──► 192.168.1.1:80
+```
+
+- **不开放端口。** 两端客户端都只连接你的服务器，由服务器把它们接到一起。流量全部经过服务器，客户端之间不直连，也不打洞。
+- **支持 TCP 和 UDP**，目标是 IPv4 地址，通过端口转发或 SOCKS5 使用。它不是 VPN。
+- **两道权限。** 服务器决定哪个用户能进入哪个内网，网关决定哪台设备能访问哪个地址和端口。
+- **服务器看不到内容。** 两端客户端之间另有一层 TLS，密钥由你自己在设备之间传递。这部分还没有经过项目以外的人审查。
+
+不配置就完全不启用。两端客户端和服务器都需要 [0.4.0-beta](https://github.com/ShirabeNetwork/Kanade/releases/tag/v0.4.0-beta)，Homebrew 里暂时还没有。三方的配置见手册的 [Private networks](docs/manual.md#private-networks-experimental) 一节（英文）；[Skill](skills/kanade/references/private-networks.md) 里有分步做法、检查方法和报错说明。
+
+## 嵌入你自己的程序
+
+**实验性，0.4.0-beta 起提供。** 用你所用语言的包管理器安装客户端库：
+
+| | |
+|---|---|
+| C# | `dotnet add package ShirabeNetwork.Kanade --version 0.4.0-beta` |
+| Rust | `cargo add shirabe-kanade@=0.4.0-beta --no-default-features` |
+| Go | `go get github.com/ShirabeNetwork/Kanade/ffi/go@v0.4.0-beta` |
+| Swift、Objective-C | Swift 包 `https://github.com/ShirabeNetwork/Kanade`，精确版本 `0.4.0-beta` |
+| Android | `io.github.shirabenetwork:kanade-android:0.4.0-beta`，在 GitHub Packages |
+
+C、Go 和 Rust 还需要另外下载一个文件，[集成指南](docs/integration/README.md)（英文）里写了是哪个，也写了如何发出第一个请求和处理错误。
+
 ## 文档
 
 - [技术手册 (`docs/manual.md`)](docs/manual.md) — 全部配置项、带测试向量的协议规范、防护范围与局限，以及默认参数背后的实测数据。
 - [Agent Skill (`skills/kanade/SKILL.md`)](skills/kanade/SKILL.md) — 部署、生成链接与排障指引。
+- [第三方集成指南](docs/integration/README.md)（英文）— 把 kanade 嵌入你自己的程序，每种语言一篇。
+- [Releases](https://github.com/ShirabeNetwork/Kanade/releases) — 每个版本的变化。不兼容的改动写在 *Breaking changes* 下，并说明该怎么改。
 - [docs.shirabe.de 自建文档](https://docs.shirabe.de/proxy/proxy-protocols/kanade)
 
 ## 致谢、许可证、反垄断排除条款与道义宣言

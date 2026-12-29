@@ -48,6 +48,8 @@ listen = "127.0.0.1:1080"
 # [[forward_udp]]
 # listen = "127.0.0.1:5353"
 # target = "192.0.2.53:53"
+
+# With `via = "<ID>"`, a listener leads into a private network. See private-networks.md.
 ```
 
 Run with config file:
