@@ -12,7 +12,7 @@ How to put a kanade client inside of your own program or app, one guide for each
 | iOS and macOS, in Objective-C | [objective-c.md](objective-c.md) | the same Swift package |
 | Rust | [rust.md](rust.md) | a crate, and libcronet |
 
-C# has its package on [nuget.org](https://www.nuget.org/packages/ShirabeNetwork.Kanade), Rust on [crates.io](https://crates.io/crates/shirabe-kanade), and Go gets the module from this repository. Everything else comes from the [releases](https://github.com/ShirabeNetwork/Kanade/releases). Nothing is on Maven Central yet.
+C# has its package on [nuget.org](https://www.nuget.org/packages/ShirabeNetwork.Kanade), Rust on [crates.io](https://crates.io/crates/shirabe-kanade), Android on [GitHub Packages](https://github.com/ShirabeNetwork/Kanade/packages), and Go gets the module from this repository. Everything else comes from the [releases](https://github.com/ShirabeNetwork/Kanade/releases).
 
 **All of this is experimental.** It may change in incompatible ways, so name the exact version. What goes over the network is that of 0.3.0, so every server from 0.3.0 on works with it.
 

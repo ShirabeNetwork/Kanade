@@ -6,7 +6,14 @@ For Android 7.0 (API 24) or later on arm64, arm and x64. Tested in emulators wit
 
 ## Install
 
-The package is not on Maven Central. Download `kanade-maven-0.4.0-beta.zip` from the [release](https://github.com/ShirabeNetwork/Kanade/releases/tag/v0.4.0-beta) and unpack it into a directory of your project, here `kanade-maven`. It is a Maven repository:
+The package is in the Maven registry of GitHub Packages. GitHub lets nobody download from there without an account, though the package is public. If you do not want that, [take it from the release](#without-an-account-at-github).
+
+Make a [personal access token (classic)](https://github.com/settings/tokens) with the scope `read:packages` and nothing else, and put it into `~/.gradle/gradle.properties`. That is outside of your project, so it does not get into the repository:
+
+```properties
+kanadeUsername=your name at GitHub
+kanadePassword=the token
+```
 
 ```kotlin
 // settings.gradle.kts
@@ -15,7 +22,10 @@ dependencyResolutionManagement {
         google()
         mavenCentral()
         maven {
-            url = uri("kanade-maven")
+            // Gradle reads kanadeUsername and kanadePassword because of this name.
+            name = "kanade"
+            url = uri("https://maven.pkg.github.com/ShirabeNetwork/Kanade")
+            credentials(PasswordCredentials::class)
             content { includeGroup("io.github.shirabenetwork") }
         }
     }
@@ -30,6 +40,17 @@ dependencies {
 ```
 
 The package has everything in it: the native libraries, the permission to use the network, and the rules for R8. An App Bundle gives each phone only the libraries for its processor.
+
+### Without an account at GitHub
+
+Download `kanade-maven-0.4.0-beta.zip` from the [release](https://github.com/ShirabeNetwork/Kanade/releases/tag/v0.4.0-beta) and unpack it into a directory of your project, here `kanade-maven`. It is a Maven repository with the same files. In `settings.gradle.kts`, use it in place of the other:
+
+```kotlin
+maven {
+    url = uri("kanade-maven")
+    content { includeGroup("io.github.shirabenetwork") }
+}
+```
 
 ## Use it
 
@@ -239,7 +260,9 @@ The native libraries need no setting for phones with pages of 16 kB. The licence
 
 | What you see | Why |
 |---|---|
-| `Could not find io.github.shirabenetwork:kanade-android` | `uri("kanade-maven")` is not the directory that has `io/` in it. |
+| `Gradle properties are missing for 'kanade' credentials` | `kanadeUsername` and `kanadePassword` are not in `~/.gradle/gradle.properties`. |
+| `Received status code 401` or `403`, for `maven.pkg.github.com` | The token has expired, does not have `read:packages`, or is a fine-grained one. GitHub Packages only takes the classic ones. |
+| `Could not find io.github.shirabenetwork:kanade-android` | With the package from the release: `uri("kanade-maven")` is not the directory that has `io/` in it. |
 | `UnsatisfiedLinkError` | The phone or emulator is one with x86 without 64 bit, or `abiFilters` leave its processor out. |
 | `NetworkOnMainThreadException`, or the app does not respond | Something is called on the main thread. |
 | `SOCKS : authentication failed` | The `Authenticator` is not set, or something else in the app has replaced it. |

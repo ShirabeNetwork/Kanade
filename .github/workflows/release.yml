@@ -140,3 +140,24 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+
+  # A job of its own: when it fails, the release is there already, and it can
+  # run again without the rest.
+  maven:
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: dist
+      - run: scripts/github-packages.sh dist/kanade-maven-*.zip
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
