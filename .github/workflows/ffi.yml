@@ -383,6 +383,8 @@ jobs:
           swift build -Xcc -Werror --build-tests
           swift test list --skip-build | tee tests
           [ "$(wc -l <tests)" -eq 4 ]
+          # This counts lost packets, which the start of the simulator causes too.
+          scripts/simulator.sh calm
           python3 scripts/ffi.py .build/debug/kanade-example "swift test --skip-build"
       - name: iPhone
         run: |

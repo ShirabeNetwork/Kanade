@@ -1,0 +1,247 @@
+# kanade on Android, in Kotlin and Java
+
+[All integrations](README.md) · **Experimental**
+
+For Android 7.0 (API 24) or later on arm64, arm and x64. Tested in emulators with Android 11 and 15, not yet on a real phone.
+
+## Install
+
+The package is not on Maven Central. Download `kanade-maven-0.4.0-beta.zip` from the [release](https://github.com/ShirabeNetwork/Kanade/releases/tag/v0.4.0-beta) and unpack it into a directory of your project, here `kanade-maven`. It is a Maven repository:
+
+```kotlin
+// settings.gradle.kts
+dependencyResolutionManagement {
+    repositories {
+        google()
+        mavenCentral()
+        maven {
+            url = uri("kanade-maven")
+            content { includeGroup("io.github.shirabenetwork") }
+        }
+    }
+}
+```
+
+```kotlin
+// build.gradle.kts of the app
+dependencies {
+    implementation("io.github.shirabenetwork:kanade-android:0.4.0-beta")
+}
+```
+
+The package has everything in it: the native libraries, the permission to use the network, and the rules for R8. An App Bundle gives each phone only the libraries for its processor.
+
+## Use it
+
+One client for the whole app, and an OkHttp that uses it:
+
+```kotlin
+import io.github.shirabenetwork.kanade.KanadeClient
+import io.github.shirabenetwork.kanade.KanadeConfig
+import io.github.shirabenetwork.kanade.KanadeServer
+import io.github.shirabenetwork.kanade.KanadeSocks5
+import java.net.Authenticator
+import java.net.InetSocketAddress
+import java.net.PasswordAuthentication
+import java.net.Proxy
+import java.util.UUID
+import okhttp3.OkHttpClient
+
+/** Both functions block, so not on the main thread. */
+object Tunnel {
+    // Without a login, every app on the phone could use the server.
+    private val login = UUID.randomUUID().toString()
+    private var client: KanadeClient? = null
+
+    /** Throws a KanadeException if it does not start within 10 seconds. */
+    @Synchronized
+    fun start(password: String): OkHttpClient {
+        stop()
+        val config = KanadeConfig(
+            server = KanadeServer("proxy.example.org", username = "alice", password = password),
+            socks5 = listOf(KanadeSocks5(username = "app", password = login)),
+        )
+        val port = KanadeClient.start(config, timeoutMillis = 10_000).also { client = it }.socks5Port()
+
+        // Java has no other way to log in to a SOCKS5 proxy. It is one for the whole app.
+        Authenticator.setDefault(object : Authenticator() {
+            override fun getPasswordAuthentication(): PasswordAuthentication? =
+                if (requestingProtocol == "SOCKS5" && requestingPort == port) {
+                    PasswordAuthentication("app", login.toCharArray())
+                } else {
+                    null
+                }
+        })
+        return OkHttpClient.Builder()
+            .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port)))
+            .build()
+    }
+
+    @Synchronized
+    fun stop() {
+        client?.close()
+        client = null
+    }
+}
+```
+
+And a page through it:
+
+```kotlin
+import io.github.shirabenetwork.kanade.KanadeError
+import io.github.shirabenetwork.kanade.KanadeException
+import java.io.IOException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.Request
+
+fun advice(error: KanadeError): String = when (error) {
+    KanadeError.ARGUMENT, KanadeError.CONFIG -> "check the settings"
+    KanadeError.LISTEN -> "the port is taken"
+    KanadeError.LIBCRONET -> "install this app again"
+    KanadeError.UNREACHABLE -> "check the network and try again"
+    KanadeError.REFUSED -> "check the user name and the password"
+    else -> "please report this" // INTERNAL, and what later versions add
+}
+
+suspend fun load(password: String): String = withContext(Dispatchers.IO) {
+    try {
+        val request = Request.Builder().url("https://example.com/").build()
+        Tunnel.start(password).newCall(request).execute().use { it.body?.string().orEmpty() }
+    } catch (e: KanadeException) {
+        "${e.message}: ${advice(e.error)}"
+    } catch (e: IOException) {
+        "The page did not load: ${e.message}"
+    }
+}
+```
+
+OkHttp leaves names to a SOCKS proxy, so nothing is looked up outside of the tunnel. `HttpURLConnection` works too, with `url.openConnection(proxy)`.
+
+In Java, all settings have to be there:
+
+```java
+KanadeServer server = new KanadeServer("proxy.example.org", "alice", password, 443, null, null, null);
+KanadeSocks5 socks5 = new KanadeSocks5(0, "127.0.0.1", "app", login);
+KanadeConfig config = new KanadeConfig(
+        server, Collections.singletonList(socks5), Collections.emptyList(), Collections.emptyList(),
+        null, null, null, null);
+try (KanadeClient client = KanadeClient.start(config, 10_000)) {
+    int port = client.socks5Port();
+    // ...
+} catch (KanadeException e) {
+    Log.w("app", e.getError() + ": " + e.getMessage());
+}
+```
+
+### More settings
+
+- `KanadeConfig(link = "kanade://…")` takes the server from a link instead.
+- `forward` and `forwardUdp` open ports that lead to one target each, for libraries that know no SOCKS5. `client.forwardPort()` is the first of them.
+- `file` reads a configuration file of `kanade-client`. Private networks need that.
+
+## Errors
+
+`start` and `check` throw a `KanadeException` with an `error`:
+
+| Error | Meaning | What to do |
+|---|---|---|
+| `ARGUMENT` | A setting is not what it should be, such as a name instead of an IP address. | If the user typed it, ask again. |
+| `CONFIG` | A setting is missing or wrong. | The same. |
+| `LISTEN` | The port is most likely taken, for example by another app. | Use port 0 and `socks5Port()`. |
+| `LIBCRONET` | libcronet is not there or does not start. | The APK is incomplete. |
+| `UNREACHABLE` | The server does not answer, or has another certificate. | Try again later. |
+| `REFUSED` | The server does not accept the login, or is no kanade server. | Ask for the login. Do not try again with the same one. |
+| `INTERNAL` | A mistake in the library. | Report it. |
+
+After `start` has thrown, nothing is left running. A client that has been closed throws an `IllegalStateException` from `check`. If the client runs but a page does not load, OkHttp throws its usual `IOException`.
+
+An app that may start without a network passes 0 as the time. Then `start` does not ask the server, and the client connects when it is first needed. `check` asks at any time.
+
+For more detail, take the log. The function is called on several threads at once and must not call `KanadeClient`:
+
+```kotlin
+KanadeClient.setLog(KanadeLogLevel.INFO) { level, message -> Log.i("kanade", "$level $message") }
+```
+
+## While it runs
+
+- A client connects again by itself after the network was gone or changed, for example from Wi-Fi to mobile data.
+- `close` closes all connections and returns when that is done. All methods may be called on any thread but the main one.
+- The client lives as long as the process of your app, and Android ends that when it needs the memory.
+
+### In the background
+
+An app that needs the client in the background needs a foreground service, which keeps the process:
+
+```kotlin
+import android.app.Service
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.IBinder
+import androidx.core.app.NotificationChannelCompat
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.app.ServiceCompat
+
+class TunnelService : Service() {
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val channel = NotificationChannelCompat.Builder("tunnel", NotificationManagerCompat.IMPORTANCE_LOW)
+            .setName("Connection")
+            .build()
+        NotificationManagerCompat.from(this).createNotificationChannel(channel)
+        val notification = NotificationCompat.Builder(this, channel.id)
+            .setSmallIcon(android.R.drawable.stat_sys_upload_done)
+            .setContentTitle("Connected")
+            .setOngoing(true)
+            .build()
+        ServiceCompat.startForeground(this, 1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        // If Android ends the process, the client is gone too.
+        return START_NOT_STICKY
+    }
+}
+```
+
+```xml
+<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+<uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+<application>
+    <service
+        android:name=".TunnelService"
+        android:exported="false"
+        android:foregroundServiceType="specialUse">
+        <property
+            android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+            android:value="Keeps the connection to the server of the user" />
+    </service>
+</application>
+```
+
+Start it with `ContextCompat.startForegroundService` while your app is visible, and end it with `stopService`. Google Play looks at every app with this type of service. Nobody has measured yet how well a connection holds while a phone sleeps for hours.
+
+### In a VPN app
+
+The library has no VPN in it, and cannot call `VpnService.protect` for its connection to the server. So keep your own app out of your VPN, or that connection goes in circles:
+
+```kotlin
+builder.addDisallowedApplication(packageName)
+```
+
+## Ship it
+
+The native libraries need no setting for phones with pages of 16 kB. The licences that your app has to pass on are in its assets, below `kanade/`; show them where your app shows licences.
+
+## When it does not work
+
+| What you see | Why |
+|---|---|
+| `Could not find io.github.shirabenetwork:kanade-android` | `uri("kanade-maven")` is not the directory that has `io/` in it. |
+| `UnsatisfiedLinkError` | The phone or emulator is one with x86 without 64 bit, or `abiFilters` leave its processor out. |
+| `NetworkOnMainThreadException`, or the app does not respond | Something is called on the main thread. |
+| `SOCKS : authentication failed` | The `Authenticator` is not set, or something else in the app has replaced it. |
+| `CLEARTEXT communication not permitted` | The website is `http://`. Android wants a setting for that, with or without kanade. |
+| `UNREACHABLE` though the server runs | It needs UDP, by default to port 443. Some networks block that. |

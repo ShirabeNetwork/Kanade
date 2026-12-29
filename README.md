@@ -18,7 +18,7 @@ A proxy protocol that reuses Chromium's network stack (`libcronet`) talking HTTP
 - `kanade-client`, a minimal command line client: SOCKS5 and static port forwards in, for TCP and UDP; HTTP/3 out through libcronet. No routing, no TUN.
 - `kanade-server`, a Linux backend for authenticated TCP and UDP tunnels behind Envoy.
 - `kanade-proto`, the protocol without any I/O, for other implementations.
-- [`ffi`](ffi/README.md), **experimental**: the client as a library for your program or app, with a C API and packages for Go, C#, Swift, Objective-C, and Kotlin and Java on Android. For Linux, macOS, Windows, Android and iOS.
+- [`ffi`](ffi/README.md), **experimental**: the client as a library for your program or app, with a C API and packages for Go, C#, Swift, Objective-C, and Kotlin and Java on Android. For Linux, macOS, Windows, Android and iOS. [Third-party integration](docs/integration/README.md) has a guide for each.
 
 Also **experimental**: a client can [let others into its private network](docs/manual.md#private-networks-experimental), for example at home behind a NAT. Both ends only connect to the server, which says per user who may enter what. Without configuration, nothing of this is active.
 

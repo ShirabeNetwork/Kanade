@@ -2,6 +2,11 @@
 
 **A beta, fully compatible with 0.3.0 and 0.3.1.** It adds two things, both **experimental**: a client can let others into its private network, and the client is now also a library for your own programs and apps, on Android and iOS too. Neither is active unless you use it. If you need neither, stay on 0.3.1.
 
+> [!WARNING]
+> **The two new parts are still very unstable.** If you put kanade into your own program or app and something does not work, please [open an issue](https://github.com/ShirabeNetwork/Kanade/issues), however small it is. We will answer as soon as we can. Thank you very much for trying it and for telling us!
+>
+> **这两项新功能目前还很不稳定。** 如果你在集成 kanade 时遇到任何问题，请尽量[反馈给我们](https://github.com/ShirabeNetwork/Kanade/issues)，再小的问题也可以。我们一定尽快回复，非常感谢！
+
 ### Private networks (experimental)
 
 - A client at home, behind a NAT, can let other clients reach what is in its network, such as the web page of the router. It opens no port: both ends only connect to your server, which joins them. TCP and UDP.
@@ -15,7 +20,7 @@
 - Start a client with a server and a login, get the port of its SOCKS5 proxy, and stop it completely, as often as you like.
 - Linux, macOS, Windows, Android 7.0 or newer and iOS 15 or newer. The versions for phones are tested in emulators, a simulator and a virtual iPhone; **nobody has run them on a real phone yet**.
 - On iOS, a client can also run in a packet tunnel extension, which goes on while the phone is locked. There is an example, but it is no VPN: kanade does not turn packets into connections.
-- [How to use it](https://github.com/ShirabeNetwork/Kanade/blob/v0.4.0-beta/ffi/README.md).
+- [A guide for each language](https://github.com/ShirabeNetwork/Kanade/blob/main/docs/integration/README.md), from the installation to the handling of errors.
 
 ### Compatibility
 
