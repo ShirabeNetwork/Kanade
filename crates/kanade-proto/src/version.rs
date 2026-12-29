@@ -6,13 +6,24 @@ pub const MINIMUM: &str = "0.3.0";
 pub const HEADER: &str = "kanade-version";
 pub const WIRE: &str = "0.3.0";
 
+/// The version of this binary. A pre-release already does what its release
+/// will, so it counts as that.
+const INSTALLED: &str = {
+    let version = env!("CARGO_PKG_VERSION");
+    let mut end = 0;
+    while end < version.len() && version.as_bytes()[end] != b'-' {
+        end += 1;
+    }
+    version.split_at(end).0
+};
+
 /// Stable SemVer triples only. Do not compare version strings lexicographically.
 pub fn check(minimum: &str) -> Result<(), &'static str> {
     let Some(required) = triple(minimum) else {
         return Err("min_version must be a stable MAJOR.MINOR.PATCH string");
     };
     let floor = triple(MINIMUM).expect("valid compatibility floor");
-    let installed = triple(env!("CARGO_PKG_VERSION")).expect("stable package version");
+    let installed = triple(INSTALLED).expect("valid package version");
     if required < floor {
         return Err(
             "obsolete min_version: migrate the configuration and regenerate links for 0.3.0",
@@ -64,9 +75,11 @@ mod tests {
             assert!(check(bad).is_err(), "{bad}");
         }
         assert!(check(MINIMUM).is_ok());
-        assert!(check(env!("CARGO_PKG_VERSION")).is_ok());
+        assert!(check(INSTALLED).is_ok());
         assert!(check("0.3.1").is_ok());
-        assert!(check("0.3.2").is_err());
+        assert!(check("0.4.0").is_ok());
+        assert!(check("0.4.1").is_err());
+        assert!(check("0.4.0-beta").is_err());
         assert!(triple("0.3.10") > triple("0.3.9"));
         assert!(triple("0.10.0") > triple("0.3.0"));
     }

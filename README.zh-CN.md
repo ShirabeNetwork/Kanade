@@ -18,6 +18,9 @@
 - `kanade-client`：极简命令行客户端，本地接收 TCP/UDP 的 SOCKS5 与静态端口转发，出站经由 `libcronet` 走 HTTP/3。无分流，无 TUN。
 - `kanade-server`：运行在 Envoy 后方的 Linux 服务端，承载已认证的 TCP 与 UDP 隧道。
 - `kanade-proto`：无 I/O 协议核心库，供其他实现接入。
+- [`ffi`](ffi/README.md)（**实验性**）：把客户端作为库嵌入你自己的程序或 App，提供 C API，以及 Go、C#、Swift、Objective-C 的包和 Android 上的 Kotlin、Java 包，支持 Linux、macOS、Windows、Android 和 iOS。
+
+另一项**实验性**功能：客户端可以[让其他客户端进入它所在的内网](docs/manual.md#private-networks-experimental)，例如家里 NAT 后面的网络。两端都只连接服务器，由服务器按用户决定谁能进入哪里。不配置就完全不启用。
 
 0.3.0 协议格式要求对 UDP 数据报和第 2 版恢复记录进行 64 字节桶填充（UDP 填充受可用数据报空间限制）。包长粒度更粗，但时序与流量体积仍可见。
 

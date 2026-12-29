@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <RootNamespace>ShirabeNetwork.Kanade</RootNamespace>
+    <AssemblyName>ShirabeNetwork.Kanade</AssemblyName>
+    <Nullable>enable</Nullable>
+    <LangVersion>12</LangVersion>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <IsAotCompatible>true</IsAotCompatible>
+    <Deterministic>true</Deterministic>
+
+    <PackageId>ShirabeNetwork.Kanade</PackageId>
+    <!-- The release passes the version of kanade. -->
+    <Version>0.0.0-dev</Version>
+    <Authors>ShirabeNetwork</Authors>
+    <Description>A kanade client inside of your program. Experimental.</Description>
+    <PackageProjectUrl>https://github.com/ShirabeNetwork/Kanade</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/ShirabeNetwork/Kanade</RepositoryUrl>
+    <PackageLicenseFile>LICENSE</PackageLicenseFile>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <!-- Where scripts/nuget.py put the libraries and their licences. -->
+    <Natives></Natives>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="../../../LICENSE;../../../COPYING;../../../NOTICE" Pack="true" PackagePath="/" />
+    <None Include="../README.md" Pack="true" PackagePath="/" />
+    <None Include="$(Natives)/**/*" Pack="true" PackagePath="/" Condition="'$(Natives)' != ''" />
+  </ItemGroup>
+
+</Project>

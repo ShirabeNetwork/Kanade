@@ -1,0 +1,211 @@
+/*
+ * kanade.h: a kanade client inside of your program.
+ *
+ * Experimental: this may still change in incompatible ways before 1.0.
+ *
+ *     kanade_config *config = kanade_config_new();
+ *     kanade_config_set_server(config, "proxy.example.org", 443, "alice", password);
+ *     kanade_config_add_socks5(config, "127.0.0.1", 1080, NULL, NULL);
+ *
+ *     kanade_client *client = NULL;
+ *     char *error = NULL;
+ *     kanade_status status = kanade_start(config, 10000, &client, &error);
+ *     kanade_config_free(config);
+ *     if (status != KANADE_OK) {
+ *         fprintf(stderr, "%s\n", error);
+ *         kanade_string_free(error);
+ *         return 1;
+ *     }
+ *     ...            // SOCKS5 on 127.0.0.1:1080
+ *     kanade_stop(client);
+ *
+ * Text. All strings are UTF-8 and end with a zero byte. What you pass in is
+ * copied, so you may free it right after the call. Where a function takes a
+ * `char **error`, it may be NULL. Otherwise it is set to NULL on success and
+ * to a message on failure, which you free with kanade_string_free(). Messages
+ * are for people, never contain the password, and may change.
+ *
+ * Threads. All functions may be called on any thread. They block, so do not
+ * start or stop a client on the thread of a user interface. Do not change or
+ * free a configuration while another thread uses it, and call nothing with a
+ * client that is being stopped or has been.
+ *
+ * NULL is no crash: a function with a result returns KANADE_ERROR_ARGUMENT or
+ * 0, and the others do nothing.
+ *
+ * Do not call any of this in a child process after fork(), and do not unload
+ * the library.
+ */
+#ifndef KANADE_H
+#define KANADE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#if defined(_WIN32) && !defined(KANADE_NO_IMPORT)
+#define KANADE_API __declspec(dllimport)
+#else
+#define KANADE_API
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* The version of this interface. It grows with every incompatible change. */
+#define KANADE_API_VERSION 1
+
+/* KANADE_API_VERSION of the library that is loaded. */
+KANADE_API uint32_t kanade_api_version(void);
+
+/* The version of kanade, such as "0.4.0". Do not free it. */
+KANADE_API const char *kanade_version(void);
+
+/* What happened. Treat values that you do not know like KANADE_ERROR_INTERNAL. */
+typedef int32_t kanade_status;
+enum {
+    KANADE_OK = 0,
+    /* An argument is NULL, not UTF-8 or not what the function asks for. */
+    KANADE_ERROR_ARGUMENT = 1,
+    /* A setting is missing or wrong. */
+    KANADE_ERROR_CONFIG = 2,
+    /* It cannot listen, most likely because the port is taken. */
+    KANADE_ERROR_LISTEN = 3,
+    /* libcronet is not there or does not start. */
+    KANADE_ERROR_LIBCRONET = 4,
+    /* The server does not answer, or its certificate is not the right one. */
+    KANADE_ERROR_UNREACHABLE = 5,
+    /* Something answers, but it does not accept the user name and password or
+     * is no kanade server. Servers do not tell which. */
+    KANADE_ERROR_REFUSED = 6,
+    /* A mistake in this library. */
+    KANADE_ERROR_INTERNAL = 7
+};
+
+/* Free a message. */
+KANADE_API void kanade_string_free(char *text);
+
+/* --- Configuration ------------------------------------------------------- */
+
+/* Settings for clients. You free it, also after it has been used. */
+typedef struct kanade_config kanade_config;
+
+/* Without any settings. A client needs a server and something to listen on. */
+KANADE_API kanade_config *kanade_config_new(void);
+
+/* Everything from a configuration file of kanade-client. This is the only way
+ * to private networks for now. The functions below can change it further. */
+KANADE_API kanade_status kanade_config_load(const char *path, kanade_config **config, char **error);
+
+KANADE_API void kanade_config_free(kanade_config *config);
+
+/* The server: its domain name, which is also the name in its certificate, its
+ * port (usually 443), and your login. Forgets what was set for another server
+ * with the functions below. */
+KANADE_API kanade_status kanade_config_set_server(kanade_config *config, const char *name, uint16_t port,
+                                                  const char *username, const char *password);
+
+/* The server and the loss strategy from a kanade:// link. Forgets the same. */
+KANADE_API kanade_status kanade_config_set_link(kanade_config *config, const char *link, char **error);
+
+/* Connect to this address instead of resolving the name. NULL resolves it. */
+KANADE_API kanade_status kanade_config_set_server_ip(kanade_config *config, const char *ip);
+
+/* The name in the certificate, if the server is reached at another one, such
+ * as a relay. NULL is the name of the server. */
+KANADE_API kanade_status kanade_config_set_server_sni(kanade_config *config, const char *sni);
+
+/* A PEM file with the only root certificates to trust. NULL trusts what
+ * Chromium does. The certificate is always checked. */
+KANADE_API kanade_status kanade_config_set_server_ca(kanade_config *config, const char *path);
+
+/* What makes uploads survive packet loss. */
+typedef int32_t kanade_loss;
+enum {
+    KANADE_LOSS_B2ON = 0, /* the default */
+    KANADE_LOSS_B2ON_RECOVERY = 1
+};
+KANADE_API kanade_status kanade_config_set_loss(kanade_config *config, kanade_loss loss);
+
+/* The libcronet shared library. NULL, the default, takes the one next to this
+ * library. It becomes a part of your process, so never take the path from
+ * somebody you do not trust. */
+KANADE_API kanade_status kanade_config_set_libcronet(kanade_config *config, const char *path);
+
+/* Listen for SOCKS5, TCP and UDP. `address` is an IP address, usually
+ * "127.0.0.1". Port 0 lets the system choose, see kanade_port(). With a user
+ * name and a password, applications have to log in; without, both are NULL.
+ * Everybody who can reach the port can use the server, on a computer also the
+ * other programs and users. */
+KANADE_API kanade_status kanade_config_add_socks5(kanade_config *config, const char *address, uint16_t port,
+                                                  const char *username, const char *password);
+
+/* Carry every TCP connection to this port to `target`, a name or an address
+ * with a port as the server sees it, such as "example.net:22". */
+KANADE_API kanade_status kanade_config_add_forward(kanade_config *config, const char *address, uint16_t port,
+                                                   const char *target);
+
+/* The same for UDP packets. */
+KANADE_API kanade_status kanade_config_add_forward_udp(kanade_config *config, const char *address, uint16_t port,
+                                                       const char *target);
+
+/* --- Client -------------------------------------------------------------- */
+
+typedef struct kanade_client kanade_client;
+
+/* Start a client and see that the server answers and accepts the login, for up
+ * to `timeout_ms`. With 0 it does not ask the server; the client then connects
+ * when an application first needs it. That is for a program that starts
+ * without a network.
+ *
+ * On failure nothing is left running and *client is NULL. A client connects
+ * again by itself whenever the network comes back. The configuration is only
+ * read. Any number of clients can run at once. */
+KANADE_API kanade_status kanade_start(const kanade_config *config, uint32_t timeout_ms, kanade_client **client,
+                                      char **error);
+
+/* Whether the server answers and accepts the login now. */
+KANADE_API kanade_status kanade_check(const kanade_client *client, uint32_t timeout_ms, char **error);
+
+typedef int32_t kanade_inbound;
+enum {
+    KANADE_INBOUND_SOCKS5 = 0,
+    KANADE_INBOUND_FORWARD = 1,
+    KANADE_INBOUND_FORWARD_UDP = 2
+};
+
+/* The port of the first (`index` 0), second, ... listener of a kind, in the
+ * order they were added. 0 if there is none. */
+KANADE_API uint16_t kanade_port(const kanade_client *client, kanade_inbound kind, size_t index);
+
+/* End a client and free it. When this returns, its ports are free and all its
+ * connections are closed. */
+KANADE_API void kanade_stop(kanade_client *client);
+
+/* --- Log ----------------------------------------------------------------- */
+
+typedef int32_t kanade_log_level;
+enum {
+    KANADE_LOG_ERROR = 1,
+    KANADE_LOG_WARN = 2,
+    KANADE_LOG_INFO = 3,
+    KANADE_LOG_DEBUG = 4
+};
+
+/* `message` is only valid during the call. */
+typedef void (*kanade_log_function)(void *context, kanade_log_level level, const char *message);
+
+/* Hand every message up to `level` to `function`, for all clients. NULL, the
+ * default, logs nothing. When this returns, the function that was set before
+ * is not running and will not be called again.
+ *
+ * It is called on threads of this library, possibly on several at once. It
+ * must return soon and must not call this library. Messages of the level DEBUG
+ * name the targets that applications connect to. */
+KANADE_API void kanade_set_log(kanade_log_level level, kanade_log_function function, void *context);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* KANADE_H */

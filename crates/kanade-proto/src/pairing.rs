@@ -52,6 +52,10 @@ impl Token {
         to_hex(&self.0)
     }
 
+    pub(crate) fn bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
     /// The [epoch](crate::recovery::Engine::start) of the channel: the first
     /// eight bytes. Tokens are unique, so epochs are.
     pub fn epoch(&self) -> u64 {
@@ -146,12 +150,12 @@ impl<C> Tokens<C> {
     }
 }
 
-fn to_hex(bytes: &[u8]) -> String {
+pub(crate) fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Decode lowercase hexadecimal into the front of `out`; returns the length.
-fn parse_hex(s: &str, out: &mut [u8]) -> Option<usize> {
+pub(crate) fn parse_hex(s: &str, out: &mut [u8]) -> Option<usize> {
     let digit = |c: u8| match c {
         b'0'..=b'9' => Some(c - b'0'),
         b'a'..=b'f' => Some(c - b'a' + 10),

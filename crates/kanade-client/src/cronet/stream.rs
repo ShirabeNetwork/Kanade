@@ -14,7 +14,7 @@ use kanade_proto::datagram::Payloads;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::oneshot;
 
-use super::{Engine, ffi, net_error};
+use super::{Count, Engine, ffi, net_error};
 use crate::transport::{self, Head, Headers};
 
 /// Received datagrams that nobody has picked up yet, in bytes. Reading them
@@ -55,6 +55,8 @@ pub struct Stream {
 struct Shared {
     api: ffi::Api,
     datagrams: Option<ffi::Datagrams>,
+    /// Counts Cronet's stream.
+    count: Arc<Count>,
     state: Mutex<State>,
 }
 
@@ -238,6 +240,7 @@ impl Stream {
         headers: Headers,
         head: oneshot::Sender<io::Result<Head>>,
     ) -> io::Result<Self> {
+        let engine = &*engine.0;
         let url = CString::new(format!("{}{path}", engine.url))?;
         // Extensions of the forks: what to connect to, and no protocol but
         // HTTP/3 whatever happened before.
@@ -260,10 +263,15 @@ impl Stream {
             headers: array.as_ptr(),
         };
 
+        if !engine.count.enter() {
+            let why = "the client has been stopped";
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, why));
+        }
         let api = engine.api;
         let shared = Arc::new(Shared {
             api,
             datagrams: engine.datagrams,
+            count: Arc::clone(&engine.count),
             state: Mutex::new(State {
                 stream: ptr::null_mut(),
                 head: Some(head),
@@ -280,8 +288,9 @@ impl Stream {
         // Callbacks wait for the lock until the stream is stored.
         let mut state = shared.lock();
         let annotation = Arc::into_raw(Arc::clone(&shared));
-        // SAFETY: the engine and the callbacks live for ever. The annotation
-        // is a reference count that the last callback gives back.
+        // SAFETY: the engine lives until this stream has left the count, and
+        // the callbacks for ever. The annotation is a reference count that
+        // the last callback gives back.
         let stream = unsafe {
             (api.stream_create)(
                 engine.streams,
@@ -311,6 +320,7 @@ impl Stream {
                 (api.stream_destroy)(stream);
                 drop(Arc::from_raw(annotation));
             }
+            engine.count.leave();
             return Err(io::Error::other(format!(
                 "Cronet rejects the request ({result})"
             )));
@@ -648,6 +658,9 @@ unsafe fn finish(stream: *mut ffi::Stream, failure: Option<c_int>) {
     wake(&mut state.reader);
     wake(&mut state.writer);
     wake(&mut state.datagrams.reader);
+    // The task that frees the stream is in the queue of this thread, so it
+    // comes before whatever ends the engine.
+    shared.count.leave();
 }
 
 #[cfg(test)]

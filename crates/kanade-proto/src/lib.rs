@@ -9,6 +9,7 @@
 //! - [`padding`]: the NaiveProxy tunnel padding and its negotiation;
 //! - [`datagram`]: UDP in HTTP datagrams;
 //! - [`bound`]: UDP flows for all targets at once;
+//! - [`lan`]: reaching a private network through one of its devices;
 //! - [`basic`]: HTTP Basic credentials;
 //! - [`target`]: `host:port` authorities;
 //! - [`uri`]: `kanade://` links;
@@ -26,6 +27,7 @@ pub mod basic;
 pub mod bound;
 pub mod datagram;
 mod gf256;
+pub mod lan;
 pub mod padding;
 pub mod pairing;
 pub mod recovery;

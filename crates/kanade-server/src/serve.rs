@@ -13,7 +13,7 @@ use kanade_link::{Link, random};
 use kanade_proto::basic::Credentials;
 use kanade_proto::pairing::{self, Flow, Token, Tokens};
 use kanade_proto::recovery::Role;
-use kanade_proto::{bound, datagram, padding, target::Target, version};
+use kanade_proto::{bound, datagram, lan, padding, target::Target, version};
 use quinn::congestion::{BbrConfig, ControllerFactory, CubicConfig};
 use quinn::{
     Endpoint, IdleTimeout, MtuDiscoveryConfig, Runtime, TokioRuntime, TransportConfig, VarInt,
@@ -30,6 +30,7 @@ use crate::envoy::request::Request;
 use crate::envoy::{self, code, endpoint, tls};
 #[cfg(target_os = "linux")]
 use crate::front::{Front, PEER_HEADER};
+use crate::gateways::Gateways;
 use crate::http3::{self, RecvStream, SendStream, WrongLength};
 #[cfg(target_os = "linux")]
 use crate::plain::{self, FromFront, ToFront};
@@ -71,6 +72,7 @@ struct Shared {
     admission: Admission,
     tap: Arc<Tap>,
     tokens: Mutex<Tokens<Proxy>>,
+    gateways: Gateways,
     /// All clients come through an Envoy on this machine.
     has_front: bool,
     #[cfg(target_os = "linux")]
@@ -159,6 +161,7 @@ impl Server {
             ),
             tap,
             tokens: Mutex::default(),
+            gateways: Gateways::new(&config.users),
             has_front: front.is_some(),
             #[cfg(target_os = "linux")]
             front: match front {
@@ -504,12 +507,34 @@ impl Shared {
                 return send.answer(StatusCode::BAD_REQUEST).await;
             }
             return self
-                .udp(quic, flows, target.as_ref(), headers, send, recv)
+                .udp(quic, flows, target.as_ref(), (user, headers), send, recv)
                 .await;
         }
         match request.authority.as_str() {
             pairing::PAIR_AUTHORITY => self.pair(quic, user, send).await,
             pairing::JOIN_AUTHORITY => self.join(user, headers, send, recv).await,
+            lan::LISTEN_AUTHORITY => {
+                let listening = match self.gateways.listen(user, headers) {
+                    Ok(listening) => listening,
+                    Err(status) => return send.answer(status).await,
+                };
+                send.send_head(StatusCode::OK, &accepted_headers()).await?;
+                listening.run(send, recv).await
+            }
+            authority @ (lan::CALL_AUTHORITY | lan::ANSWER_AUTHORITY) => {
+                let stream = match self.gateways.stream(user, authority, headers).await {
+                    Ok(stream) => stream,
+                    Err(status) => return send.answer(status).await,
+                };
+                let (answer, padded) = accept(headers)?;
+                send.send_head(StatusCode::OK, &answer).await?;
+                let (mut from, mut to) = tokio::io::split(stream);
+                let result = tunnel::copy(send, recv, &mut from, &mut to, padded).await;
+                if result.is_err() {
+                    recv.stop(code::CONNECT_ERROR);
+                }
+                result
+            }
             authority => match authority.parse() {
                 Ok(target) => self.tunnel(&target, headers, send, recv).await,
                 Err(_) => send.answer(StatusCode::BAD_REQUEST).await,
@@ -547,7 +572,7 @@ impl Shared {
         quic: &quinn::Connection,
         flows: &Flows,
         target: Option<&Target>,
-        headers: &HeaderMap,
+        (user, headers): (usize, &HeaderMap),
         send: &mut SendStream,
         recv: &mut RecvStream,
     ) -> Result<()> {
@@ -560,7 +585,24 @@ impl Shared {
             return send.answer(StatusCode::BAD_REQUEST).await;
         }
         udp::check(quic)?;
+        // Until the gateway answers it.
+        let mut call = None;
+        let reserved = target.map(Target::to_string);
         let sockets = match target {
+            Some(_) if reserved.as_deref() == Some(lan::CALL_AUTHORITY) => {
+                let (registered, peer) = match self.gateways.call_packets(user, headers) {
+                    Ok(called) => called,
+                    Err(status) => return send.answer(status).await,
+                };
+                call = Some(registered);
+                Ok(Sockets::Peer(peer))
+            }
+            Some(_) if reserved.as_deref() == Some(lan::ANSWER_AUTHORITY) => {
+                let Some(peer) = self.gateways.answer_packets(user, headers) else {
+                    return send.answer(StatusCode::BAD_GATEWAY).await;
+                };
+                Ok(Sockets::Peer(peer))
+            }
             Some(target) => udp::connect(target, &self.policy)
                 .await
                 .with_context(|| target.to_string())
@@ -592,6 +634,11 @@ impl Shared {
                 HeaderValue::from_static(bound::BIND_VALUE),
             );
             add(bound::ADDRESS_HEADER, any.addresses().try_into()?);
+        }
+        if let Some(call) = &call {
+            let mut token = HeaderValue::try_from(call.token.to_hex())?;
+            token.set_sensitive(true);
+            add(lan::CALL_HEADER, token);
         }
         let flow = flows.open(send.index(), sockets);
         send.send_head(StatusCode::OK, &answer).await?;
@@ -757,6 +804,26 @@ impl Shared {
                 send = ToFront(respond.send_response(answer, false)?);
                 let result = self.channel(&token, proxy, &mut send, &mut recv).await;
                 result.and_then(|()| send.end())
+            }
+            lan::LISTEN_AUTHORITY => {
+                let listening = match self.gateways.listen(user, headers) {
+                    Ok(listening) => listening,
+                    Err(status) => return refuse(status),
+                };
+                let answer = plain::response(StatusCode::OK, accepted_headers());
+                send = ToFront(respond.send_response(answer, false)?);
+                listening.run(&mut send, &mut recv).await
+            }
+            lan::CALL_AUTHORITY | lan::ANSWER_AUTHORITY => {
+                let stream = match self.gateways.stream(user, authority, headers).await {
+                    Ok(stream) => stream,
+                    Err(status) => return refuse(status),
+                };
+                let (answer, padded) = accept(headers)?;
+                let answer = plain::response(StatusCode::OK, answer);
+                send = ToFront(respond.send_response(answer, false)?);
+                let (mut from, mut to) = tokio::io::split(stream);
+                tunnel::copy(&mut send, &mut recv, &mut from, &mut to, padded).await
             }
             _ => {
                 let Ok(target) = authority.parse::<Target>() else {

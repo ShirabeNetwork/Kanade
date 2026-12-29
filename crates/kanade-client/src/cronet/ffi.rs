@@ -78,6 +78,7 @@ api! {
     engine_create = b"Cronet_Engine_Create\0": fn() -> *mut Opaque;
     engine_destroy = b"Cronet_Engine_Destroy\0": fn(*mut Opaque);
     engine_start = b"Cronet_Engine_StartWithParams\0": fn(*mut Opaque, *mut Opaque) -> c_int;
+    engine_shutdown = b"Cronet_Engine_Shutdown\0": fn(*mut Opaque) -> c_int;
     engine_streams = b"Cronet_Engine_GetStreamEngine\0": fn(*mut Opaque) -> *mut Opaque;
     engine_version = b"Cronet_Engine_GetVersionString\0": fn(*mut Opaque) -> *const c_char;
     params_create = b"Cronet_EngineParams_Create\0": fn() -> *mut Opaque;

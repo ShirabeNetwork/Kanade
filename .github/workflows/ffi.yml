@@ -1,0 +1,412 @@
+# Builds the library, the packages for the languages that use it, and programs
+# that use those on the systems they are for. A release takes what this makes.
+name: ffi
+
+on:
+  push:
+    branches: ["**"]
+    paths:
+      - .github/workflows/ffi.yml
+      - Cargo.*
+      - Package.swift
+      - crates/**
+      - ffi/**
+      - scripts/**
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ffi-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+  GRADLE_VERSION: 8.14.3
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        # Old releases of the systems, so that the library runs on them too.
+        include:
+          - { target: linux-x64, runner: ubuntu-22.04 }
+          - { target: linux-arm64, runner: ubuntu-22.04-arm }
+          - { target: macos-arm64, runner: macos-15 }
+          - { target: macos-x64, runner: macos-15-intel }
+          - { target: windows-x64, runner: windows-2022 }
+    name: library ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ffi-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+      - run: echo "PYTHON=$(command -v python3 || command -v python)" >> "$GITHUB_ENV"
+      - run: scripts/library.sh ${{ matrix.target }}
+      - run: |
+          echo "SDK=$(ls -d dist/libkanade-*-${{ matrix.target }})" >> "$GITHUB_ENV"
+          scripts/exports.sh dist/libkanade-*-${{ matrix.target }}
+      - name: test peer
+        run: |
+          cargo test --locked -p kanade-server --lib --no-run --message-format json >peer.json
+          mkdir -p peer
+          "$PYTHON" - <<'EOF'
+          import json, shutil
+          events = map(json.loads, open("peer.json", encoding="utf-8"))
+          program, = {e["executable"] for e in events
+                      if e.get("executable") and e["target"]["name"] == "kanade_server"}
+          shutil.copy(program, "peer")
+          EOF
+
+      - name: C
+        run: |
+          mkdir programs
+          if [ "$RUNNER_OS" = Windows ]; then
+              cp "$SDK"/lib/*.dll programs/
+              gcc -std=c11 -O1 -g -Wall -Wextra -Werror "-I$SDK/include" ffi/c/examples/stress.c "-L$SDK/lib" -l:kanade.dll -o programs/stress.exe
+              # And with the compiler that most use there.
+              studio=$("C:/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -property installationPath)
+              sdk=${SDK//\//\\}
+              printf '@call "%s\\VC\\Auxiliary\\Build\\vcvars64.bat"\r\n@cl /nologo /W4 /WX /D_CRT_SECURE_NO_WARNINGS /I%s\\include ffi\\c\\examples\\example.c /Fe:programs\\example.exe /Fo:programs\\ /link %s\\lib\\kanade.lib\r\n' \
+                  "$studio" "$sdk" "$sdk" >example.bat
+              cmd //c example.bat
+          else
+              for program in example stress; do
+                  cc -std=gnu11 -O1 -g -Wall -Wextra -Werror "-I$SDK/include" ffi/c/examples/$program.c \
+                      "-L$SDK/lib" -lkanade "-Wl,-rpath,$PWD/$SDK/lib" -o programs/$program
+              done
+          fi
+          # The header is for C++ too.
+          printf '#include "kanade.h"\nint main() { return kanade_api_version() != KANADE_API_VERSION; }\n' >programs/header.cc
+          c++ -std=c++11 -Wall -Wextra -Werror -fsyntax-only "-I$SDK/include" programs/header.cc
+          "$PYTHON" scripts/ffi.py programs/example programs/stress
+      - name: Rust
+        run: |
+          cargo build --release --locked -p kanade-client --example embed
+          library=$(ls -d "$SDK"/lib/libcronet.*)
+          KANADE_LIBCRONET=$library "$PYTHON" scripts/ffi.py target/release/examples/embed
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+      - name: Go
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          diff ffi/c/include/kanade.h ffi/go/kanade.h
+          if [ "$RUNNER_OS" = Windows ]; then
+              export CGO_LDFLAGS="-L$(cygpath -m "$PWD/$SDK/lib")"
+          else
+              export CGO_LDFLAGS="-L$PWD/$SDK/lib -Wl,-rpath,$PWD/$SDK/lib"
+          fi
+          cd ffi/go
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go build -o "../../programs/go-example$(go env GOEXE)" ./example
+          go test -race -c -o "../../programs/go-test$(go env GOEXE)" .
+          cd ../..
+          "$PYTHON" scripts/ffi.py programs/go-example "programs/go-test -test.v -test.count 2"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libkanade-${{ matrix.target }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        with:
+          name: peer-${{ matrix.target }}
+          path: peer
+          if-no-files-found: error
+          retention-days: 3
+
+  # What runs these is below; there is no runner that is a phone.
+  phone:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: android-arm64, runner: ubuntu-24.04 }
+          - { target: android-arm, runner: ubuntu-24.04 }
+          - { target: android-x64, runner: ubuntu-24.04 }
+          - { target: ios-arm64, runner: macos-26 }
+          - { target: ios-arm64-simulator, runner: macos-26 }
+          - { target: ios-x64-simulator, runner: macos-26 }
+    name: library ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ffi-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+      - run: scripts/library.sh ${{ matrix.target }}
+      - run: scripts/exports.sh dist/libkanade-*-${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libkanade-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+      - if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: jni-${{ matrix.target }}
+          path: build/jni
+          if-no-files-found: error
+          retention-days: 3
+
+  packages:
+    needs: [desktop, phone]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: libkanade-*
+          merge-multiple: true
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: jni-*
+          merge-multiple: true
+          path: build/jni
+      - id: version
+        run: |
+          python3 - <<'EOF'
+          import pathlib, shutil
+          for archive in list(pathlib.Path("dist").iterdir()):
+              shutil.unpack_archive(archive, "dist")
+          EOF
+          version=$(sed -n '/^\[workspace.package\]/,/^$/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          echo "version=$version" | tee -a "$GITHUB_OUTPUT"
+          ls dist build/jni
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+      - name: Maven repository
+        run: |
+          scripts/kotlin.sh "${{ steps.version.outputs.version }}" packages/maven
+          (cd packages/maven && zip -qr "../kanade-maven-${{ steps.version.outputs.version }}.zip" .)
+      - name: NuGet package
+        run: |
+          python3 scripts/nuget.py "${{ steps.version.outputs.version }}" packages
+          unzip -l packages/*.nupkg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: |
+            packages/*.zip
+            packages/*.nupkg
+          if-no-files-found: error
+          retention-days: 14
+
+  # As somebody would who has only the packages.
+  use:
+    needs: packages
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: linux-x64, runner: ubuntu-24.04 }
+          - { target: linux-arm64, runner: ubuntu-24.04-arm }
+          - { target: macos-arm64, runner: macos-26 }
+          - { target: macos-x64, runner: macos-15-intel }
+          - { target: windows-x64, runner: windows-2025 }
+    name: use ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      VERSION: ${{ needs.packages.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: packages
+      - uses: actions/download-artifact@v4
+        with:
+          name: peer-${{ matrix.target }}
+          path: peer
+      - run: |
+          python=$(command -v python3 || command -v python)
+          chmod +x peer/*
+          {
+              echo "PYTHON=$python"
+              # As Windows writes them, on Windows.
+              "$python" -c 'import os; print("HERE=" + os.getcwd().replace("\\", "/"))'
+          } >> "$GITHUB_ENV"
+      - run: echo "KANADE_TEST_PEER=$HERE/$(ls -d peer/*)" >> "$GITHUB_ENV"
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: C#
+        run: |
+          # Windows wants its own kind of path here.
+          dotnet nuget add source "$("$PYTHON" -c 'import os; print(os.path.abspath("packages"))')" --name here
+          dotnet publish ffi/csharp/Example -c Release "-p:KanadeVersion=$VERSION" -o programs/csharp
+          find programs/csharp -type f
+          "$PYTHON" scripts/ffi.py "dotnet programs/csharp/Example.dll" "dotnet programs/csharp/Example.dll errors"
+
+  # In emulators.
+  use-android:
+    needs: packages
+    strategy:
+      fail-fast: false
+      matrix:
+        # These run ARM code too, by translating it: that of Android 11 fails
+        # at some 64 bit code, and later ones have no 32 bit.
+        include:
+          - { android: 30, processors: x86_64 armeabi-v7a }
+          - { android: 35, processors: x86_64 arm64-v8a }
+    name: use android ${{ matrix.android }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.packages.outputs.version }}
+      IMAGE: system-images;android-${{ matrix.android }};google_apis;x86_64
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: packages
+      - uses: actions/download-artifact@v4
+        with:
+          name: peer-linux-x64
+          path: peer
+      - name: emulator
+        run: |
+          sdk=$ANDROID_HOME/cmdline-tools/latest/bin
+          yes | "$sdk/sdkmanager" --install emulator platform-tools "$IMAGE" >/dev/null || true
+          # Its two programs do not agree on where this is if XDG_CONFIG_HOME is set.
+          export ANDROID_AVD_HOME=$PWD/avd
+          mkdir avd
+          echo no | "$sdk/avdmanager" create avd -n phone -k "$IMAGE" >/dev/null
+          sudo chmod 666 /dev/kvm
+          nohup "$ANDROID_HOME/emulator/emulator" -avd phone -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect >emulator.log 2>&1 &
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+      - name: app
+        run: |
+          mkdir maven
+          unzip -q packages/kanade-maven-*.zip -d maven
+          gradle -p ffi/kotlin/example --no-daemon "-PkanadeVersion=$VERSION" "-PkanadeMaven=$PWD/maven" \
+              :android:assembleDebug :android:assembleDebugAndroidTest
+          unzip -l ffi/kotlin/example/android/build/outputs/apk/debug/*.apk | grep -E 'lib/|assets/'
+          # Pages of 16 kB need this too.
+          "$(ls -d "$ANDROID_HOME"/build-tools/3[5-9]* | tail -1)/zipalign" -c -P 16 4 ffi/kotlin/example/android/build/outputs/apk/debug/*.apk
+      - name: run it
+        run: |
+          adb=$ANDROID_HOME/platform-tools/adb
+          timeout 240 "$adb" wait-for-device shell 'while [ -z "$(getprop sys.boot_completed)" ]; do sleep 1; done' ||
+              { tail -40 emulator.log; exit 1; }
+          chmod +x peer/*
+          apk=ffi/kotlin/example/android/build/outputs/apk
+          KANADE_TEST_PEER=$(ls -d "$PWD"/peer/*) python3 scripts/ffi.py --host 10.0.2.2 \
+              "scripts/android.sh $apk/debug/android-debug.apk $apk/androidTest/debug/android-debug-androidTest.apk ${{ matrix.processors }}"
+
+  # The Swift package, on a Mac and in the simulator of an iPhone.
+  apple:
+    needs: [desktop, phone]
+    name: xcframework
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      KANADE_XCFRAMEWORKS: build/apple
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      # It is slow to start, so do that meanwhile.
+      - run: nohup scripts/simulator.sh >simulator.log 2>&1 &
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: libkanade-*os-*
+          merge-multiple: true
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: peer-macos-arm64
+          path: peer
+      - run: |
+          for archive in dist/*.tar.gz; do tar xzf "$archive" -C dist; done
+          version=$(sed -n '/^\[workspace.package\]/,/^$/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          name=dist/libkanade-$version
+          mkdir -p build/apple
+          python3 scripts/xcframework.py CKanade io.github.shirabenetwork.kanade "$version" "$name-ios-arm64/include" build/apple \
+              --macos "$name"-macos-{arm64,x64}/lib/libkanade.dylib \
+              --ios "$name-ios-arm64/lib/libkanade.dylib" \
+              --simulator "$name"-ios-{arm64,x64}-simulator/lib/libkanade.dylib
+          plutil -p build/apple/CKanade.xcframework/Info.plist
+          # The other one, as the package names it.
+          url=$(grep -oE 'https://[^"]*/Cronet\.xcframework\.zip' Package.swift)
+          curl -sSfL "$url" -o build/Cronet.xcframework.zip
+          shasum -a 256 build/Cronet.xcframework.zip build/apple/CKanade.xcframework.zip
+          grep -A1 -F "$url" Package.swift | grep -F "$(shasum -a 256 build/Cronet.xcframework.zip | cut -d' ' -f1)"
+          unzip -q build/Cronet.xcframework.zip -d build/apple
+      - name: Mac
+        run: |
+          chmod +x peer/*
+          echo "KANADE_TEST_PEER=$(ls -d "$PWD"/peer/*)" >> "$GITHUB_ENV"
+          export KANADE_TEST_PEER=$(ls -d "$PWD"/peer/*)
+          swift build -Xcc -Werror --build-tests
+          swift test list --skip-build | tee tests
+          [ "$(wc -l <tests)" -eq 4 ]
+          python3 scripts/ffi.py .build/debug/kanade-example "swift test --skip-build"
+      - name: iPhone
+        run: |
+          # For a real one it only has to compile.
+          xcodebuild build -scheme Kanade -destination generic/platform=iOS -derivedDataPath build/device CODE_SIGNING_ALLOWED=NO -quiet
+          python3 scripts/ffi.py "scripts/ios.sh ."
+      # In the sandbox of an app, which tests do not have. The one for a phone
+      # is for somebody who has one.
+      - name: build an app
+        run: |
+          scripts/ios-app.sh build iphonesimulator build/simulator
+          scripts/ios-app.sh build iphoneos build/phone
+          tar czf build/KanadeTest.app.tar.gz -C build/phone KanadeTest.app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-app
+          path: build/KanadeTest.app.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+      - name: run the app
+        run: python3 scripts/ffi.py "scripts/ios-app.sh run build/simulator"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xcframework
+          path: build/apple/CKanade.xcframework.zip
+          if-no-files-found: error
+          retention-days: 14

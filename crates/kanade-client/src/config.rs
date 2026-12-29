@@ -1,17 +1,20 @@
-//! The configuration file.
+//! The settings of a client, and the file they can come from.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
+use kanade_proto::lan::{self, PublicKey, Rule};
 use kanade_proto::target::{Host, Target};
 use kanade_proto::uri::{KanadeUri, is_server_name};
 use serde::Deserialize;
 
+use crate::lan::gateway::Guest;
 use crate::relay::Upstream;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub min_version: String,
@@ -26,9 +29,80 @@ pub struct Config {
     /// The same for UDP.
     #[serde(default)]
     pub forward_udp: Vec<Forward>,
+    /// Who this device is to gateways and visitors.
+    pub device: Option<Device>,
+    /// Networks that it may visit.
+    #[serde(default)]
+    pub network: Vec<Network>,
+    /// Lets others into the network that it is in.
+    pub gateway: Option<Gateway>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Device {
+    /// The file with its key, from `--device-key`.
+    pub key: PathBuf,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Network {
+    /// The ID of its gateway.
+    pub id: String,
+    /// The public key of its gateway.
+    pub key: String,
+}
+
+impl Network {
+    pub(crate) fn key(&self) -> Result<PublicKey> {
+        public_key(&self.key).with_context(|| format!("network {:?}", self.id))
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Gateway {
+    /// How the server and visitors call it. The server has to allow it.
+    pub id: String,
+    pub visitor: Vec<Visitor>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Visitor {
+    /// For the log.
+    pub name: String,
+    /// Its public key.
+    pub key: String,
+    /// Everything that it may reach, such as `tcp://192.168.1.1:80`.
+    pub allow: Vec<String>,
+}
+
+fn public_key(text: &str) -> Result<PublicKey> {
+    text.parse::<PublicKey>()
+        .context("the key must be the 64 digits that --device-key prints on the other device")
+}
+
+impl Gateway {
+    pub(crate) fn guests(&self) -> Result<Vec<Guest>> {
+        let guest = |visitor: &Visitor| -> Result<Guest> {
+            let rules = visitor.allow.iter().map(|rule| {
+                rule.parse::<Rule>()
+                    .with_context(|| format!("gateway.visitor {:?}: {rule:?}", visitor.name))
+            });
+            Ok(Guest {
+                name: visitor.name.clone(),
+                key: public_key(&visitor.key)
+                    .with_context(|| format!("gateway.visitor {:?}", visitor.name))?,
+                rules: rules.collect::<Result<_>>()?,
+            })
+        };
+        self.visitor.iter().map(guest).collect()
+    }
+}
+
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Server {
     /// Where to connect. Also the name in the server's certificate, unless
@@ -83,14 +157,14 @@ impl Server {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Cronet {
     /// The libcronet shared library.
     pub library: PathBuf,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Transport {
     #[serde(default)]
@@ -110,12 +184,14 @@ pub enum Loss {
     B2onRecovery,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Socks5 {
     pub listen: SocketAddr,
     pub username: Option<String>,
     pub password: Option<String>,
+    /// The ID of the network that all targets are in, instead of the server's.
+    pub via: Option<String>,
 }
 
 impl fmt::Debug for Socks5 {
@@ -123,6 +199,7 @@ impl fmt::Debug for Socks5 {
         f.debug_struct("Socks5")
             .field("listen", &self.listen)
             .field("login", &self.username.is_some())
+            .field("via", &self.via)
             .finish()
     }
 }
@@ -134,11 +211,13 @@ impl Socks5 {
 }
 
 /// Everything that connects to `listen` goes to `target`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Forward {
     pub listen: SocketAddr,
     pub target: String,
+    /// As for [`Socks5`]. The target is an IPv4 address then.
+    pub via: Option<String>,
 }
 
 impl Forward {
@@ -153,7 +232,86 @@ fn default_port() -> u16 {
     443
 }
 
+impl Server {
+    /// The server at port 443 of the domain name in its certificate.
+    pub fn new(
+        name: impl Into<String>,
+        username: impl Into<String>,
+        password: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            port: default_port(),
+            ip: None,
+            sni: None,
+            ech: false,
+            username: username.into(),
+            password: password.into(),
+            ca: None,
+        }
+    }
+}
+
+impl Socks5 {
+    /// Without a login. Port 0 lets the system choose one.
+    pub fn new(listen: SocketAddr) -> Self {
+        Self {
+            listen,
+            username: None,
+            password: None,
+            via: None,
+        }
+    }
+}
+
+impl Forward {
+    /// `target` is a name or an address, with a port.
+    pub fn new(listen: SocketAddr, target: impl Into<String>) -> Self {
+        Self {
+            listen,
+            target: target.into(),
+            via: None,
+        }
+    }
+}
+
 impl Config {
+    /// Only the server and the path of libcronet. It has to listen on
+    /// something too.
+    pub fn new(server: Server, libcronet: impl Into<PathBuf>) -> Self {
+        Self {
+            min_version: kanade_proto::version::MINIMUM.to_owned(),
+            server,
+            cronet: Cronet {
+                library: libcronet.into(),
+            },
+            transport: Transport::default(),
+            socks5: Vec::new(),
+            forward: Vec::new(),
+            forward_udp: Vec::new(),
+            device: None,
+            network: Vec::new(),
+            gateway: None,
+        }
+    }
+
+    /// Take the server and the loss strategy from a `kanade://` link, and
+    /// forget the ones that were there, `ca` and `ip` included.
+    pub fn set_link(&mut self, link: &KanadeUri) -> Result<()> {
+        #[derive(Deserialize)]
+        struct Fragment {
+            min_version: String,
+            server: Server,
+            transport: Transport,
+        }
+        let fragment: Fragment = toml::from_str(&link.to_client_toml_fragment())?;
+        kanade_proto::version::check(&fragment.min_version).map_err(anyhow::Error::msg)?;
+        self.min_version = fragment.min_version;
+        self.server = fragment.server;
+        self.transport = fragment.transport;
+        Ok(())
+    }
+
     /// Read the file. With a link, the server and the loss strategy come from
     /// it. Local trust and address overrides are scoped to one endpoint.
     pub fn load(path: &Path, link: Option<&KanadeUri>) -> Result<Self> {
@@ -166,7 +324,11 @@ impl Config {
         config.check()?;
         // Paths are relative to the file that names them.
         if let Some(directory) = path.parent() {
-            let files = [Some(&mut config.cronet.library), config.server.ca.as_mut()];
+            let files = [
+                Some(&mut config.cronet.library),
+                config.server.ca.as_mut(),
+                config.device.as_mut().map(|d| &mut d.key),
+            ];
             for file in files.into_iter().flatten() {
                 *file = directory.join(&file);
             }
@@ -243,7 +405,10 @@ impl Config {
         }
         ensure!(self.server.port != 0, "server.port must not be 0");
         ensure!(
-            !(self.socks5.is_empty() && self.forward.is_empty() && self.forward_udp.is_empty()),
+            self.gateway.is_some()
+                || !(self.socks5.is_empty()
+                    && self.forward.is_empty()
+                    && self.forward_udp.is_empty()),
             "nothing to listen on: add a [[socks5]], [[forward]] or [[forward_udp]] section"
         );
         for socks5 in &self.socks5 {
@@ -256,8 +421,54 @@ impl Config {
                 tracing::warn!("socks5 on {} is open to the network", socks5.listen);
             }
         }
-        let mut forwards = self.forward.iter().chain(&self.forward_udp);
-        forwards.try_for_each(|f| f.target().map(drop))
+        for forward in self.forward.iter().chain(&self.forward_udp) {
+            let target = forward.target()?;
+            ensure!(
+                forward.via.is_none() || lan::address(&target).is_some(),
+                "target {target}: behind a gateway it must be an IPv4 address"
+            );
+        }
+        self.check_networks()
+    }
+
+    fn check_networks(&self) -> Result<()> {
+        ensure!(
+            self.device.is_some() || (self.network.is_empty() && self.gateway.is_none()),
+            "[[network]] and [gateway] need a [device] section with a key"
+        );
+        let gateways = self.gateway.iter().map(|g| &g.id);
+        for id in self.network.iter().map(|n| &n.id).chain(gateways) {
+            ensure!(
+                lan::is_id(id),
+                "gateway {id:?}: an ID has up to 63 lowercase letters, digits and hyphens"
+            );
+        }
+        let mut ids = HashSet::new();
+        for network in &self.network {
+            network.key()?;
+            ensure!(
+                ids.insert(network.id.as_str()),
+                "network {:?} is there twice",
+                network.id
+            );
+        }
+        let forwards = self.forward.iter().chain(&self.forward_udp);
+        let ways = forwards.map(|f| &f.via);
+        for via in ways.chain(self.socks5.iter().map(|s| &s.via)).flatten() {
+            ensure!(
+                ids.contains(via.as_str()),
+                "via = {via:?}: there is no [[network]] with this ID"
+            );
+        }
+        if let Some(gateway) = &self.gateway {
+            let guests = gateway.guests()?;
+            let keys: HashSet<_> = guests.iter().map(|g| g.key).collect();
+            ensure!(
+                keys.len() == guests.len(),
+                "two gateway.visitor sections have the same key"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -318,6 +529,75 @@ mod tests {
         ] {
             assert!(MINIMAL.contains(from));
             assert!(parse(&MINIMAL.replace(from, to)).is_err(), "{to}");
+        }
+    }
+
+    #[test]
+    fn settings_without_a_file() {
+        let mut config = Config::new(Server::new("proxy.example.org", "a", "b"), "x.so");
+        assert!(config.check().is_err());
+        config
+            .socks5
+            .push(Socks5::new("127.0.0.1:0".parse().unwrap()));
+        config.check().unwrap();
+
+        config.server.ca = Some("ca.pem".into());
+        let link = "kanade://c:d@h.example:8443?min_version=0.3.0&loss=b2on%2Brecovery";
+        config.set_link(&link.parse().unwrap()).unwrap();
+        config.check().unwrap();
+        assert_eq!(config.server.name, "h.example");
+        assert_eq!(config.server.port, 8443);
+        assert_eq!(config.server.ca, None);
+        assert_eq!(config.transport.loss, Loss::B2onRecovery);
+        assert_eq!(config.socks5.len(), 1);
+        let new = link.replace("min_version=0.3.0", "min_version=9.0.0");
+        let new = new.parse::<KanadeUri>();
+        assert!(new.is_err() || config.set_link(&new.unwrap()).is_err());
+    }
+
+    #[test]
+    fn networks_and_gateways() {
+        let key = "ab".repeat(32);
+        let device = "[device]\nkey = 'device.key'\n";
+        let network = format!("[[network]]\nid = 'home'\nkey = '{key}'\n");
+        let forward =
+            "[[forward]]\nlisten = '127.0.0.1:1'\ntarget = '192.168.1.1:80'\nvia = 'home'\n";
+        let gateway = format!(
+            "[gateway]\nid = 'home'\n[[gateway.visitor]]\nname = 'laptop'\nkey = '{key}'\nallow = ['tcp://192.168.1.1:80']\n"
+        );
+        let with = |sections: &[&str]| parse(&format!("{MINIMAL}\n{}", sections.concat()));
+        let config = with(&[device, &network, forward, &gateway]).unwrap();
+        let guests = config.gateway.unwrap().guests().unwrap();
+        assert_eq!(guests[0].key, key.parse().unwrap());
+        assert_eq!(guests[0].rules.len(), 1);
+
+        // A gateway need not listen on anything.
+        let text = MINIMAL.replace("[[socks5]]\n        listen = \"127.0.0.1:1080\"", "");
+        assert!(parse(&format!("{text}\n{device}{gateway}")).is_ok());
+
+        for (sections, why) in [
+            (vec![&network[..]], "no device"),
+            (vec![&gateway[..]], "no device"),
+            (vec![device, forward], "no network"),
+            (vec![device, &network, &network], "twice"),
+            (
+                vec![device, &network.replace("home", "My home")],
+                "not an ID",
+            ),
+            (vec![device, &network.replace(&key, "abc")], "not a key"),
+            (
+                vec![device, &network, &forward.replace("192.168.1.1", "nas.lan")],
+                "a name",
+            ),
+            (
+                vec![
+                    device,
+                    &gateway.replace("tcp://192.168.1.1:80", "192.168.1.1"),
+                ],
+                "not a rule",
+            ),
+        ] {
+            assert!(with(&sections).is_err(), "{why}");
         }
     }
 

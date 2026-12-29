@@ -12,6 +12,7 @@ pub mod config;
 mod envoy;
 #[cfg(target_os = "linux")]
 mod front;
+mod gateways;
 mod http3;
 pub mod link;
 #[cfg(target_os = "linux")]

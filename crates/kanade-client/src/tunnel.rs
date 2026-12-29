@@ -1,6 +1,8 @@
 //! CONNECT tunnels with padding, and UDP flows.
 
+use std::future::Future;
 use std::io;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -9,19 +11,23 @@ use kanade_proto::basic::Credentials;
 use kanade_proto::bound::{self, Capsule};
 use kanade_proto::padding::{self, Padder, Unpadder, Writer};
 use kanade_proto::target::Target;
-use kanade_proto::{datagram, version};
+use kanade_proto::{datagram, pairing, version};
 use socket2::SockRef;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 use tokio::time::timeout;
 
+use crate::lan::Session;
 use crate::transport::{Datagrams, Head, Headers, Transport};
 
 /// Longer than the server's own limit, so that its answer arrives.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(20);
 const NO_ANSWER: &str = "the server does not answer";
 const BUFFER: usize = 64 * 1024;
+/// Between a tunnel and what it carries, each way.
+const PIPE: usize = 256 * 1024;
 
 /// One user on one server.
 #[derive(Debug)]
@@ -29,6 +35,8 @@ pub struct Client<T> {
     transport: T,
     credentials: Credentials,
     open: watch::Sender<usize>,
+    /// Whatever may have a stream. None once the client is closed.
+    tasks: Mutex<Option<JoinSet<()>>>,
 }
 
 /// An accepted CONNECT request. Counts as open until dropped.
@@ -47,6 +55,8 @@ pub struct Flow<S, D> {
     pub(crate) datagrams: D,
     /// The context ID of whole packets.
     pub(crate) context: u64,
+    /// For a flow into a network behind a gateway.
+    pub(crate) session: Option<Session>,
     _open: Open,
 }
 
@@ -120,6 +130,43 @@ impl<T: Transport> Client<T> {
             transport,
             credentials,
             open: watch::Sender::new(0),
+            tasks: Mutex::new(Some(JoinSet::new())),
+        }
+    }
+
+    fn tasks(&self) -> MutexGuard<'_, Option<JoinSet<()>>> {
+        self.tasks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Run a task until it ends or the client is closed.
+    pub(crate) fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
+        if let Some(tasks) = &mut *self.tasks() {
+            // Forget those that have ended.
+            while tasks.try_join_next().is_some() {}
+            tasks.spawn(task);
+        }
+    }
+
+    /// End all tunnels without waiting for it. No new ones can open.
+    pub fn abort(&self) {
+        self.tasks().take();
+    }
+
+    /// End all tunnels, then the connection.
+    pub async fn close(&self) {
+        let tasks = self.tasks().take();
+        if let Some(mut tasks) = tasks {
+            tasks.shutdown().await;
+        }
+        self.transport.close().await;
+    }
+
+    /// Whether the server answers and accepts the user. Asks for a pairing,
+    /// which every server understands; one without recovery says 501.
+    pub async fn check(&self) -> Result<()> {
+        match self.request(pairing::PAIR_AUTHORITY, Vec::new()).await {
+            Err(e) if matches!(e.downcast_ref(), Some(Refused(501))) => Ok(()),
+            result => result.map(drop),
         }
     }
 
@@ -159,14 +206,17 @@ impl<T: Transport> Client<T> {
 
     /// A UDP flow to `target`.
     pub async fn open_udp(&self, target: &Target) -> Result<Flow<T::Stream, T::Datagrams>> {
-        self.flow(&datagram::path(target), false).await
+        let (_, flow) = self
+            .flow(&datagram::path(target), false, Vec::new())
+            .await?;
+        Ok(flow)
     }
 
     /// A UDP flow to every target. Each packet starts with an
     /// [address](bound::encode). The error is [`Unbound`] if this server has
     /// only the other kind.
     pub async fn open_bound(&self) -> Result<Flow<T::Stream, T::Datagrams>> {
-        let mut flow = match self.flow(bound::PATH, true).await {
+        let (_, mut flow) = match self.flow(bound::PATH, true, Vec::new()).await {
             // How servers put it that do not know this path.
             Err(e) if matches!(e.downcast_ref(), Some(Refused(400 | 404 | 501))) => {
                 bail!(Unbound);
@@ -181,7 +231,13 @@ impl<T: Transport> Client<T> {
         Ok(flow)
     }
 
-    async fn flow(&self, path: &str, bind: bool) -> Result<Flow<T::Stream, T::Datagrams>> {
+    /// Also returns the server's answer. `more` are additional headers.
+    pub(crate) async fn flow(
+        &self,
+        path: &str,
+        bind: bool,
+        more: Headers,
+    ) -> Result<(Head, Flow<T::Stream, T::Datagrams>)> {
         let open = Open::new(&self.open);
         let mut headers = vec![
             self.authorization(),
@@ -189,6 +245,7 @@ impl<T: Transport> Client<T> {
             (datagram::CAPSULE_HEADER, datagram::CAPSULE_VALUE.to_owned()),
             (datagram::PARTS_HEADER, datagram::PARTS_VERSION.to_owned()),
         ];
+        headers.extend(more);
         if bind {
             headers.push((bound::BIND_HEADER, bound::BIND_VALUE.to_owned()));
         }
@@ -211,21 +268,33 @@ impl<T: Transport> Client<T> {
             !bind || head.header(bound::BIND_HEADER) == Some(bound::BIND_VALUE),
             Unbound
         );
-        Ok(Flow {
+        let flow = Flow {
             stream,
             datagrams,
             context: if bind { bound::CONTEXT } else { 0 },
+            session: None,
             _open: open,
-        })
+        };
+        Ok((head, flow))
     }
 
     pub async fn open(&self, target: &Target) -> Result<Tunnel<T::Stream>> {
+        self.open_with(&target.to_string(), Vec::new()).await
+    }
+
+    /// `more` are additional headers.
+    pub(crate) async fn open_with(
+        &self,
+        authority: &str,
+        more: Headers,
+    ) -> Result<Tunnel<T::Stream>> {
         let open = Open::new(&self.open);
-        let headers = vec![
+        let mut headers = vec![
             (padding::PADDING_HEADER, kanade_link::padding_header()),
             (padding::REQUEST_HEADER, padding::OFFER.to_owned()),
         ];
-        let (head, stream) = self.request(&target.to_string(), headers).await?;
+        headers.extend(more);
+        let (head, stream) = self.request(authority, headers).await?;
         let padded = padding::negotiated(
             head.header(padding::REPLY_HEADER),
             head.header(padding::PADDING_HEADER).is_some(),
@@ -243,27 +312,52 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Tunnel<S> {
     /// Copy both ways until both directions have ended or one has failed.
     /// `early` came from `local` before the tunnel was open.
     pub async fn run(self, mut local: TcpStream, early: Vec<u8>) -> Result<()> {
-        let (mut from_server, mut to_server) = tokio::io::split(self.stream);
         let (mut from_app, mut to_app) = local.split();
-        let result = tokio::try_join!(
-            upload(
-                early,
-                &mut from_app,
-                &mut to_server,
-                self.padded.then(|| Padder::new(Writer::Client)),
-            ),
-            download(
-                &mut from_server,
-                &mut to_app,
-                self.padded.then(Unpadder::default),
-            ),
-        );
+        let result = self.copy(&mut from_app, &mut to_app, early).await;
         if result.is_err() {
             // A plain close would tell the application that it has
             // everything.
             let _ = SockRef::from(&local).set_linger(Some(Duration::ZERO));
         }
-        result.map(|_| ())
+        result
+    }
+
+    async fn copy(
+        self,
+        from_app: &mut (impl AsyncRead + Unpin),
+        to_app: &mut (impl AsyncWrite + Unpin),
+        early: Vec<u8>,
+    ) -> Result<()> {
+        let (mut from_server, mut to_server) = tokio::io::split(self.stream);
+        tokio::try_join!(
+            upload(
+                early,
+                from_app,
+                &mut to_server,
+                self.padded.then(|| Padder::new(Writer::Client)),
+            ),
+            download(
+                &mut from_server,
+                to_app,
+                self.padded.then(Unpadder::default),
+            ),
+        )?;
+        Ok(())
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Send + Unpin + 'static> Tunnel<S> {
+    /// The tunnel without its padding. Does not tell a failure from an end,
+    /// so what it carries has to.
+    pub(crate) fn into_stream<T: Transport>(self, client: &Client<T>) -> DuplexStream {
+        let (near, far) = tokio::io::duplex(PIPE);
+        client.spawn(async move {
+            let (mut from, mut to) = tokio::io::split(far);
+            if let Err(e) = self.copy(&mut from, &mut to, Vec::new()).await {
+                tracing::debug!("inner tunnel: {e:#}");
+            }
+        });
+        near
     }
 }
 

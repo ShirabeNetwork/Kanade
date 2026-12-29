@@ -24,6 +24,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
 
+use crate::lan::visitor::Visitor;
 use crate::transport::{Datagrams, Transport};
 use crate::tunnel::{Client, Flow, Unbound};
 
@@ -50,6 +51,8 @@ const IDLE: Duration = Duration::from_secs(150);
 #[derive(Debug)]
 pub struct Flows<T> {
     client: Arc<Client<T>>,
+    /// The targets are in the network of its gateway.
+    via: Option<Arc<Visitor>>,
     open: Mutex<HashMap<Key, Entry>>,
     next_port: AtomicU64,
     /// When the server last said that it has no bound flows.
@@ -109,9 +112,10 @@ impl Active {
 }
 
 impl<T: Transport> Flows<T> {
-    pub fn new(client: Arc<Client<T>>) -> Self {
+    pub fn new(client: Arc<Client<T>>, via: Option<Arc<Visitor>>) -> Self {
         Self {
             client,
+            via,
             open: Mutex::default(),
             next_port: AtomicU64::new(0),
             unbound: Arc::default(),
@@ -127,7 +131,8 @@ impl<T: Transport> Flows<T> {
     }
 
     fn has_bound(&self) -> bool {
-        lock(&self.unbound).is_none_or(|at| at.elapsed() >= UNBOUND)
+        // A gateway has to know every target.
+        self.via.is_none() && lock(&self.unbound).is_none_or(|at| at.elapsed() >= UNBOUND)
     }
 }
 
@@ -187,12 +192,14 @@ impl<T: Transport> Port<'_, T> {
             active: active.clone(),
         };
         let client = Arc::clone(&self.flows.client);
+        let via = self.flows.via.clone();
         let unbound = Arc::clone(&self.flows.unbound);
         let task = tokio::spawn(async move {
             let done = async {
-                let flow = match &target {
-                    Some(target) => client.open_udp(target).await?,
-                    None => client.open_bound().await?,
+                let flow = match (&target, &via) {
+                    (Some(target), Some(visitor)) => visitor.open_udp(&client, target).await?,
+                    (Some(target), None) => client.open_udp(target).await?,
+                    (None, _) => client.open_bound().await?,
                 };
                 let max = flow.datagrams.max_size();
                 tracing::debug!("UDP to {name}: {max} bytes fit into a datagram");
@@ -257,6 +264,11 @@ impl Near {
                     if count == 0 {
                         return Ok(());
                     }
+                    if let Some(session) = &mut flow.session {
+                        for packet in &mut batch {
+                            *packet = session.cipher.seal(packet)?;
+                        }
+                    }
                     let mut payloads = Payloads::default();
                     let whole = batch.iter().map(|p| &p[..]);
                     let dropped = splitter.split(whole, max, &mut payloads);
@@ -273,9 +285,15 @@ impl Near {
                     };
                     let now = Instant::now();
                     for payload in received.iter() {
-                        let Some(packet) = joiner.join(now, payload) else {
+                        let Some(mut packet) = joiner.join(now, payload) else {
                             continue;
                         };
+                        if let Some(session) = &mut flow.session {
+                            let Some(opened) = session.cipher.open(&packet) else {
+                                continue;
+                            };
+                            packet = opened.into();
+                        }
                         answer.clear();
                         match &self.key.way {
                             Way::Target(header) => {

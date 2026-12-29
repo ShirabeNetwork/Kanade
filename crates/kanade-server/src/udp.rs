@@ -18,6 +18,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::time::{Instant as Deadline, timeout_at};
 
+use crate::gateways::Peer;
 use crate::http3::{RecvStream, SendStream};
 use crate::reach::{Access, Policy, source};
 use crate::tunnel::addresses;
@@ -60,6 +61,8 @@ pub enum Sockets {
     One(UdpSocket),
     /// For every target that is allowed.
     Any(Bound),
+    /// No socket: another client's flow.
+    Peer(Peer),
 }
 
 /// One socket for each address family that this machine has.
@@ -145,6 +148,8 @@ impl Flow {
             let idle = lock(&self.active).elapsed();
             let deadline = Deadline::now() + IDLE.saturating_sub(idle);
             match timeout_at(deadline, self.socket.readable()).await {
+                // Only from a peer: the other client has ended its flow.
+                Ok(Err(e)) if e.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
                 Ok(ready) => ready?,
                 Err(_) if lock(&self.active).elapsed() >= IDLE => return Ok(()),
                 Err(_) => continue,
@@ -224,6 +229,7 @@ impl Sockets {
     fn send(&self, packet: &[u8]) -> io::Result<()> {
         match self {
             Self::One(socket) => socket.try_send(packet)?,
+            Self::Peer(peer) => return peer.send(packet),
             Self::Any(any) => {
                 let Some((to, packet)) = bound::decode(packet).filter(|(to, _)| any.allows(*to))
                 else {
@@ -246,6 +252,7 @@ impl Sockets {
         }
         match self {
             Self::One(socket) => socket.readable().await,
+            Self::Peer(peer) => peer.readable().await,
             Self::Any(any) => tokio::select! {
                 r = ready(&any.v4) => r,
                 r = ready(&any.v6) => r,
@@ -260,6 +267,7 @@ impl Sockets {
                 let len = socket.try_recv(buffer)?;
                 Ok(buffer[..len].to_vec())
             }
+            Self::Peer(peer) => peer.try_recv(),
             Self::Any(any) => {
                 let mut result = Err(io::ErrorKind::WouldBlock.into());
                 for socket in [&any.v4, &any.v6].into_iter().flatten() {
@@ -388,7 +396,7 @@ impl Flows {
     /// Accept datagrams for the stream with this quarter ID from now on.
     pub fn open(&self, id: u64, socket: Sockets) -> Open<'_> {
         let incoming = match &socket {
-            Sockets::One(_) => Incoming::Known(0, Joiner::default()),
+            Sockets::One(_) | Sockets::Peer(_) => Incoming::Known(0, Joiner::default()),
             Sockets::Any(_) => Incoming::Unknown(Vec::new()),
         };
         let flow = Arc::new(Flow {
@@ -419,7 +427,7 @@ impl Open<'_> {
             let mut capsules = Capsules::default();
             while let Some(data) = recv.recv_data().await? {
                 // RFC 9297 lets a plain flow ignore them.
-                if matches!(flow.socket, Sockets::One(_)) {
+                if !matches!(flow.socket, Sockets::Any(_)) {
                     continue;
                 }
                 for capsule in capsules.read(&data)? {

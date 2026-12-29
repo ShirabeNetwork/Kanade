@@ -13,14 +13,20 @@ import sys
 import tarfile
 import urllib.request
 
-RELEASE = "https://github.com/ShirabeNetwork/Kanade-Cronet/releases/download/v154.0.8037.49-2"
+RELEASE = "https://github.com/ShirabeNetwork/Kanade-Cronet/releases/download/v154.0.8037.49-3"
 CHROMIUM = "154.0.8037.49"
 SHA256 = {
-    "linux-arm64": "36d0d9a26fe43c5fdabd0e2dfbd15b9704b3f0a42cd2eb6bf34c1c074adbb652",
-    "linux-x64": "a91d88109681594d68567a064e56fec0263442b07ba7747b20f461c2d6a8173e",
-    "macos-arm64": "85c2099baa1b58fc26195a26a5750d9c5c39250db4a44040c7a74e4cd96fccb0",
-    "macos-x64": "dc46ab62b38f7a6a8d9f3062c49d6d2ef8c2bc5703d02236e73fb907dae10bb6",
-    "windows-x64": "eb2f2dac9e5f0f46f8b4fa8dfc4e1d0670b5e5fda0a02caa1a0aeab66ba545cc",
+    "android-arm": "07b788de02b0239ccca8f63ea301377b3b8807f48da3a80978ca0ab118cce5a0",
+    "android-arm64": "a3035b9103236f4070ed87d0b6d4d148938d69aa4d64578726b5f9674eca12f5",
+    "android-x64": "69e433ea30616d8946a7b8e39b7ad2e51ffe25fdc7d01e5955510560f00e47bd",
+    "ios-arm64": "2e4041be311efe3f27ce41c18a9273ecc4b194c92fbc0b9ff20bfac358f090b6",
+    "ios-arm64-simulator": "5fa2908d0e1ab0687ebeb7cbded59ffaf4192be9d00412f253b3c260021c8693",
+    "ios-x64-simulator": "f5e486993d5e71b7d7ec447a3dba18669436ea91c5cafd95d19bf283d6c19c5b",
+    "linux-arm64": "a5efed3758c4dece0a626081bdd8b434b93d267676d3855ff499a55c6579374d",
+    "linux-x64": "679b197c2eca30e31128ce5a300764605be8dd72789bebd59ab0b86f4b7091d4",
+    "macos-arm64": "6285b3de6d5e7ce103e16921317cf8cd44c87ec596953963c48807e6853c8b6e",
+    "macos-x64": "42df01c77e39d6e1ccd8bc4eeee4b83298455a8d4e344caa1a74cdc5b7bafede",
+    "windows-x64": "512699c9c681aa4d453f4aceb495c254d77f93eeff13d8c6171ee63cb51dae37",
 }
 
 

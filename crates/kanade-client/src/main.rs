@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Parser;
-use kanade_client::{config::Config, link};
+use kanade_client::{config::Config, lan::Device, link};
 use tracing_subscriber::EnvFilter;
 
 /// Minimal kanade client.
@@ -22,6 +22,10 @@ struct Args {
     /// included, and exit. Reads no configuration file.
     #[arg(long, requires = "from_uri")]
     print_config: bool,
+    /// Print the public key that belongs to the device key in this file, and
+    /// exit. Makes the file if there is none.
+    #[arg(long, value_name = "FILE", conflicts_with = "from_uri")]
+    device_key: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -32,6 +36,15 @@ async fn main() -> Result<()> {
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .init();
+    if let Some(path) = &args.device_key {
+        let device = if path.exists() {
+            Device::load(path)?
+        } else {
+            Device::create(path)?
+        };
+        println!("{}", device.public());
+        return Ok(());
+    }
     let link = match &args.from_uri {
         Some(argument) => {
             let variable = std::env::var(link::VARIABLE).ok();

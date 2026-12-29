@@ -123,7 +123,10 @@ allow_private_targets = true
 deny_targets = ["192.0.2.99"]
 max_tunnels = 4096
 max_tunnels_per_user = 1024
-users = [{ name = "other", password = "unused" }, { name = "alice", password = "$password" }]
+users = [
+    { name = "other", password = "unused", gateways = ["home"] },
+    { name = "alice", password = "$password", networks = ["home"] },
+]
 [tls]
 certificate = "fullchain.pem"
 key = "privkey.pem"
@@ -261,6 +264,14 @@ grep -q 'status 403' invalid.log || fail "expected HTTP/3 CONNECT denial"
 echo "unauthorized HTTP/3 CONNECT: denied"
 kill "$invalid"
 wait "$invalid" || true
+# A client inside of a program asks the server before it says that it runs.
+embedded() {
+    KANADE_SERVER=$name KANADE_IP=$address KANADE_CA=ca.pem KANADE_LIBCRONET=$library \
+        KANADE_USERNAME=alice KANADE_PASSWORD=$1 "$programs/examples/embed" </dev/null
+}
+embedded "$password" >embedded.log 2>&1 && grep -qx stopped embedded.log || fail "an embedded client"
+if embedded wrong >embedded.log 2>&1; then fail "an embedded client with a wrong password"; fi
+grep password embedded.log || fail "an embedded client does not say what is wrong"
 for loss in b2on b2on+recovery; do
     cat >client.toml <<EOF
 min_version = "0.3.0"
@@ -304,6 +315,81 @@ EOF
     wait "$client" || true
     echo "$loss: ok"
 done
+
+# Into a network that the server cannot reach, which is the one of this script,
+# through another client. The packets cross the lossy link four times.
+python3 target.py >lan-target.log 2>&1 &
+python3 "$udp" serve 9000 >lan-udp.log 2>&1 &
+home=$("$programs/kanade-client" --device-key home.key)
+laptop=$("$programs/kanade-client" --device-key laptop.key)
+[ "$home" = "$("$programs/kanade-client" --device-key home.key)" ] || fail "device key changed"
+sed '/^socks5\|^forward/d' client.toml >alice.toml
+sed 's/username = "alice", password = "[^"]*"/username = "other", password = "unused"/' alice.toml >other.toml
+cat other.toml - >home.toml <<EOF
+device = { key = "home.key" }
+[gateway]
+id = "home"
+[[gateway.visitor]]
+name = "laptop"
+key = "$laptop"
+allow = ["tcp://127.0.0.1:8081", "udp://127.0.0.1:9000"]
+EOF
+cat alice.toml - >laptop.toml <<EOF
+device = { key = "laptop.key" }
+network = [{ id = "home", key = "$home" }]
+socks5 = [{ listen = "127.0.0.1:1080", via = "home" }]
+forward = [
+    { listen = "127.0.0.1:1081", target = "127.0.0.1:8081", via = "home" },
+    { listen = "127.0.0.1:1082", target = "127.0.0.1:22", via = "home" },
+]
+EOF
+"$programs/kanade-client" --config home.toml >home.log 2>&1 &
+gateway=$!
+"$programs/kanade-client" --config laptop.toml >laptop.log 2>&1 &
+client=$!
+for _ in $(seq 100); do
+    grep -q 'is listening' home.log && break
+    sleep 0.1
+done
+grep -q 'is listening' home.log || fail "the gateway does not listen"
+fetch --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:1081/ | cmp - data ||
+    fail "download through the gateway"
+for round in 1 2; do
+    got=$(fetch --data-binary @data -w "%{stderr}gateway upload $round: %{speed_upload} bytes/s\\n" \
+        http://127.0.0.1:1081/)
+    [ "$got" = "$want" ] || fail "upload $round through the gateway"
+done
+python3 "$udp" 1080 9000 "${UDP_SHARE_GATEWAY:-0.80}" || fail "UDP through the gateway"
+if curl -s --max-time 10 http://127.0.0.1:1082/ >/dev/null; then fail "no rule allows this"; fi
+grep -q 'does not allow this' laptop.log || fail "expected the gateway's refusal"
+# The keys are right, but this user may not enter. Nor may the other be a gateway.
+sed -n '/^device\|^network/p' laptop.toml | cat other.toml - >stranger.toml
+echo 'forward = [{ listen = "127.0.0.1:1083", target = "127.0.0.1:8081", via = "home" }]' >>stranger.toml
+sed -n '/^device/,$p' home.toml | cat alice.toml - >usurper.toml
+"$programs/kanade-client" --config stranger.toml >stranger.log 2>&1 &
+stranger=$!
+"$programs/kanade-client" --config usurper.toml >usurper.log 2>&1 &
+usurper=$!
+sleep 2
+if fetch --retry 5 --retry-connrefused --retry-delay 1 http://127.0.0.1:1083/health; then fail "a user without the right entered"; fi
+grep -q 'closed to this user' stranger.log || fail "expected the server's refusal of a visitor"
+grep -q 'not open to this user' usurper.log || fail "expected the server's refusal of a gateway"
+kill "$stranger" "$usurper"
+wait "$stranger" "$usurper" || true
+# Nothing but the server's own messages for longer than most NATs remember.
+sleep 40
+fetch http://127.0.0.1:1081/health | grep -q ready || fail "the gateway after a pause"
+# A NAT that suddenly uses another port. It is still the same connection.
+ip netns exec "$net" iptables -t nat -A POSTROUTING -o net1 -p udp -j MASQUERADE --to-ports 50000-50999
+fetch http://127.0.0.1:1081/ | cmp - data || fail "the gateway behind a new port"
+sleep 20
+fetch http://127.0.0.1:1081/health | grep -q ready || fail "the gateway later behind a new port"
+ip netns exec "$net" iptables -t nat -L POSTROUTING -v -n | grep MASQUERADE
+[ "$(grep -c 'is listening' home.log)" = 1 ] || fail "the gateway had to connect again"
+kill "$client" "$gateway"
+wait "$client" "$gateway" || true
+ip netns exec "$net" iptables -t nat -F
+echo "gateway: ok"
 
 # Restart only the backend with the example's unprivileged recovery setting.
 # A recovery client must still transfer the entire file over the main tunnel.

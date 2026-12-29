@@ -1,0 +1,2 @@
+# Tools that read these take a carriage return for a mistake, also on Windows.
+* text=auto eol=lf

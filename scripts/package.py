@@ -1,11 +1,12 @@
-"""Pack a program for a release.
+"""Pack a program or the library for a release.
 
     python3 scripts/package.py <program> <rust target> <system>-<processor>
+    python3 scripts/package.py libkanade <rust target> <system>-<processor>
 
 Takes the program from target/<rust target>/release and writes
 dist/<program>-<version>-<system>-<processor>, as a directory and packed.
 Whatever is linked into the program comes with its licence. libcronet is not:
-it has archives of its own.
+it has archives of its own. The library comes with the one in libcronet/.
 """
 
 import json
@@ -16,7 +17,7 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-LIBRARY = {"macos": "libcronet.dylib", "windows": "libcronet.dll"}
+LIBRARY = {"macos": "libcronet.dylib", "ios": "libcronet.dylib", "windows": "libcronet.dll"}
 LICENCE_FILE = re.compile(r"(un)?licen[cs]e|copying|copyright|notice", re.I)
 
 
@@ -60,12 +61,46 @@ def licences(packages):
     )
 
 
+def add_program(out, program, built, system):
+    executable = program + ".exe" * (system == "windows")
+    shutil.copy(built / executable, out)
+    config = program.removeprefix("kanade-") + ".toml"
+    example = (ROOT / "examples" / config).read_text("utf-8")
+    if system in LIBRARY:
+        example = example.replace("libcronet.so", LIBRARY[system])
+    (out / config).write_text(example, "utf-8")
+    if program == "kanade-server":
+        for file in ("envoy-front.yaml", "envoy-front-tcp.yaml"):
+            shutil.copy(ROOT / "examples" / file, out)
+        skill = ROOT / "skills" / "kanade"
+        shutil.copy(skill / "references" / "dual-envoy.md", out)
+        shutil.copy(skill / "scripts" / "verify-deployment.py", out)
+
+
+def add_library(out, built, system):
+    for directory in ("include", "lib", "example"):
+        (out / directory).mkdir()
+    shutil.copy(ROOT / "ffi" / "c" / "include" / "kanade.h", out / "include")
+    shutil.copy(ROOT / "ffi" / "c" / "examples" / "example.c", out / "example")
+    shutil.copy(ROOT / "ffi" / "README.md", out)
+    if system == "windows":
+        shutil.copy(built / "kanade.dll", out / "lib")
+        # The other half of it, for the linker.
+        shutil.copy(built / "kanade.dll.lib", out / "lib" / "kanade.lib")
+    else:
+        suffix = "dylib" if system in ("macos", "ios") else "so"
+        shutil.copy(built / f"libkanade.{suffix}", out / "lib")
+    shutil.copy(ROOT / "libcronet" / LIBRARY.get(system, "libcronet.so"), out / "lib")
+    shutil.copy(ROOT / "libcronet" / "LICENSES.txt", out / "licenses" / "libcronet.txt")
+
+
 def main(program, triple, target):
     metadata = json.loads(run(
         "cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", triple,
     ))
-    packages = linked(metadata, program)
-    version = next(p["version"] for p in packages if p["name"] == program)
+    package = "kanade-ffi" if program == "libkanade" else program
+    packages = linked(metadata, package)
+    version = next(p["version"] for p in packages if p["name"] == package)
     name = f"{program}-{version}-{target}"
     out = ROOT / "dist" / name
     shutil.rmtree(out, ignore_errors=True)
@@ -80,21 +115,13 @@ def main(program, triple, target):
     )
 
     system = target.partition("-")[0]
-    windows = system == "windows"
-    executable = program + ".exe" * windows
-    shutil.copy(ROOT / "target" / triple / "release" / executable, out)
-    config = program.removeprefix("kanade-") + ".toml"
-    example = (ROOT / "examples" / config).read_text("utf-8")
-    if system in LIBRARY:
-        example = example.replace("libcronet.so", LIBRARY[system])
-    (out / config).write_text(example, "utf-8")
-    if program == "kanade-server":
-        for file in ("envoy-front.yaml", "envoy-front-tcp.yaml"):
-            shutil.copy(ROOT / "examples" / file, out)
-        skill = ROOT / "skills" / "kanade"
-        shutil.copy(skill / "references" / "dual-envoy.md", out)
-        shutil.copy(skill / "scripts" / "verify-deployment.py", out)
-    print(shutil.make_archive(str(out), "zip" if windows else "gztar", out.parent, name))
+    built = ROOT / "target" / triple / "release"
+    if program == "libkanade":
+        add_library(out, built, system)
+    else:
+        add_program(out, program, built, system)
+    form = "zip" if system == "windows" else "gztar"
+    print(shutil.make_archive(str(out), form, out.parent, name))
 
 
 if len(sys.argv) != 4:

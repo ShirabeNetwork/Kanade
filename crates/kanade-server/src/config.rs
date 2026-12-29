@@ -1,12 +1,14 @@
 //! The configuration file.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use kanade_proto::basic::Credentials;
+use kanade_proto::lan;
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -53,17 +55,26 @@ pub struct Tls {
     pub key: PathBuf,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct User {
     pub name: String,
     pub password: String,
+    /// IDs of the gateways into private networks that this user's clients
+    /// may be. Each belongs to one user.
+    #[serde(default)]
+    pub gateways: Vec<String>,
+    /// IDs of the gateways whose networks this user may enter.
+    #[serde(default)]
+    pub networks: Vec<String>,
 }
 
 impl fmt::Debug for User {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("User")
             .field("name", &self.name)
+            .field("gateways", &self.gateways)
+            .field("networks", &self.networks)
             .finish_non_exhaustive()
     }
 }
@@ -89,8 +100,35 @@ impl Config {
             }
         }
         config.credentials()?;
+        config.check_gateways()?;
         config.front()?;
         Ok(config)
+    }
+
+    fn check_gateways(&self) -> Result<()> {
+        let mut owners = HashMap::new();
+        for user in &self.users {
+            for id in &user.gateways {
+                ensure!(
+                    lan::is_id(id),
+                    "user {:?}: gateway {id:?}: an ID has up to 63 lowercase letters, digits and hyphens",
+                    user.name
+                );
+                if let Some(owner) = owners.insert(id, &user.name) {
+                    bail!("gateway {id:?} belongs to {owner:?} and {:?}", user.name);
+                }
+            }
+        }
+        for user in &self.users {
+            for id in &user.networks {
+                ensure!(
+                    owners.contains_key(id),
+                    "user {:?}: network {id:?}: no user has this gateway",
+                    user.name
+                );
+            }
+        }
+        Ok(())
     }
 
     /// All entry points validate the same Linux-only backend topology.
@@ -190,6 +228,28 @@ mod tests {
             let text = MINIMAL.replace(r#"[{ name = "a", password = "b" }]"#, users);
             let config: Config = toml::from_str(&text).unwrap();
             assert!(config.credentials().is_err(), "{users}");
+        }
+    }
+
+    #[test]
+    fn gateways_and_networks() {
+        let check = |users: &str| {
+            let text = MINIMAL.replace(r#"[{ name = "a", password = "b" }]"#, users);
+            toml::from_str::<Config>(&text).unwrap().check_gateways()
+        };
+        let user =
+            |name: &str, rest: &str| format!("{{ name = '{name}', password = 'x', {rest} }}");
+        let home = user("box", "gateways = ['home', 'home-2']");
+        let ann = user("ann", "networks = ['home', 'home-2']");
+        check(&format!("[{ann}, {home}]")).unwrap();
+        for users in [
+            format!("[{ann}]"),
+            format!("[{home}, {}]", user("other", "gateways = ['home']")),
+            format!("[{}]", user("box", "gateways = ['home', 'home']")),
+            format!("[{}]", user("box", "gateways = ['My home']")),
+            format!("[{home}, {}]", user("ann", "networks = ['hom']")),
+        ] {
+            assert!(check(&users).is_err(), "{users}");
         }
     }
 

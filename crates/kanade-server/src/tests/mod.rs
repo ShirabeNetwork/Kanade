@@ -1,6 +1,7 @@
 //! Client and server over real sockets, with quinn in Chromium's place.
 
 mod common;
+mod lan;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -24,7 +25,11 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::timeout;
 
 fn client(server: &Running, address: SocketAddr) -> Arc<Client<H3>> {
-    let credentials = Credentials::new(USER.0, USER.1).unwrap();
+    client_of(USER, server, address)
+}
+
+fn client_of(user: (&str, &str), server: &Running, address: SocketAddr) -> Arc<Client<H3>> {
+    let credentials = Credentials::new(user.0, user.1).unwrap();
     Arc::new(Client::new(H3::new(server, address), credentials))
 }
 
@@ -82,12 +87,13 @@ async fn credentials_without_the_current_version_cannot_open_a_tunnel() {
 async fn listen(kind: Kind, client: &Arc<Client<H3>>) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let flows = Arc::new(Flows::new(Arc::clone(client)));
+    let flows = Arc::new(Flows::new(Arc::clone(client), None));
     tokio::spawn(inbound::serve(
         listener,
         kind,
         Arc::clone(client),
         Some(flows),
+        None,
     ));
     address
 }
@@ -236,7 +242,12 @@ async fn interop_peer() {
         certificate: std::env::var_os("KANADE_TEST_CERT").unwrap().into(),
         key: "key.pem".into(),
     };
-    let server = common::peer(port, tls, password, true);
+    let server = common::peer(
+        port,
+        tls,
+        vec![common::user((USER.0, password.as_str()))],
+        true,
+    );
     eprintln!("listening on {}", server.local_addr().unwrap());
     server.run().await;
 }
@@ -303,7 +314,7 @@ fn forward_udp(target: SocketAddr, client: &Arc<Client<H3>>) -> SocketAddr {
     let listener = Listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let address = listener.local_addr().unwrap();
     let target = target.to_string().parse().unwrap();
-    let flows = Arc::new(Flows::new(Arc::clone(client)));
+    let flows = Arc::new(Flows::new(Arc::clone(client), None));
     tokio::spawn(inbound_udp::forward(listener, target, flows));
     address
 }
