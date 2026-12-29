@@ -6,19 +6,11 @@ For .NET 8 or later on Linux with glibc 2.34 or later (x64, arm64), macOS 13 or 
 
 ## Install
 
-The package is not on nuget.org. Download `ShirabeNetwork.Kanade.0.4.0-beta.nupkg` from the [release](https://github.com/ShirabeNetwork/Kanade/releases/tag/v0.4.0-beta) into a directory of your repository, here `packages`, and name that in a `nuget.config` next to your solution:
-
-```xml
-<configuration>
-  <packageSources>
-    <add key="kanade" value="packages" />
-  </packageSources>
-</configuration>
-```
-
 ```sh
 dotnet add package ShirabeNetwork.Kanade --version 0.4.0-beta
 ```
+
+The [release](https://github.com/ShirabeNetwork/Kanade/releases/tag/v0.4.0-beta) has the same package as a file, for a source of your own.
 
 ## Use it
 
@@ -121,6 +113,6 @@ On macOS, sign both with your own identity; they have only an ad hoc signature. 
 
 | What you see | Why |
 |---|---|
-| `NU1101: Unable to find package` | `nuget.config` does not name the directory with the package. |
+| `There are no stable versions available` | Name the version, as above. |
 | `DllNotFoundException` | There is no library for this system in the package, for example for Linux with musl (Alpine), or its glibc is older than 2.34. |
 | `Unreachable` though the server runs | It needs UDP, by default to port 443. Many company networks block that. |

@@ -16,7 +16,7 @@
 
 ### kanade inside of your program (experimental)
 
-- A C API in a shared library (`.so`, `.dylib`, `.dll`), and packages for Go, C#, Kotlin and Java on Android, Swift and Objective-C. Rust programs use the crate.
+- A C API in a shared library (`.so`, `.dylib`, `.dll`), and packages for Go, C# ([nuget.org](https://www.nuget.org/packages/ShirabeNetwork.Kanade)), Kotlin and Java on Android, Swift and Objective-C. Rust programs use the crate [`shirabe-kanade`](https://crates.io/crates/shirabe-kanade); `kanade` and `kanade-client` on crates.io belong to another project.
 - Start a client with a server and a login, get the port of its SOCKS5 proxy, and stop it completely, as often as you like.
 - Linux, macOS, Windows, Android 7.0 or newer and iOS 15 or newer. The versions for phones are tested in emulators, a simulator and a virtual iPhone; **nobody has run them on a real phone yet**.
 - On iOS, a client can also run in a packet tunnel extension, which goes on while the phone is locked. There is an example, but it is no VPN: kanade does not turn packets into connections.

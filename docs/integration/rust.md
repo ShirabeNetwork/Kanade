@@ -6,11 +6,11 @@ For Rust 1.88 or later on Linux, macOS, Windows, Android and iOS. The crate is t
 
 ## Install
 
-The crate is not on crates.io:
+It is [`shirabe-kanade`](https://crates.io/crates/shirabe-kanade) on crates.io, and `kanade_client` in the code. `kanade` and `kanade-client` there belong to another project.
 
 ```toml
 [dependencies]
-kanade-client = { git = "https://github.com/ShirabeNetwork/Kanade", tag = "v0.4.0-beta", default-features = false }
+shirabe-kanade = { version = "=0.4.0-beta", default-features = false }
 reqwest = { version = "0.12", features = ["socks"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
