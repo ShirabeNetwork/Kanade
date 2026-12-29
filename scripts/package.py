@@ -18,6 +18,8 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 LIBRARY = {"macos": "libcronet.dylib", "ios": "libcronet.dylib", "windows": "libcronet.dll"}
+# What Cargo calls the packages of the programs that have another name there.
+PACKAGE = {"kanade-client": "shirabe-kanade", "libkanade": "kanade-ffi"}
 LICENCE_FILE = re.compile(r"(un)?licen[cs]e|copying|copyright|notice", re.I)
 
 
@@ -98,7 +100,7 @@ def main(program, triple, target):
     metadata = json.loads(run(
         "cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", triple,
     ))
-    package = "kanade-ffi" if program == "libkanade" else program
+    package = PACKAGE.get(program, program)
     packages = linked(metadata, package)
     version = next(p["version"] for p in packages if p["name"] == package)
     name = f"{program}-{version}-{target}"
