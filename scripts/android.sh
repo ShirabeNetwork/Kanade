@@ -17,6 +17,8 @@ for name in SERVER PORT USERNAME PASSWORD IP TEST_URL TEST_SHA256; do
     arguments+=(-e "$variable" "${!variable}")
 done
 [ $# -gt 0 ] || set -- ""
+# It says that it has started before it has a network.
+"$adb" shell "for i in \$(seq 60); do ip route get $KANADE_IP >/dev/null 2>&1 && break; sleep 1; done"
 for abi in "$@"; do
     "$adb" uninstall $package >/dev/null 2>&1 || true
     "$adb" install ${abi:+--abi "$abi"} "$app" >/dev/null
