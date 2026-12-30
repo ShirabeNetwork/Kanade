@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -266,6 +267,19 @@ func TestRelease(t *testing.T) {
 // Chromium takes 15 MB that nobody reads, and then nothing more for anybody
 // until some of them are closed or have read enough.
 func TestSomeDoNotRead(t *testing.T) {
+	var lock sync.Mutex
+	var log strings.Builder
+	SetLog(LogDebug, func(level LogLevel, message string) {
+		lock.Lock()
+		defer lock.Unlock()
+		fmt.Fprintln(&log, time.Now().Format("05.000"), level, message)
+	})
+	t.Cleanup(func() {
+		SetLog(LogError, nil)
+		if t.Failed() {
+			t.Log(log.String())
+		}
+	})
 	stops := func(net.Conn) {}
 	slow := func(connection net.Conn) {
 		for some := make([]byte, 10_000); ; time.Sleep(100 * time.Millisecond) {
