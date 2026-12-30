@@ -28,6 +28,8 @@
 
 另一项**实验性**功能是**内网穿透**：通过你的服务器访问 NAT 后面的网络，例如家里的内网。见[内网穿透（Private networks）](#内网穿透private-networks)。
 
+这两项都还是 beta。欢迎任何反馈，提 [bug report](https://github.com/ShirabeNetwork/Kanade/issues) 和修复 PR 的更是大感谢！
+
 0.3.0 协议格式要求对 UDP 数据报和第 2 版恢复记录进行 64 字节桶填充（UDP 填充受可用数据报空间限制）。包长粒度更粗，但时序与流量体积仍可见。
 
 UDP 经由 QUIC Datagram 传输，单个丢包不会阻塞后续数据包，适合语音通话、游戏与 DNS。浏览器访问网页走 TCP 通常更快，原因见 [手册 UDP 章节](docs/manual.md#udp)。

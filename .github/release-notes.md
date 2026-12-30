@@ -13,9 +13,9 @@
 If you use neither the library nor private networks, stay on 0.3.1, but change the configuration of Envoy as described below. If you only use the program `kanade-client`, you do not have to change anything for this version.
 
 > [!WARNING]
-> **The library and private networks are still very unstable.** If you put kanade into your own program or app and something does not work, please [open an issue](https://github.com/ShirabeNetwork/Kanade/issues), however small it is. We will answer as soon as we can. Thank you very much for trying it and for telling us!
+> **The library and private networks are still very unstable.** If you put kanade into your own program or app and something does not work, please [open an issue](https://github.com/ShirabeNetwork/Kanade/issues), however small it is. We will answer as soon as we can. Feedback, bug reports and pull requests with fixes are all very welcome. Thank you very much for trying it and for helping!
 >
-> **客户端库和内网访问目前还很不稳定。** 如果你在集成 kanade 时遇到任何问题，请尽量[反馈给我们](https://github.com/ShirabeNetwork/Kanade/issues)，再小的问题也可以。我们一定尽快回复，非常感谢！
+> **客户端库和内网访问目前还很不稳定。** 如果你在集成 kanade 时遇到任何问题，请尽量[反馈给我们](https://github.com/ShirabeNetwork/Kanade/issues)，再小的问题也可以，我们一定尽快回复。欢迎任何反馈，提 bug report 和修复 PR 的更是大感谢！
 
 ### Breaking changes
 

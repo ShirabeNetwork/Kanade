@@ -28,6 +28,8 @@ A proxy protocol that reuses Chromium's network stack (`libcronet`) talking HTTP
 
 Also **experimental**: reach a network behind a NAT, such as the one at home, through your server. See [Private networks](#private-networks).
 
+Both are betas. Feedback, [bug reports](https://github.com/ShirabeNetwork/Kanade/issues) and pull requests with fixes are very welcome. Thank you!
+
 The 0.3.0 wire format requires padded UDP datagrams and version 2 recovery records. Each uses 64-byte buckets. UDP padding is capped by the available datagram space. Sizes are less precise, but timing and traffic volume remain visible.
 
 UDP travels in QUIC datagrams, so a lost packet does not hold up the ones after it. This is for calls, games and DNS. For websites a browser is better off with TCP, [here is why](docs/manual.md#udp).
