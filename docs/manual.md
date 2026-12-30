@@ -160,7 +160,7 @@ Upgrade clients and regenerate links together with the server and its Envoy conf
 
 #### Tunnels that nobody reads from
 
-A paused video or download is a tunnel whose data nobody takes, so it waits in Envoy. When `per_connection_buffer_limit_bytes` wait for one client, Envoy stops all tunnels of that client until half of it is gone. By default that is 1 MiB, but a single tunnel may have 16 MiB waiting, so one that is paused stops all others for as long as it stays paused: new tunnels open, but get no data. Between Envoy and the server, the tunnels of all clients share a connection, and some of them can fill that for everybody.
+A paused video or download is a tunnel whose data nobody takes, so it waits in Envoy. When `per_connection_buffer_limit_bytes` wait for one client, Envoy stops all tunnels of that client until half of it is gone. By default that is 1 MiB, but a single tunnel may have 16 MiB waiting, so one that is paused stops all others for as long as it stays paused: new tunnels open, but get no data. Between Envoy and the server, the tunnels of all clients share a connection, and 16 that nobody reads from can fill that for everybody.
 
 The example prevents both since 0.4.2-beta. **A server that was set up with an earlier version needs these values in its Envoy configuration**, whatever version of `kanade-server` it runs. A new program alone does not change them:
 
@@ -174,13 +174,14 @@ udp_listener_config:
       initial_stream_window_size: 1048576
 
 # In the cluster `kanade`, under `http2_protocol_options`.
-initial_stream_window_size: 65536
+max_concurrent_streams: 512
+initial_stream_window_size: 262144
 initial_connection_window_size: 134217728
 ```
 
 Generate the file again as above, or change these lines. Then restart Envoy. For uploads to targets that take nothing, `kanade-server` 0.4.2-beta does the same on its side.
 
-These are limits, not memory that is taken at once: data that nobody reads can take up to 8 MiB for each client and 64 KiB more for each tunnel. If the server has little memory, use less, but leave `per_connection_buffer_limit_bytes` at eight times `initial_stream_window_size` of the listener. With 512 KiB and 4 MiB everything still works, and only short uploads over long distances take longer. A lower `max_tunnels` and `envoy --concurrency 1` help too.
+These are limits, not memory that is taken at once. What nobody reads takes up to 8 MiB for each client, what targets do not take up to 24 MiB, and both 256 KiB more for each tunnel. In a test with 24 clients whose uploads nobody took, Envoy needed 1.1 GiB with the earlier values and 0.2 GiB with these. If the server has little memory, use less, but leave `per_connection_buffer_limit_bytes` at eight times `initial_stream_window_size` of the listener. With 512 KiB and 4 MiB everything still works, and only short uploads over long distances take longer. A lower `max_tunnels` and `envoy --concurrency 1` help too.
 
 **`b2on+recovery`** needs to see and add packets of a connection that ends in Envoy. The server reads them with a packet socket and adds rebuilt ones with a raw socket. For this,
 

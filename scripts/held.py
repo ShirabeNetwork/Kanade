@@ -10,6 +10,7 @@ targets listen on 127.0.0.1 in that namespace. Linux only, needs root.
 
 import ctypes
 import os
+import resource
 import socket
 import struct
 import sys
@@ -22,6 +23,9 @@ DOWNLOADS, UPLOADS = int(sys.argv[2]), int(sys.argv[3])
 PORTS = [int(port) for port in sys.argv[4:]]
 SIZE = 3_000_000
 LATER = 40_000_000
+# Tunnels that do nothing, together. They need more than one connection between
+# Envoy and the server.
+IDLE = 720
 TIMEOUT = 15
 CLONE_NEWNET = 0x40000000
 PIECE = bytes(1 << 16)
@@ -135,8 +139,10 @@ def quiet():
     return last
 
 
+resource.setrlimit(resource.RLIMIT_NOFILE, (resource.getrlimit(resource.RLIMIT_NOFILE)[1],) * 2)
 target = listen()
 wrong = 0
+idle = [tunnel(port, b"h") for port in PORTS for _ in range(IDLE // len(PORTS))] if len(PORTS) > 1 else []
 for name, held, kind in (("downloads", DOWNLOADS, b"s"), ("uploads", UPLOADS, b"h")):
     if not held:
         continue

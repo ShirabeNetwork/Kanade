@@ -53,11 +53,12 @@ Only for programs that contain the library, and not for those in C. The programs
         initial_stream_window_size: 1048576
 
   # In the cluster `kanade`, under `http2_protocol_options`.
-  initial_stream_window_size: 65536
+  max_concurrent_streams: 512
+  initial_stream_window_size: 262144
   initial_connection_window_size: 134217728
   ```
 
-- The last two keep such tunnels of many clients together from stopping everybody at the server. For uploads, the new `kanade-server` does the same on its side.
+- The last three keep such tunnels of many clients, 16 together, from stopping everybody at the server. Envoy also needs much less memory for them. For uploads, the new `kanade-server` does the same on its side.
 - [What they mean, and what to use on a server with little memory](https://github.com/ShirabeNetwork/Kanade/blob/main/docs/manual.md#tunnels-that-nobody-reads-from).
 - Without Envoy, nothing changes.
 

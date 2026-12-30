@@ -8,7 +8,7 @@
 > **If your app or program contains 0.4.0-beta of the kanade library, you must update to [0.4.2-beta](https://github.com/ShirabeNetwork/Kanade/releases/tag/v0.4.2-beta).** 0.4.0-beta has no limits for memory or connections at all, so iOS and Android will kill your app or its tunnel when it runs out of memory. Do not ship it, and replace it where you have. On Android, set the limits too. See [Memory and connections](docs/integration/README.md#memory-and-connections).
 
 > [!CAUTION]
-> **If you run a server, you must update its Envoy configuration.** With the one from any version before 0.4.2-beta, a single paused video or download stops all other connections of the same client. A new `kanade-server` alone does not fix this. Generate the configuration again with `--render-envoy`, or [change a few lines](docs/manual.md#tunnels-that-nobody-reads-from), and restart Envoy.
+> **If you run a server, you must update its Envoy configuration.** With the one from any version before 0.4.2-beta, a single paused video or download stops all other connections of the same client, and some of them together stop all clients. A new `kanade-server` alone does not fix this. Generate the configuration again with `--render-envoy`, or [change a few lines](docs/manual.md#tunnels-that-nobody-reads-from), and restart Envoy.
 
 > [!WARNING]
 > **Breaking change in 0.3.0.** Upgrade both endpoints, replace old configurations and regenerate all links. Do not rely on the 0.1.0 server for protection against active probing.

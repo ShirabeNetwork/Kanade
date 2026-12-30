@@ -135,10 +135,12 @@ static_resources:
           explicit_http_config:
             http2_protocol_options:
               allow_connect: true
-              # One connection has up to 2048 tunnels of many clients, and room
-              # for as much as all of them can have on their way. So those that
-              # nobody reads from never take the room of the others.
-              initial_stream_window_size: 65536
+              # A connection has the tunnels of many clients, and room for as
+              # much as all of them can have on their way. So those that nobody
+              # reads from never take the room of the others. Envoy opens
+              # another connection for more tunnels.
+              max_concurrent_streams: 512
+              initial_stream_window_size: 262144
               initial_connection_window_size: 134217728
     - name: kanade-udp
       circuit_breakers: *many
