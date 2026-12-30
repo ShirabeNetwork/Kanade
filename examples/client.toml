@@ -27,6 +27,12 @@ loss = "b2on"
 # The libcronet shared library; see the manual for where to get it.
 library = "libcronet.so"
 
+# For a device with little memory, see the manual. The default is no limit.
+# [limits]
+# connections = 200
+# idle_seconds = 600
+# memory_mib = 64
+
 # SOCKS5 for TCP and UDP. Any number of these sections.
 [[socks5]]
 listen = "127.0.0.1:1080"

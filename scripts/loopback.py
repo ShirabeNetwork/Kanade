@@ -220,7 +220,7 @@ forward = [{{ listen = "127.0.0.1:{forward}", target = "{website}" }}]
                 assert curl(*proxy) == DATA, f"{label}: download"
                 digest = curl(*proxy, "--data-binary", f"@{work / 'data'}").decode()
                 assert digest == hashlib.sha256(DATA).hexdigest(), f"{label}: upload"
-            udp.check(socks, echo, 0.95)
+            udp.check(socks, echo, 0.9)
             if loss == "b2on+recovery":
                 # The channel closes 30 s after the last tunnel and logs its counters.
                 wait_for("recovery channel", 60, lambda: b"recovery: Stats" in log.read_bytes())

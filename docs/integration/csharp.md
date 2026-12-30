@@ -7,10 +7,10 @@ For .NET 8 or later on Linux with glibc 2.34 or later (x64, arm64), macOS 13 or 
 ## Install
 
 ```sh
-dotnet add package ShirabeNetwork.Kanade --version 0.4.0-beta
+dotnet add package ShirabeNetwork.Kanade --version 0.4.1-beta
 ```
 
-The [release](https://github.com/ShirabeNetwork/Kanade/releases/tag/v0.4.0-beta) has the same package as a file, for a source of your own.
+The [release](https://github.com/ShirabeNetwork/Kanade/releases/tag/v0.4.1-beta) has the same package as a file, for a source of your own.
 
 ## Use it
 
@@ -71,6 +71,7 @@ catch (KanadeException e)
 - `KanadeConfig.Link` takes the server from a `kanade://` link instead.
 - `KanadeConfig.Forward` and `ForwardUdp` open ports that lead to one target each, for programs that know no SOCKS5. `client.ForwardPort()` is the first of them.
 - `KanadeSocks5.Port` is 0 in the example, so the system chooses one that is free.
+- `KanadeConfig.Limits` is for devices with little memory, [see below](#memory-and-connections).
 - `KanadeConfig.File` reads a configuration file of `kanade-client`. Private networks need that.
 
 ## Errors
@@ -102,6 +103,16 @@ KanadeClient.SetLog(KanadeLogLevel.Info, (level, message) => Console.Error.Write
 - A client connects again by itself after the network was gone.
 - `Dispose` closes all connections and returns when that is done. All methods may be called on any thread, also while another one disposes of the client.
 - A client that nobody disposes of runs on, so keep it in a field and dispose of it when your program ends.
+
+### Memory and connections
+
+[What takes memory, and what the limits do](README.md#memory-and-connections). In C# they are in the configuration:
+
+```csharp
+Limits = new() { Connections = 200, IdleTimeout = TimeSpan.FromMinutes(10), Memory = 256UL << 20 },
+```
+
+`client.Stats()` says how many connections and UDP flows are open and how much memory the process uses. `client.Release(TimeSpan.FromMinutes(1))` closes what has been quiet for a minute, and `client.Release()` everything. The client itself goes on. The memory of the process includes that of .NET, so leave room for it.
 
 ## Ship it
 

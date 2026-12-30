@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::future::poll_fn;
 use std::io;
+use std::mem::MaybeUninit;
 use std::ops::Range;
 use std::pin::Pin;
 use std::ptr::{self, NonNull};
@@ -15,6 +16,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::oneshot;
 
 use super::{Count, Engine, ffi, net_error};
+use crate::meter::{Hold, LARGE, Meter, SMALL};
 use crate::transport::{self, Head, Headers};
 
 /// Received datagrams that nobody has picked up yet, in bytes. Reading them
@@ -23,7 +25,6 @@ const MAX_WAITING: usize = 1 << 20;
 /// Batches of datagrams that Cronet's thread has not taken over yet.
 const MAX_SENDING: usize = 64;
 
-const BUFFER: usize = 64 * 1024;
 /// `REQUEST_PRIORITY_MEDIUM`, what a page's own requests use.
 const PRIORITY: c_int = 3;
 
@@ -57,6 +58,7 @@ struct Shared {
     datagrams: Option<ffi::Datagrams>,
     /// Counts Cronet's stream.
     count: Arc<Count>,
+    meter: Arc<Meter>,
     state: Mutex<State>,
 }
 
@@ -70,13 +72,14 @@ struct State {
     /// The network error that ended the stream.
     failure: Option<c_int>,
     read_buffer: Buffer,
-    write_buffer: Buffer,
+    /// Only while Cronet has it.
+    write_buffer: Option<Buffer>,
     reader: Option<Waker>,
     writer: Option<Waker>,
     datagrams: DatagramState,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct DatagramState {
     /// The largest payload; 0 until the connection is there.
     max: usize,
@@ -84,14 +87,32 @@ struct DatagramState {
     /// Batches that Cronet still reads from, oldest first. Nobody else
     /// touches them.
     sending: VecDeque<Vec<u8>>,
+    /// For the bytes in both.
+    hold: Hold,
     reader: Option<Waker>,
 }
 
 impl DatagramState {
+    fn new(meter: &Arc<Meter>) -> Self {
+        Self {
+            max: 0,
+            received: Payloads::default(),
+            sending: VecDeque::new(),
+            hold: Hold::new(0, meter),
+            reader: None,
+        }
+    }
+
+    fn count(&mut self) {
+        let sending: usize = self.sending.iter().map(Vec::len).sum();
+        self.hold.set(self.received.data.len() + sending);
+    }
+
     fn submitted(&mut self, data: Vec<u8>, accepted: c_int) {
         // Kanade-Cronet forwards a C++ bool through the C int return value.
         if accepted != 0 {
             self.sending.push_back(data);
+            self.count();
         }
     }
 
@@ -99,6 +120,7 @@ impl DatagramState {
         // Never release a different allocation, even on an unexpected callback.
         if let Some(i) = self.sending.iter().position(|v| v.as_ptr().cast() == data) {
             self.sending.remove(i);
+            self.count();
         } else {
             tracing::debug!("unexpected Cronet datagram completion");
         }
@@ -143,32 +165,53 @@ enum Write {
 /// Memory that this code and Cronet's thread use in turns. No reference to
 /// it exists while Cronet has it, and it lives until the last callback.
 #[derive(Debug)]
-struct Buffer(NonNull<[u8; BUFFER]>);
+struct Buffer {
+    memory: NonNull<[MaybeUninit<u8>]>,
+    _hold: Hold,
+}
 
 impl Buffer {
-    fn new() -> Self {
-        let zeros = vec![0; BUFFER].into_boxed_slice();
-        let array: Box<[u8; BUFFER]> = zeros.try_into().expect("the length is right");
-        Self(NonNull::from(Box::leak(array)))
+    fn new(len: usize, meter: &Arc<Meter>) -> Self {
+        let memory = Box::new_uninit_slice(len);
+        Self {
+            memory: NonNull::from(Box::leak(memory)),
+            _hold: Hold::new(len, meter),
+        }
+    }
+
+    fn with(data: &[u8], meter: &Arc<Meter>) -> Self {
+        let buffer = Self::new(data.len(), meter);
+        // SAFETY: the new memory is as long as the data, and is not a part
+        // of it.
+        unsafe { ptr::copy_nonoverlapping(data.as_ptr(), buffer.as_ptr().cast(), data.len()) };
+        buffer
+    }
+
+    fn len(&self) -> usize {
+        self.memory.len()
     }
 
     fn as_ptr(&self) -> *mut c_char {
-        self.0.as_ptr().cast()
+        self.memory.as_ptr().cast()
     }
 
     /// # Safety
-    /// Cronet must not have the buffer.
-    unsafe fn get(&mut self) -> &mut [u8; BUFFER] {
-        // SAFETY: the memory is initialized, and nobody else uses it now.
-        unsafe { self.0.as_mut() }
+    /// Cronet must not have the buffer, and must have filled this part of it.
+    unsafe fn get(&self, part: Range<usize>) -> &[u8] {
+        assert!(part.start <= part.end && part.end <= self.len());
+        // SAFETY: it is a part of the memory, which is initialized there, and
+        // nobody writes to it now.
+        unsafe {
+            std::slice::from_raw_parts(self.as_ptr().cast::<u8>().add(part.start), part.len())
+        }
     }
 }
 
 impl Drop for Buffer {
     fn drop(&mut self) {
-        // SAFETY: it came from a box in `new`. `Shared` is dropped only
-        // after Cronet's last callback.
-        drop(unsafe { Box::from_raw(self.0.as_ptr()) });
+        // SAFETY: it came from a box in `new`. Whoever drops it has seen
+        // Cronet's callback for it, or the last one.
+        drop(unsafe { Box::from_raw(self.memory.as_ptr()) });
     }
 }
 
@@ -178,26 +221,36 @@ impl Shared {
     }
 
     /// Ask for more data; the answer is a callback. Call this once per
-    /// response head and per completed read.
-    fn start_read(&self, state: &mut State) {
+    /// response head and per completed read. `len` is for a new buffer, if
+    /// the old one has another length.
+    fn start_read(&self, state: &mut State, len: usize) {
         state.read = Read::Pending;
         if !state.stream.is_null() {
+            if state.read_buffer.len() != len {
+                state.read_buffer = Buffer::new(len, &self.meter);
+            }
             // SAFETY: the stream is alive, and the buffer is not touched
             // while the read is pending.
             unsafe {
-                (self.api.stream_read)(state.stream, state.read_buffer.as_ptr(), BUFFER as c_int)
+                (self.api.stream_read)(state.stream, state.read_buffer.as_ptr(), len as c_int)
             };
         }
     }
 
-    /// Send the first `len` bytes of the write buffer.
-    fn start_write(&self, state: &mut State, len: usize, end: bool) {
-        state.write = if end { Write::Ending } else { Write::Pending };
-        // SAFETY: the caller checked that the stream is alive; the buffer is
-        // not touched while the write is pending.
-        unsafe {
-            (self.api.stream_write)(state.stream, state.write_buffer.as_ptr(), len as c_int, end)
+    /// Send this, or without any the end of the stream.
+    fn start_write(&self, state: &mut State, data: Option<&[u8]>) {
+        let (write, data) = match data {
+            Some(data) => (Write::Pending, data),
+            None => (Write::Ending, &[][..]),
         };
+        let buffer = Buffer::with(data, &self.meter);
+        let (len, end) = (data.len() as c_int, write == Write::Ending);
+        // SAFETY: the caller checked that the stream is alive; the buffer is
+        // not touched and stays until the callback for this write. It is not
+        // null, which Cronet would refuse, even without any data.
+        unsafe { (self.api.stream_write)(state.stream, buffer.as_ptr(), len, end) };
+        state.write = write;
+        state.write_buffer = Some(buffer);
     }
 }
 
@@ -272,17 +325,18 @@ impl Stream {
             api,
             datagrams: engine.datagrams,
             count: Arc::clone(&engine.count),
+            meter: Arc::clone(&engine.meter),
             state: Mutex::new(State {
                 stream: ptr::null_mut(),
                 head: Some(head),
                 read: Read::Pending,
                 write: Write::Idle,
                 failure: None,
-                read_buffer: Buffer::new(),
-                write_buffer: Buffer::new(),
+                read_buffer: Buffer::new(SMALL, &engine.meter),
+                write_buffer: None,
                 reader: None,
                 writer: None,
-                datagrams: DatagramState::default(),
+                datagrams: DatagramState::new(&engine.meter),
             }),
         });
         // Callbacks wait for the lock until the stream is stored.
@@ -379,7 +433,9 @@ impl transport::Datagrams for Datagrams {
         poll_fn(|cx| {
             let mut state = self.shared.lock();
             if !state.datagrams.received.is_empty() {
-                return Poll::Ready(Some(std::mem::take(&mut state.datagrams.received)));
+                let received = std::mem::take(&mut state.datagrams.received);
+                state.datagrams.count();
+                return Poll::Ready(Some(received));
             }
             if state.stream.is_null() {
                 return Poll::Ready(None);
@@ -421,13 +477,17 @@ impl AsyncRead for Stream {
             }
             Read::Ready(mut part) => {
                 let len = part.len().min(out.remaining());
-                // SAFETY: the read is complete, so Cronet is done with the
-                // buffer.
-                let buffer = unsafe { state.read_buffer.get() };
-                out.put_slice(&buffer[part.start..part.start + len]);
+                // SAFETY: the read is complete, so Cronet has filled this part
+                // and is done with the buffer.
+                out.put_slice(unsafe { state.read_buffer.get(part.start..part.start + len) });
                 part.start += len;
                 if part.is_empty() {
-                    shared.start_read(&mut state);
+                    // A full buffer means that there is more. Otherwise this
+                    // one may wait for long, with memory that others need.
+                    let have = state.read_buffer.len();
+                    let more = part.end == have;
+                    let next = if more { shared.meter.size(have) } else { SMALL };
+                    shared.start_read(&mut state, next);
                 } else {
                     state.read = Read::Ready(part);
                 }
@@ -460,13 +520,9 @@ impl AsyncWrite for Stream {
         if state.stream.is_null() || state.write != Write::Idle {
             return Poll::Ready(Err(state.broken()));
         }
-        let len = data.len().min(BUFFER);
+        let len = data.len().min(self.shared.meter.size(0));
         if len > 0 {
-            // SAFETY: no write is pending, so Cronet is done with the
-            // buffer.
-            let buffer = unsafe { state.write_buffer.get() };
-            buffer[..len].copy_from_slice(&data[..len]);
-            self.shared.start_write(&mut state, len, false);
+            self.shared.start_write(&mut state, Some(&data[..len]));
         }
         Poll::Ready(Ok(len))
     }
@@ -489,7 +545,7 @@ impl AsyncWrite for Stream {
                 return Poll::Ready(Err(state.broken()));
             }
             // Goes round to wait for it.
-            self.shared.start_write(&mut state, 0, true);
+            self.shared.start_write(&mut state, None);
         }
     }
 }
@@ -536,7 +592,7 @@ unsafe extern "C" fn on_response_headers_received(
         Some(status) => Ok(Head { status, headers }),
         None => Err(io::Error::other("a response without a status")),
     };
-    shared.start_read(&mut state);
+    shared.start_read(&mut state, SMALL);
     // Nobody waits any longer: then the stream has been cancelled.
     let _ = sender.send(result);
 }
@@ -556,7 +612,7 @@ unsafe extern "C" fn on_read_completed(stream: *mut ffi::Stream, _: *mut c_char,
     let shared = unsafe { shared(stream) };
     let mut state = shared.lock();
     state.read = match usize::try_from(len) {
-        Ok(len @ 1..=BUFFER) => Read::Ready(0..len),
+        Ok(len) if (1..=state.read_buffer.len()).contains(&len) => Read::Ready(0..len),
         _ => Read::End,
     };
     wake(&mut state.reader);
@@ -570,6 +626,7 @@ unsafe extern "C" fn on_write_completed(stream: *mut ffi::Stream, _: *const c_ch
         Write::Ending | Write::Ended => Write::Ended,
         Write::Pending | Write::Idle => Write::Idle,
     };
+    state.write_buffer = None;
     wake(&mut state.writer);
 }
 
@@ -599,8 +656,11 @@ unsafe extern "C" fn on_datagram_received(
     let mut state = shared.lock();
     let datagrams = &mut state.datagrams;
     let waiting = datagrams.received.data.len() + datagrams.received.sizes.len();
-    if waiting + payload.len() < MAX_WAITING {
+    // As much less as buffers are smaller when there is little memory.
+    let most = MAX_WAITING / (LARGE / shared.meter.size(0));
+    if waiting + payload.len() < most {
         datagrams.received.push(&[payload]);
+        datagrams.count();
         wake(&mut datagrams.reader);
     }
 }
@@ -645,6 +705,8 @@ unsafe fn finish(stream: *mut ffi::Stream, failure: Option<c_int>) {
     let mut state = shared.lock();
     state.stream = ptr::null_mut();
     state.datagrams.sending.clear();
+    state.datagrams.count();
+    state.write_buffer = None;
     state.failure = failure;
     if failure.is_none() && state.write == Write::Ending {
         state.write = Write::Ended;
@@ -669,7 +731,8 @@ mod tests {
 
     #[test]
     fn only_accepted_batches_live_until_their_own_completion() {
-        let mut state = DatagramState::default();
+        let meter = Arc::default();
+        let mut state = DatagramState::new(&meter);
         for _ in 0..MAX_SENDING {
             state.submitted(vec![0], 0);
         }
@@ -682,6 +745,7 @@ mod tests {
         state.complete(ptr::null());
         assert_eq!(state.sending.len(), 1);
         assert_eq!(state.sending[0], [1]);
+        assert_eq!(meter.stats().buffered, 1);
         state.complete(pa);
         assert!(state.sending.is_empty());
     }

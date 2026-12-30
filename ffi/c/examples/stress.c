@@ -122,6 +122,14 @@ static void misuse(void) {
     kanade_stop(NULL);
     EXPECT(kanade_port(NULL, 0, 0) == 0);
     EXPECT(kanade_check(NULL, 1, NULL) == KANADE_ERROR_ARGUMENT);
+    EXPECT(kanade_release(NULL, 0) == 0);
+    kanade_stats stats = {.size = sizeof stats};
+    EXPECT(kanade_get_stats(NULL, &stats) == KANADE_ERROR_ARGUMENT);
+    EXPECT(kanade_config_set_max_connections(NULL, 1) == KANADE_ERROR_ARGUMENT);
+    EXPECT(kanade_config_set_idle_timeout(NULL, 1) == KANADE_ERROR_ARGUMENT);
+    EXPECT(kanade_config_set_memory_limit(NULL, 0) == KANADE_ERROR_ARGUMENT);
+    EXPECT(kanade_config_set_memory_limit(config, (16 << 20) - 1) == KANADE_ERROR_ARGUMENT);
+    EXPECT(kanade_config_set_memory_limit(config, 16 << 20) == KANADE_OK);
     EXPECT(kanade_start(NULL, 0, &client, &error) == KANADE_ERROR_ARGUMENT);
     kanade_string_free(error);
     EXPECT(kanade_start(config, 0, NULL, NULL) == KANADE_ERROR_ARGUMENT);
@@ -144,6 +152,39 @@ static void misuse(void) {
     EXPECT(kanade_config_load("nowhere.toml", &loaded, &error) == KANADE_ERROR_CONFIG);
     EXPECT(loaded == NULL && error != NULL);
     kanade_string_free(error);
+    kanade_config_free(config);
+}
+
+static void statistics(void) {
+    kanade_config *config = configured(getenv("KANADE_PASSWORD"));
+    EXPECT(!kanade_config_add_socks5(config, "127.0.0.1", 0, NULL, NULL));
+    EXPECT(!kanade_config_set_max_connections(config, 100));
+    EXPECT(!kanade_config_set_idle_timeout(config, 60000));
+    EXPECT(!kanade_config_set_memory_limit(config, (uint64_t)5 << 30));
+    kanade_client *client = NULL;
+    EXPECT(!kanade_start(config, 10000, &client, NULL));
+    /* As a program sees it whose header is newer or older. */
+    struct {
+        kanade_stats known;
+        uint64_t more;
+    } newer;
+    memset(&newer, 0xff, sizeof newer);
+    EXPECT(kanade_get_stats(client, NULL) == KANADE_ERROR_ARGUMENT);
+    newer.known.size = 0;
+    EXPECT(kanade_get_stats(client, &newer.known) == KANADE_ERROR_ARGUMENT);
+    newer.known.size = sizeof newer.known;
+    EXPECT(!kanade_get_stats(client, &newer.known));
+    EXPECT(newer.more == UINT64_MAX);
+    newer.known.size = sizeof newer;
+    EXPECT(!kanade_get_stats(client, &newer.known));
+    EXPECT(newer.known.size == sizeof newer && newer.more == 0);
+    EXPECT(newer.known.connections == 0 && newer.known.flows == 0 && newer.known.closed == 0);
+    EXPECT(newer.known.memory > 1 << 18 && newer.known.memory < newer.known.memory_limit);
+    EXPECT(newer.known.memory_limit == (uint64_t)5 << 30);
+    printf("%.1f MB with a client\n", (double)newer.known.memory / 1e6);
+    EXPECT(kanade_release(client, 0) == 0);
+    EXPECT(kanade_check(client, 5000, NULL) == KANADE_OK);
+    kanade_stop(client);
     kanade_config_free(config);
 }
 
@@ -244,6 +285,7 @@ static void again_and_again(int rounds) {
 
 int main(int argc, char **argv) {
     misuse();
+    statistics();
     refusals();
     again_and_again(argc > 1 ? atoi(argv[1]) : 40);
     printf("%d failures\n", failures);

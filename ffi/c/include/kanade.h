@@ -127,6 +127,25 @@ enum {
 };
 KANADE_API kanade_status kanade_config_set_loss(kanade_config *config, kanade_loss loss);
 
+/* Limits, for a device with little memory, see kanade_release(). The default is
+ * none, except that iOS sets one for the memory. 0 is the default everywhere.
+ *
+ * The most TCP connections and UDP flows of applications at once. One more takes
+ * the place of the one that has been quiet the longest, or is refused if all of
+ * them have been in use during the last two seconds. */
+KANADE_API kanade_status kanade_config_set_max_connections(kanade_config *config, uint32_t count);
+
+/* Close every connection without a byte in either direction for this long. */
+KANADE_API kanade_status kanade_config_set_idle_timeout(kanade_config *config, uint32_t timeout_ms);
+
+/* The memory that your process may use, in bytes, at least 16 MiB. From three
+ * quarters of it on, buffers get smaller and connections that have been quiet
+ * for a minute are closed; from nine tenths on, two seconds are enough, and new
+ * connections only take the place of others. This is about everything in your
+ * process, but only connections can be closed. The default is what iOS says that
+ * the process may use, and no limit elsewhere. */
+KANADE_API kanade_status kanade_config_set_memory_limit(kanade_config *config, uint64_t bytes);
+
 /* The libcronet shared library. NULL, the default, takes the one next to this
  * library. It becomes a part of your process, so never take the path from
  * somebody you do not trust. */
@@ -177,6 +196,44 @@ enum {
 /* The port of the first (`index` 0), second, ... listener of a kind, in the
  * order they were added. 0 if there is none. */
 KANADE_API uint16_t kanade_port(const kanade_client *client, kanade_inbound kind, size_t index);
+
+/* What a client does and holds at the moment. */
+typedef struct kanade_stats {
+    /* Set this to sizeof(kanade_stats) before the call. Later versions may have
+     * more at the end. */
+    size_t size;
+    /* Open TCP connections of applications. */
+    uint64_t connections;
+    /* Open UDP flows. */
+    uint64_t flows;
+    /* Bytes of memory in the buffers of both. What Chromium has received and an
+     * application has not taken yet is not in here. */
+    uint64_t buffered;
+    /* Bytes that applications have sent and got since the start. */
+    uint64_t sent;
+    uint64_t received;
+    /* Connections and flows that a limit or kanade_release() has closed. */
+    uint64_t closed;
+    /* Those that a limit has kept from opening. */
+    uint64_t refused;
+    /* The memory of your whole process as the system counts it, and how much that
+     * may become, from the configuration or from iOS. 0 if it is not known. */
+    uint64_t memory;
+    uint64_t memory_limit;
+} kanade_stats;
+
+/* Fill `stats`. This is quick, so a user interface may ask every second. */
+KANADE_API kanade_status kanade_get_stats(const kanade_client *client, kanade_stats *stats);
+
+/* Close the TCP connections and UDP flows without a byte in either direction for
+ * `quiet_ms`, or all of them with 0, and return how many there were. Call this
+ * when the system says that memory is low. When it returns, their memory is
+ * free. That takes some milliseconds and at most about a second.
+ *
+ * Applications see a connection that was cut, not one that has ended, and
+ * usually open a new one. The client goes on: its ports stay open, and so does
+ * its own connection to the server. */
+KANADE_API uint32_t kanade_release(const kanade_client *client, uint32_t quiet_ms);
 
 /* End a client and free it. When this returns, its ports are free and all its
  * connections are closed. */

@@ -25,15 +25,13 @@ use tokio::task::JoinHandle;
 use tokio::time::sleep;
 
 use crate::lan::visitor::Visitor;
+use crate::meter::{Active, Connection, Kind, QUIET};
 use crate::transport::{Datagrams, Transport};
 use crate::tunnel::{Client, Flow, Unbound};
 
 /// Flows at once. Each is a stream of the proxy connection, of which the
 /// server allows 512, and TCP needs some too.
 const MAX_FLOWS: usize = 256;
-/// When there are so many, one without a packet for this long makes room for
-/// a new one. The others may be waiting for an answer.
-const QUIET: Duration = Duration::from_secs(2);
 /// Packets that wait for their flow to open or for a busy moment to pass.
 const MAX_WAITING: usize = 256;
 /// Packets handed over at once.
@@ -89,26 +87,8 @@ impl Drop for Entry {
     }
 }
 
-/// When a packet last went either way.
-#[derive(Debug, Clone)]
-struct Active(Arc<Mutex<Instant>>);
-
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-impl Active {
-    fn new() -> Self {
-        Self(Arc::new(Mutex::new(Instant::now())))
-    }
-
-    fn touch(&self) {
-        *lock(&self.0) = Instant::now();
-    }
-
-    fn quiet_for(&self) -> Duration {
-        lock(&self.0).elapsed()
-    }
 }
 
 impl<T: Transport> Flows<T> {
@@ -122,9 +102,10 @@ impl<T: Transport> Flows<T> {
         }
     }
 
-    fn port(&self, socket: UdpSocket) -> Port<'_, T> {
+    fn port(&self, socket: UdpSocket, owner: Option<Active>) -> Port<'_, T> {
         Port {
             flows: self,
+            owner,
             number: self.next_port.fetch_add(1, Ordering::Relaxed),
             socket: Arc::new(socket),
         }
@@ -139,6 +120,8 @@ impl<T: Transport> Flows<T> {
 /// A local socket. Its flows end when it is dropped.
 struct Port<'a, T> {
     flows: &'a Flows<T>,
+    /// The connection that this ends with. It is in use while a flow is.
+    owner: Option<Active>,
     number: u64,
     socket: Arc<UdpSocket>,
 }
@@ -182,14 +165,19 @@ impl<T: Transport> Port<'_, T> {
             tracing::debug!("too many UDP flows for one to {name}");
             return;
         }
+        let meter = self.flows.client.meter();
+        let Some(admitted) = meter.admit(Kind::Udp, false) else {
+            return;
+        };
+        let (id, active) = (admitted.id(), admitted.active().clone());
         let (packets, waiting) = mpsc::channel(MAX_WAITING);
         let _ = packets.try_send(packet);
-        let active = Active::new();
         let near = Near {
             packets: waiting,
             socket: Arc::clone(&self.socket),
             key: key.clone(),
-            active: active.clone(),
+            admitted,
+            owner: self.owner.clone(),
         };
         let client = Arc::clone(&self.flows.client);
         let via = self.flows.via.clone();
@@ -212,6 +200,7 @@ impl<T: Transport> Port<'_, T> {
                 tracing::warn!("UDP to {name}: {e:#}");
             }
         });
+        meter.attach(id, task.abort_handle());
         let entry = Entry {
             packets,
             active,
@@ -241,10 +230,18 @@ struct Near {
     packets: mpsc::Receiver<Vec<u8>>,
     socket: Arc<UdpSocket>,
     key: Key,
-    active: Active,
+    admitted: Connection,
+    /// As for its [`Port`].
+    owner: Option<Active>,
 }
 
 impl Near {
+    fn touch_owner(&self) {
+        if let Some(owner) = &self.owner {
+            owner.touch();
+        }
+    }
+
     /// Carry packets until the server ends the flow or it is quiet for long.
     async fn run<S: AsyncRead + AsyncWrite + Unpin, D: Datagrams>(
         mut self,
@@ -258,12 +255,14 @@ impl Near {
         let mut body = [0; 256];
         let mut capsules = Capsules::default();
         loop {
-            let left = IDLE.saturating_sub(self.active.quiet_for());
+            let left = IDLE.saturating_sub(self.admitted.active().quiet_for());
             tokio::select! {
                 count = self.packets.recv_many(&mut batch, BATCH) => {
                     if count == 0 {
                         return Ok(());
                     }
+                    self.admitted.sent(batch.iter().map(Vec::len).sum());
+                    self.touch_owner();
                     if let Some(session) = &mut flow.session {
                         for packet in &mut batch {
                             *packet = session.cipher.seal(packet)?;
@@ -277,7 +276,6 @@ impl Near {
                     }
                     batch.clear();
                     flow.datagrams.send(payloads);
-                    self.active.touch();
                 }
                 received = flow.datagrams.receive() => {
                     let Some(received) = received else {
@@ -308,10 +306,11 @@ impl Near {
                                 None => continue,
                             },
                         }
+                        self.admitted.received(packet.len());
                         // The sender may have gone.
                         let _ = self.socket.send_to(&answer, self.key.sender).await;
                     }
-                    self.active.touch();
+                    self.touch_owner();
                 }
                 read = flow.stream.read(&mut body) => {
                     let len = read?;
@@ -336,7 +335,7 @@ impl Near {
                     }
                 }
                 () = sleep(left) => {
-                    if self.active.quiet_for() >= IDLE {
+                    if self.admitted.active().quiet_for() >= IDLE {
                         return Ok(());
                     }
                 }
@@ -365,18 +364,25 @@ impl Listener {
 
 /// Hand over every packet that arrives, for ever.
 async fn receive(socket: &UdpSocket, mut packet: impl FnMut(SocketAddr, &[u8])) {
-    let mut buffer = vec![0; MAX_PACKET];
-    loop {
-        // An error is about a packet that was sent before, if anything.
-        if let Ok((len, sender)) = socket.recv_from(&mut buffer).await {
-            packet(sender, &buffer[..len]);
+    // Only fails when the runtime ends.
+    while socket.readable().await.is_ok() {
+        // There may be many sockets that wait, so they do it without this.
+        let mut buffer = Vec::with_capacity(MAX_PACKET);
+        for _ in 0..BATCH {
+            buffer.clear();
+            match socket.try_recv_buf_from(&mut buffer) {
+                Ok((_, sender)) => packet(sender, &buffer),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                // About a packet that was sent before, if anything.
+                Err(_) => {}
+            }
         }
     }
 }
 
 /// Carry packets to `target` and back for ever.
 pub async fn forward<T: Transport>(listener: Listener, target: Target, flows: Arc<Flows<T>>) {
-    let port = flows.port(listener.0);
+    let port = flows.port(listener.0, None);
     let mut key = port.key();
     receive(&port.socket, |sender, packet| {
         key.sender = sender;
@@ -388,10 +394,11 @@ pub async fn forward<T: Transport>(listener: Listener, target: Target, flows: Ar
 /// Serve a SOCKS5 UDP association on a socket of its own until its connection
 /// ends. Only the host at the other end of `tcp` may use it, from
 /// `announced` unless that is 0.
-pub async fn associate<T: Transport>(
+pub(crate) async fn associate<T: Transport>(
     tcp: &mut TcpStream,
     announced: u16,
     flows: &Flows<T>,
+    admitted: &Connection,
 ) -> Result<()> {
     let mut near = canonical(tcp.local_addr()?);
     near.set_port(0);
@@ -406,7 +413,7 @@ pub async fn associate<T: Transport>(
     tcp.write_all(&socks5::associated(socket.local_addr()?))
         .await?;
 
-    let port = flows.port(socket);
+    let port = flows.port(socket, Some(admitted.active().clone()));
     let mut key = port.key();
     let packets = receive(&port.socket, |sender, packet| {
         if sender.ip() != peer || ![0, sender.port()].contains(&announced) {

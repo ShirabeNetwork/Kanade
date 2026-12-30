@@ -14,6 +14,7 @@ mod libcronet;
 mod log;
 
 use std::ffi::{CStr, CString, c_char, c_void};
+use std::mem::offset_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::time::Duration;
@@ -256,6 +257,40 @@ pub unsafe extern "C" fn kanade_config_set_loss(config: *mut Config, loss: i32) 
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn kanade_config_set_max_connections(
+    config: *mut Config,
+    count: u32,
+) -> Status {
+    // SAFETY: the pointer is as the header demands.
+    unsafe {
+        change(config, |config| {
+            config.set_max_connections(count);
+            Ok(())
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kanade_config_set_idle_timeout(
+    config: *mut Config,
+    timeout_ms: u32,
+) -> Status {
+    // SAFETY: the pointer is as the header demands.
+    unsafe {
+        change(config, |config| {
+            config.set_idle_timeout(Duration::from_millis(timeout_ms.into()));
+            Ok(())
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kanade_config_set_memory_limit(config: *mut Config, bytes: u64) -> Status {
+    // SAFETY: the pointer is as the header demands.
+    unsafe { change(config, |config| config.set_memory_limit(bytes)) }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn kanade_config_set_libcronet(
     config: *mut Config,
     path: *const c_char,
@@ -420,6 +455,82 @@ pub unsafe extern "C" fn kanade_port(client: *const Client, kind: i32, index: us
         _ => return 0,
     };
     addresses.get(index).map_or(0, |address| address.port())
+}
+
+/// `kanade_stats`. More may come, but only at the end.
+#[repr(C)]
+pub struct Stats {
+    size: usize,
+    connections: u64,
+    flows: u64,
+    buffered: u64,
+    sent: u64,
+    received: u64,
+    closed: u64,
+    refused: u64,
+    memory: u64,
+    memory_limit: u64,
+}
+
+impl Stats {
+    /// Its size in the first version that had it.
+    const LEAST: usize = offset_of!(Self, memory_limit) + size_of::<u64>();
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kanade_get_stats(client: *const Client, stats: *mut Stats) -> Status {
+    // SAFETY: the pointers are as the header demands. No message goes
+    // anywhere.
+    unsafe {
+        guard(ptr::null_mut(), || {
+            let client = client
+                .as_ref()
+                .ok_or_else(|| Failure::argument("client is NULL"))?;
+            if stats.is_null() {
+                return Err(Failure::argument("stats is NULL"));
+            }
+            // This may be all there is, so there is no reference to the rest.
+            let size = (&raw const (*stats).size).read();
+            if size < Stats::LEAST {
+                return Err(Failure::argument("stats has no size"));
+            }
+            let now = client.running.stats();
+            let now = Stats {
+                size,
+                connections: now.connections as u64,
+                flows: now.flows as u64,
+                buffered: now.buffered as u64,
+                sent: now.sent,
+                received: now.received,
+                closed: now.closed,
+                refused: now.refused,
+                memory: now.memory,
+                memory_limit: now.memory_limit,
+            };
+            let known = size.min(size_of::<Stats>());
+            let out = stats.cast::<u8>();
+            ptr::copy_nonoverlapping((&raw const now).cast(), out, known);
+            // What a newer header has and this library does not.
+            ptr::write_bytes(out.add(known), 0, size - known);
+            Ok(())
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kanade_release(client: *const Client, quiet_ms: u32) -> u32 {
+    let mut closed = 0;
+    // SAFETY: the pointer is as the header demands. No message goes anywhere.
+    unsafe {
+        guard(ptr::null_mut(), || {
+            if let Some(client) = client.as_ref() {
+                let quiet = Duration::from_millis(quiet_ms.into());
+                closed = client.runtime.block_on(client.running.release(quiet));
+            }
+            Ok(())
+        })
+    };
+    closed as u32
 }
 
 #[unsafe(no_mangle)]

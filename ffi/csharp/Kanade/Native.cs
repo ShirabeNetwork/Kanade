@@ -44,6 +44,15 @@ internal static unsafe partial class Native
     [LibraryImport(Library)]
     public static partial int kanade_config_set_loss(ConfigHandle config, int loss);
 
+    [LibraryImport(Library)]
+    public static partial int kanade_config_set_max_connections(ConfigHandle config, uint count);
+
+    [LibraryImport(Library)]
+    public static partial int kanade_config_set_idle_timeout(ConfigHandle config, uint timeout);
+
+    [LibraryImport(Library)]
+    public static partial int kanade_config_set_memory_limit(ConfigHandle config, ulong bytes);
+
     [LibraryImport(Library, StringMarshalling = StringMarshalling.Utf8)]
     public static partial int kanade_config_set_libcronet(ConfigHandle config, string? path);
 
@@ -66,10 +75,32 @@ internal static unsafe partial class Native
     public static partial ushort kanade_port(ClientHandle client, int kind, nuint index);
 
     [LibraryImport(Library)]
+    public static partial int kanade_get_stats(ClientHandle client, ref NativeStats stats);
+
+    [LibraryImport(Library)]
+    public static partial uint kanade_release(ClientHandle client, uint quiet);
+
+    [LibraryImport(Library)]
     public static partial void kanade_stop(nint client);
 
     [LibraryImport(Library)]
     public static partial void kanade_set_log(int level, delegate* unmanaged<void*, int, byte*, void> function, void* context);
+}
+
+/// <summary><c>kanade_stats</c>.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeStats
+{
+    public nuint Size;
+    public ulong Connections;
+    public ulong Flows;
+    public ulong Buffered;
+    public ulong Sent;
+    public ulong Received;
+    public ulong Closed;
+    public ulong Refused;
+    public ulong Memory;
+    public ulong MemoryLimit;
 }
 
 internal sealed class ConfigHandle : SafeHandle

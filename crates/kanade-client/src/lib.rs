@@ -37,6 +37,8 @@ pub mod inbound;
 pub mod inbound_udp;
 pub mod lan;
 pub mod link;
+mod meter;
+mod process;
 pub mod recovery;
 pub mod relay;
 mod running;
@@ -45,6 +47,7 @@ pub mod tunnel;
 mod udp;
 
 pub use error::{Error, ErrorKind};
+pub use meter::Stats;
 pub use running::{Listening, Running, start};
 
 /// Run a client until something fails.

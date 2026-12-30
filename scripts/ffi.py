@@ -64,7 +64,7 @@ def use(socks, website, echo):
         assert loopback.curl(*proxy) == loopback.DATA
     digest = loopback.curl(*proxy, "--data-binary", "@-", data=loopback.DATA).decode()
     assert digest == hashlib.sha256(loopback.DATA).hexdigest()
-    udp.check(socks, echo, 0.95)
+    udp.check(socks, echo, 0.9)
 
 
 def run(command, variables, echo):

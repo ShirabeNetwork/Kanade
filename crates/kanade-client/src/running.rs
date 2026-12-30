@@ -20,6 +20,7 @@ use crate::error::{Error, ErrorKind, Kind};
 use crate::inbound_udp::{Flows, Listener};
 use crate::lan::gateway::Gateway;
 use crate::lan::visitor::Visitor;
+use crate::meter::{Meter, Stats};
 use crate::relay::Relay;
 use crate::transport::Transport;
 use crate::tunnel::{Client, Refused};
@@ -64,15 +65,18 @@ pub async fn start(config: Config) -> Result<Running, Error> {
     if config.server.ech {
         tracing::info!("server.ech has no effect yet: Encrypted Client Hello is not in use");
     }
-    let engine = |connect_to| Engine::start(library, &config.server, connect_to);
+    let meter = Arc::new(Meter::new(config.limits.clone()));
+    let engine =
+        |connect_to| Engine::metered(library, &config.server, connect_to, Arc::clone(&meter));
+    let client = |engine| {
+        let meter = Arc::clone(&meter);
+        Arc::new(Client::metered(engine, ready.credentials.clone(), meter))
+    };
     let mut tasks = JoinSet::new();
     let mut second = None;
     let client = match config.transport.loss {
         // Without an address, Chromium resolves the name.
-        Loss::B2on => Arc::new(Client::new(
-            engine(config.server.address())?,
-            ready.credentials,
-        )),
+        Loss::B2on => client(engine(config.server.address())?),
         Loss::B2onRecovery => {
             let relay = Relay::bind(config.server.upstream())
                 .await
@@ -86,7 +90,7 @@ pub async fn start(config: Config) -> Result<Running, Error> {
                 }
             };
             second = Some(channel.clone());
-            let client = Arc::new(Client::new(first, ready.credentials));
+            let client = client(first);
             tasks.spawn(recovery::supervise(
                 Arc::clone(&client),
                 channel,
@@ -101,6 +105,16 @@ pub async fn start(config: Config) -> Result<Running, Error> {
         library.version(),
         config.transport.loss
     );
+
+    let watched = Arc::clone(&client);
+    tasks.spawn(async move {
+        loop {
+            let meter = watched.meter();
+            meter.suspect().await;
+            // This makes room if there is none for the answer.
+            let _ = meter.unblocked(watched.check()).await;
+        }
+    });
 
     // One for each network, and one for what the server reaches.
     let mut all_flows = HashMap::new();
@@ -246,6 +260,23 @@ impl Running {
             };
             Error::new(kind, e)
         })
+    }
+
+    /// What it does and holds at the moment.
+    pub fn stats(&self) -> Stats {
+        self.client.stats()
+    }
+
+    /// Close the connections and UDP flows of applications that have been
+    /// quiet for this long, all of them for zero, and return their number.
+    /// Applications see that their connections have been cut. When this
+    /// returns, their memory is free. The client goes on: its ports stay
+    /// open, and so does its connection to the server.
+    ///
+    /// For when the system says that it needs memory. What a client does by
+    /// itself is in [`config::Limits`](crate::config::Limits).
+    pub async fn release(&self, quiet: Duration) -> usize {
+        self.client.release(quiet).await
     }
 
     /// Wait until something fails, which takes a mistake in this library.

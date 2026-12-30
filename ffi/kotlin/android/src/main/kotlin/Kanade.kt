@@ -61,6 +61,23 @@ public class KanadeForward(
 )
 
 /**
+ * For a phone with little memory. A client that comes to a limit closes connections and UDP flows,
+ * those that have been quiet the longest first, and applications see that they have been cut. 0 leaves
+ * what the file says, or else no limit.
+ *
+ * @property connections the most TCP connections and UDP flows at once. One more takes the place of a
+ *   quiet one, or is refused if there is none.
+ * @property idleTimeoutMillis closes those without a byte in either direction for this long
+ * @property memory what the process may use, in bytes, at least 16 MiB. This is about everything in
+ *   it, but only connections can be closed.
+ */
+public class KanadeLimits @JvmOverloads constructor(
+    public val connections: Int = 0,
+    public val idleTimeoutMillis: Long = 0,
+    public val memory: Long = 0,
+)
+
+/**
  * What a client needs: a server, from any of [file], [link] and [server], and something to listen on.
  *
  * @property file a configuration file of kanade-client. This is the only way to private networks for
@@ -69,8 +86,9 @@ public class KanadeForward(
  * @property loss what the file or the link says if it is null
  * @property libcronet the libcronet shared library, by default the one that comes with this. It
  *   becomes a part of the process, so never take the path from somebody you do not trust.
+ * @property limits when to close connections
  */
-public class KanadeConfig(
+public class KanadeConfig @JvmOverloads constructor(
     public val server: KanadeServer? = null,
     public val socks5: List<KanadeSocks5> = emptyList(),
     public val forward: List<KanadeForward> = emptyList(),
@@ -79,6 +97,7 @@ public class KanadeConfig(
     public val link: String? = null,
     public val loss: KanadeLoss? = null,
     public val libcronet: File? = null,
+    public val limits: KanadeLimits = KanadeLimits(),
 )
 
 /** What went wrong. */
@@ -109,6 +128,36 @@ public enum class KanadeError(internal val status: Int) {
 public class KanadeException internal constructor(status: Int, message: String?) :
     Exception(message ?: "a setting is not what it should be") {
     public val error: KanadeError = KanadeError.entries.find { it.status == status } ?: KanadeError.INTERNAL
+}
+
+/**
+ * What a client does and holds at the moment.
+ *
+ * @property connections open TCP connections of applications
+ * @property flows open UDP flows
+ * @property buffered the memory in the buffers of both. What Chromium has received and an application
+ *   has not taken yet is not in here.
+ * @property sent bytes that applications have sent since the start
+ * @property received bytes that they have got
+ * @property closed connections and flows that a limit or [KanadeClient.release] has closed
+ * @property refused those that a limit has kept from opening
+ * @property memory what the whole process uses, as the system counts it. 0 if it is not known.
+ * @property memoryLimit how much that may become. 0 if there is no limit.
+ */
+public class KanadeStats internal constructor(values: LongArray) {
+    public val connections: Long = values[0]
+    public val flows: Long = values[1]
+    public val buffered: Long = values[2]
+    public val sent: Long = values[3]
+    public val received: Long = values[4]
+    public val closed: Long = values[5]
+    public val refused: Long = values[6]
+    public val memory: Long = values[7]
+    public val memoryLimit: Long = values[8]
+
+    override fun toString(): String =
+        "connections=$connections flows=$flows buffered=$buffered sent=$sent received=$received " +
+            "closed=$closed refused=$refused memory=$memory memoryLimit=$memoryLimit"
 }
 
 public enum class KanadeLogLevel {
@@ -161,6 +210,28 @@ public class KanadeClient private constructor(private var client: Long) : AutoCl
         if (index < 0) 0 else Native.port(client, kind, index)
     }
 
+    /**
+     * What it does and holds at the moment. This is quick.
+     *
+     * @throws IllegalStateException if this is closed
+     */
+    public fun stats(): KanadeStats = lock.read {
+        check(client != 0L) { "the client is closed" }
+        KanadeStats(LongArray(9).also { Native.stats(client, it) })
+    }
+
+    /**
+     * Close the TCP connections and UDP flows without a byte in either direction for this long, or all
+     * of them with 0, and return how many there were. This is for when the system says that memory is
+     * low; when it returns, theirs is free. Applications see connections that were cut and usually open
+     * new ones: the ports stay open, and so does the connection to the server. Does nothing if this is
+     * closed.
+     */
+    @JvmOverloads
+    public fun release(quietMillis: Long = 0): Int = lock.read {
+        Native.release(client, milliseconds(quietMillis))
+    }
+
     /** End the client. When this returns, its ports are free and all its connections are closed. */
     override fun close(): Unit = lock.write {
         Native.stop(client)
@@ -195,6 +266,9 @@ public class KanadeClient private constructor(private var client: Long) : AutoCl
                 ),
                 port(server?.port ?: 443),
                 config.loss?.ordinal ?: -1,
+                config.limits.run {
+                    longArrayOf(connections.toLong(), milliseconds(idleTimeoutMillis).toLong(), memory)
+                }.onEach { require(it >= 0) { "a limit is negative" } },
                 inbounds.map { it.first.first }.toIntArray(),
                 inbounds.map { port(it.first.third) }.toIntArray(),
                 inbounds.flatMap { listOf(it.first.second) + it.second }.toTypedArray(),
@@ -228,13 +302,17 @@ internal object Native {
     @JvmStatic external fun version(): String
 
     @JvmStatic external fun start(
-        texts: Array<String?>, port: Int, loss: Int,
+        texts: Array<String?>, port: Int, loss: Int, limits: LongArray,
         kinds: IntArray, ports: IntArray, inbounds: Array<String?>, timeout: Int,
     ): Long
 
     @JvmStatic external fun check(client: Long, timeout: Int)
 
     @JvmStatic external fun port(client: Long, kind: Int, index: Int): Int
+
+    @JvmStatic external fun stats(client: Long, values: LongArray)
+
+    @JvmStatic external fun release(client: Long, quiet: Int): Int
 
     @JvmStatic external fun stop(client: Long)
 

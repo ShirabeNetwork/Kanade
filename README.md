@@ -4,6 +4,9 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
+> [!CAUTION]
+> **If your app or program contains the kanade library, you must update to [0.4.1-beta](https://github.com/ShirabeNetwork/Kanade/releases/tag/v0.4.1-beta).** 0.4.0-beta has no limits for memory or connections at all, so iOS and Android will kill your app or its tunnel when it runs out of memory. Do not ship it, and replace it where you have. On Android, set the limits too. See [Memory and connections](docs/integration/README.md#memory-and-connections).
+
 > [!WARNING]
 > **Breaking change in 0.3.0.** Upgrade both endpoints, replace old configurations and regenerate all links. Do not rely on the 0.1.0 server for protection against active probing.
 >
@@ -95,19 +98,19 @@ laptop ──► kanade-server ◄── client at home, the gateway ──► 1
 - **Two locks.** The server says which user may enter which network. The gateway says which device may reach which address and port.
 - **The server cannot read it.** The two clients have a TLS session of their own, with keys that you carry from one to the other. Nobody outside this project has reviewed this yet.
 
-Without configuration, nothing of this is active. Both clients and the server need [0.4.0-beta](https://github.com/ShirabeNetwork/Kanade/releases/tag/v0.4.0-beta), which is `kanade-beta` in Homebrew. The section [Private networks](docs/manual.md#private-networks-experimental) of the manual has the configuration of all three. The [skill](skills/kanade/references/private-networks.md) has it step by step, with checks and errors.
+Without configuration, nothing of this is active. Both clients and the server need 0.4.0-beta or later, such as [0.4.1-beta](https://github.com/ShirabeNetwork/Kanade/releases/tag/v0.4.1-beta), which is `kanade-beta` in Homebrew. The section [Private networks](docs/manual.md#private-networks-experimental) of the manual has the configuration of all three. The [skill](skills/kanade/references/private-networks.md) has it step by step, with checks and errors.
 
 ## Inside of your own program
 
-**Experimental, from 0.4.0-beta on.** Install the client as a library with the package manager of your language:
+**Experimental. Use 0.4.1-beta or later.** Install the client as a library with the package manager of your language:
 
 | | |
 |---|---|
-| C# | `dotnet add package ShirabeNetwork.Kanade --version 0.4.0-beta` |
-| Rust | `cargo add shirabe-kanade@=0.4.0-beta --no-default-features` |
-| Go | `go get github.com/ShirabeNetwork/Kanade/ffi/go@v0.4.0-beta` |
-| Swift, Objective-C | the Swift package `https://github.com/ShirabeNetwork/Kanade`, exact version `0.4.0-beta` |
-| Android | `io.github.shirabenetwork:kanade-android:0.4.0-beta`, from GitHub Packages |
+| C# | `dotnet add package ShirabeNetwork.Kanade --version 0.4.1-beta` |
+| Rust | `cargo add shirabe-kanade@=0.4.1-beta --no-default-features` |
+| Go | `go get github.com/ShirabeNetwork/Kanade/ffi/go@v0.4.1-beta` |
+| Swift, Objective-C | the Swift package `https://github.com/ShirabeNetwork/Kanade`, exact version `0.4.1-beta` |
+| Android | `io.github.shirabenetwork:kanade-android:0.4.1-beta`, from GitHub Packages |
 
 C, Go and Rust need one more file. [The guides](docs/integration/README.md) say which, and go on to the first request and the handling of errors.
 

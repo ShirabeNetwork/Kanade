@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use kanade_proto::lan::{self, PublicKey, Rule};
@@ -22,6 +23,8 @@ pub struct Config {
     pub cronet: Cronet,
     #[serde(default)]
     pub transport: Transport,
+    #[serde(default)]
+    pub limits: Limits,
     #[serde(default)]
     pub socks5: Vec<Socks5>,
     #[serde(default)]
@@ -184,6 +187,51 @@ pub enum Loss {
     B2onRecovery,
 }
 
+/// When a client closes connections and UDP flows of applications by itself.
+/// It takes those that have been quiet the longest, and an application sees
+/// that a connection has been cut. By default nothing here has a limit, except
+/// that iOS sets one for the memory.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(from = "LimitsInFile")]
+pub struct Limits {
+    /// How many there may be at once. One more takes the place of a quiet
+    /// one, or is refused if there is none. 0 for any number.
+    pub connections: usize,
+    /// Close them when no byte has gone either way for this long.
+    pub idle_timeout: Option<Duration>,
+    /// How much memory the process may have, in bytes. Near to it, buffers
+    /// get smaller and quiet connections are closed. This is about the whole
+    /// process, but only its connections can be closed. 0 for the limit that
+    /// the system sets, if it does.
+    pub memory: u64,
+}
+
+impl Limits {
+    /// For `memory`, unless it is 0. Chromium and the first connections need
+    /// that much.
+    pub const MIN_MEMORY: u64 = 16 << 20;
+}
+
+/// With the units in the names.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct LimitsInFile {
+    connections: usize,
+    idle_seconds: u32,
+    memory_mib: u32,
+}
+
+impl From<LimitsInFile> for Limits {
+    fn from(file: LimitsInFile) -> Self {
+        let idle = Duration::from_secs(file.idle_seconds.into());
+        Self {
+            connections: file.connections,
+            idle_timeout: (!idle.is_zero()).then_some(idle),
+            memory: u64::from(file.memory_mib) << 20,
+        }
+    }
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Socks5 {
@@ -286,6 +334,7 @@ impl Config {
                 library: libcronet.into(),
             },
             transport: Transport::default(),
+            limits: Limits::default(),
             socks5: Vec::new(),
             forward: Vec::new(),
             forward_udp: Vec::new(),
@@ -411,6 +460,10 @@ impl Config {
                     && self.forward_udp.is_empty()),
             "nothing to listen on: add a [[socks5]], [[forward]] or [[forward_udp]] section"
         );
+        ensure!(
+            !(1..Limits::MIN_MEMORY).contains(&self.limits.memory),
+            "limits: a client needs at least 16 MiB of memory"
+        );
         for socks5 in &self.socks5 {
             ensure!(
                 socks5.username.is_some() == socks5.password.is_some(),
@@ -503,6 +556,20 @@ mod tests {
     }
 
     #[test]
+    fn limits_have_units() {
+        assert_eq!(parse(MINIMAL).unwrap().limits, Limits::default());
+        let limits = "[limits]\nconnections = 200\nidle_seconds = 300\nmemory_mib = 40";
+        assert_eq!(
+            parse(&format!("{MINIMAL}\n{limits}")).unwrap().limits,
+            Limits {
+                connections: 200,
+                idle_timeout: Some(Duration::from_secs(300)),
+                memory: 40 << 20,
+            }
+        );
+    }
+
+    #[test]
     fn there_are_two_loss_strategies() {
         let with = |loss: &str| parse(&format!("{MINIMAL}\n[transport]\nloss = \"{loss}\""));
         assert_eq!(with("b2on").unwrap().transport.loss, Loss::B2on);
@@ -526,6 +593,8 @@ mod tests {
             ("library", "libary"),
             ("[server]", "[server]\ninsecure = true"),
             ("[server]", "[server]\nech = \"yes\""),
+            ("[cronet]", "[limits]\nmemory_mib = 15\n[cronet]"),
+            ("[cronet]", "[limits]\nmemory = 40\n[cronet]"),
         ] {
             assert!(MINIMAL.contains(from));
             assert!(parse(&MINIMAL.replace(from, to)).is_err(), "{to}");

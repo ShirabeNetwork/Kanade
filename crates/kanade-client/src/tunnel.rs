@@ -2,7 +2,7 @@
 
 use std::future::Future;
 use std::io;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -13,19 +13,20 @@ use kanade_proto::padding::{self, Padder, Unpadder, Writer};
 use kanade_proto::target::Target;
 use kanade_proto::{datagram, pairing, version};
 use socket2::SockRef;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::timeout;
 
+use crate::config::Limits;
 use crate::lan::Session;
+use crate::meter::{Connection, Data, Meter, Stats};
 use crate::transport::{Datagrams, Head, Headers, Transport};
 
 /// Longer than the server's own limit, so that its answer arrives.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(20);
 const NO_ANSWER: &str = "the server does not answer";
-const BUFFER: usize = 64 * 1024;
 /// Between a tunnel and what it carries, each way.
 const PIPE: usize = 256 * 1024;
 
@@ -34,6 +35,7 @@ const PIPE: usize = 256 * 1024;
 pub struct Client<T> {
     transport: T,
     credentials: Credentials,
+    meter: Arc<Meter>,
     open: watch::Sender<usize>,
     /// Whatever may have a stream. None once the client is closed.
     tasks: Mutex<Option<JoinSet<()>>>,
@@ -44,6 +46,7 @@ pub struct Client<T> {
 pub struct Tunnel<S> {
     stream: S,
     padded: bool,
+    meter: Arc<Meter>,
     _open: Open,
 }
 
@@ -126,11 +129,27 @@ fn accepted(head: &Head) -> Result<()> {
 
 impl<T: Transport> Client<T> {
     pub fn new(transport: T, credentials: Credentials) -> Self {
+        Self::metered(transport, credentials, Arc::default())
+    }
+
+    /// With limits for what [`inbound`](crate::inbound) and
+    /// [`inbound_udp`](crate::inbound_udp) carry. With an idle timeout, this
+    /// needs a runtime.
+    pub fn limited(transport: T, credentials: Credentials, limits: Limits) -> Self {
+        Self::metered(transport, credentials, Arc::new(Meter::new(limits)))
+    }
+
+    pub(crate) fn metered(transport: T, credentials: Credentials, meter: Arc<Meter>) -> Self {
+        let mut tasks = JoinSet::new();
+        if meter.expires() {
+            tasks.spawn(Arc::clone(&meter).expire());
+        }
         Self {
             transport,
             credentials,
+            meter,
             open: watch::Sender::new(0),
-            tasks: Mutex::new(Some(JoinSet::new())),
+            tasks: Mutex::new(Some(tasks)),
         }
     }
 
@@ -138,13 +157,32 @@ impl<T: Transport> Client<T> {
         self.tasks.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Run a task until it ends or the client is closed.
-    pub(crate) fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
-        if let Some(tasks) = &mut *self.tasks() {
-            // Forget those that have ended.
-            while tasks.try_join_next().is_some() {}
-            tasks.spawn(task);
-        }
+    pub(crate) fn meter(&self) -> &Arc<Meter> {
+        &self.meter
+    }
+
+    /// What it does and holds at the moment.
+    pub fn stats(&self) -> Stats {
+        self.meter.stats()
+    }
+
+    /// Close the connections and UDP flows of applications that have been
+    /// quiet for this long, all of them for zero, and return their number.
+    /// Their memory is free then. New ones can open at any time.
+    pub async fn release(&self, quiet: Duration) -> usize {
+        self.meter.release(quiet).await
+    }
+
+    /// Run a task until it ends or the client is closed. None if it is.
+    pub(crate) fn spawn(
+        &self,
+        task: impl Future<Output = ()> + Send + 'static,
+    ) -> Option<AbortHandle> {
+        let mut tasks = self.tasks();
+        let tasks = tasks.as_mut()?;
+        // Forget those that have ended.
+        while tasks.try_join_next().is_some() {}
+        Some(tasks.spawn(task))
     }
 
     /// End all tunnels without waiting for it. No new ones can open.
@@ -193,8 +231,9 @@ impl<T: Transport> Client<T> {
     ) -> Result<(Head, T::Stream)> {
         headers.insert(0, self.authorization());
         headers.push((version::HEADER, version::WIRE.to_owned()));
-        let answer = timeout(OPEN_TIMEOUT, transport.connect(authority, headers));
-        let (head, stream) = answer.await.context(NO_ANSWER)??;
+        let answer = timeout(OPEN_TIMEOUT, transport.connect(authority, headers)).await;
+        let (head, stream) = answer.context(NO_ANSWER)??;
+        self.meter.answered();
         accepted(&head)?;
         Ok((head, stream))
     }
@@ -254,6 +293,7 @@ impl<T: Transport> Client<T> {
             .connect_datagrams(datagram::PROTOCOL, path, headers);
         let answer = timeout(OPEN_TIMEOUT, answer).await;
         let (head, stream, datagrams) = answer.context(NO_ANSWER)??;
+        self.meter.answered();
         accepted(&head)?;
         ensure!(
             head.headers
@@ -303,6 +343,7 @@ impl<T: Transport> Client<T> {
         Ok(Tunnel {
             stream,
             padded,
+            meter: Arc::clone(&self.meter),
             _open: open,
         })
     }
@@ -311,15 +352,22 @@ impl<T: Transport> Client<T> {
 impl<S: AsyncRead + AsyncWrite + Unpin> Tunnel<S> {
     /// Copy both ways until both directions have ended or one has failed.
     /// `early` came from `local` before the tunnel was open.
-    pub async fn run(self, mut local: TcpStream, early: Vec<u8>) -> Result<()> {
+    pub async fn run(self, local: TcpStream, early: Vec<u8>) -> Result<()> {
+        self.carry(local, early, None).await
+    }
+
+    pub(crate) async fn carry(
+        self,
+        mut local: TcpStream,
+        early: Vec<u8>,
+        connection: Option<&Connection>,
+    ) -> Result<()> {
+        cut(&local, true);
         let (mut from_app, mut to_app) = local.split();
-        let result = self.copy(&mut from_app, &mut to_app, early).await;
-        if result.is_err() {
-            // A plain close would tell the application that it has
-            // everything.
-            let _ = SockRef::from(&local).set_linger(Some(Duration::ZERO));
-        }
-        result
+        self.copy(&mut from_app, &mut to_app, early, connection)
+            .await?;
+        cut(&local, false);
+        Ok(())
     }
 
     async fn copy(
@@ -327,19 +375,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Tunnel<S> {
         from_app: &mut (impl AsyncRead + Unpin),
         to_app: &mut (impl AsyncWrite + Unpin),
         early: Vec<u8>,
+        connection: Option<&Connection>,
     ) -> Result<()> {
         let (mut from_server, mut to_server) = tokio::io::split(self.stream);
         tokio::try_join!(
             upload(
-                early,
+                Data::new(early, &self.meter),
                 from_app,
                 &mut to_server,
                 self.padded.then(|| Padder::new(Writer::Client)),
+                connection,
             ),
             download(
+                Data::new(Vec::new(), &self.meter),
                 &mut from_server,
                 to_app,
                 self.padded.then(Unpadder::default),
+                connection,
             ),
         )?;
         Ok(())
@@ -353,7 +405,7 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin + 'static> Tunnel<S> {
         let (near, far) = tokio::io::duplex(PIPE);
         client.spawn(async move {
             let (mut from, mut to) = tokio::io::split(far);
-            if let Err(e) = self.copy(&mut from, &mut to, Vec::new()).await {
+            if let Err(e) = self.copy(&mut from, &mut to, Vec::new(), None).await {
                 tracing::debug!("inner tunnel: {e:#}");
             }
         });
@@ -361,22 +413,30 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin + 'static> Tunnel<S> {
     }
 }
 
-async fn upload(
-    early: Vec<u8>,
+/// Whether the other end sees that the connection has been cut when it closes.
+/// Nothing else tells an application that it has not got everything, whatever
+/// ends the task that has the connection.
+pub(crate) fn cut(tcp: &TcpStream, cut: bool) {
+    let _ = SockRef::from(tcp).set_linger(cut.then_some(Duration::ZERO));
+}
+
+/// `data` may already have something.
+pub(crate) async fn upload(
+    mut data: Data,
     from: &mut (impl AsyncRead + Unpin),
     to: &mut (impl AsyncWrite + Unpin),
     mut padder: Option<Padder>,
+    connection: Option<&Connection>,
 ) -> Result<()> {
-    let mut data = early;
     let mut framed = Vec::new();
     loop {
-        if data.is_empty() {
-            data.reserve(BUFFER);
-            if from.read_buf(&mut data).await? == 0 {
-                break;
-            }
+        if data.bytes.is_empty() && data.read(from).await? == 0 {
+            break;
         }
-        let mut rest = &data[..];
+        if let Some(connection) = connection {
+            connection.sent(data.bytes.len());
+        }
+        let mut rest = &data.bytes[..];
         while let Some(padder) = padder.as_mut().filter(|p| !p.is_done() && !rest.is_empty()) {
             let entropy = if rest.len() < 100 {
                 kanade_link::below(rest.len() as u8 + 1)
@@ -390,7 +450,7 @@ async fn upload(
         }
         to.write_all(rest).await?;
         to.flush().await?;
-        data.clear();
+        data.bytes.clear();
     }
     to.shutdown().await?;
     Ok(())
@@ -415,21 +475,28 @@ async fn write_frame(
     Ok(())
 }
 
-async fn download(
+pub(crate) async fn download(
+    mut data: Data,
     from: &mut (impl AsyncRead + Unpin),
     to: &mut (impl AsyncWrite + Unpin),
     mut unpadder: Option<Unpadder>,
+    connection: Option<&Connection>,
 ) -> Result<()> {
-    let mut buf = vec![0; BUFFER];
     loop {
-        let mut len = from.read(&mut buf).await?;
+        let mut len = data.read(from).await?;
         if len == 0 {
             break;
         }
         if let Some(unpadder) = &mut unpadder {
-            len = unpadder.strip(&mut buf[..len]);
+            len = unpadder.strip(&mut data.bytes);
         }
-        to.write_all(&buf[..len]).await?;
+        if let Some(connection) = connection {
+            connection.offered();
+        }
+        to.write_all(&data.bytes[..len]).await?;
+        if let Some(connection) = connection {
+            connection.received(len);
+        }
     }
     ensure!(
         unpadder.is_none_or(|u| u.at_boundary()),
@@ -442,6 +509,8 @@ async fn download(
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::AsyncReadExt;
+
     use super::*;
 
     #[test]
@@ -470,10 +539,11 @@ mod tests {
         let mut received = Vec::new();
         let (copied, read) = tokio::join!(
             upload(
-                vec![1; early],
+                Data::new(vec![1; early], &Arc::default()),
                 &mut near,
                 &mut far,
-                Some(Padder::new(Writer::Client))
+                Some(Padder::new(Writer::Client)),
+                None,
             ),
             server.read_to_end(&mut received),
         );
@@ -497,11 +567,13 @@ mod tests {
     async fn a_cut_frame_is_an_error() {
         let mut framed = Vec::new();
         Padder::new(Writer::Server).frame(b"hello", 9, &mut framed);
-        let mut out = Vec::new();
-        let whole = download(&mut &framed[..], &mut out, Some(Unpadder::default())).await;
-        assert!(whole.is_ok() && out == b"hello");
-        let cut = &framed[..framed.len() - 1];
-        let cut = download(&mut &cut[..], &mut out, Some(Unpadder::default())).await;
-        assert!(cut.is_err());
+        for (len, whole) in [(framed.len(), true), (framed.len() - 1, false)] {
+            let data = Data::new(Vec::new(), &Arc::default());
+            let mut out = Vec::new();
+            let mut from = &framed[..len];
+            let ended = download(data, &mut from, &mut out, Some(Unpadder::default()), None).await;
+            assert_eq!(ended.is_ok(), whole);
+            assert!(!whole || out == b"hello");
+        }
     }
 }

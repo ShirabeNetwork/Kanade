@@ -12,6 +12,7 @@
 #import <UIKit/UIKit.h>
 #import <arpa/inet.h>
 #import <stdatomic.h>
+#import <sys/resource.h>
 #import <sys/socket.h>
 
 @interface App : UIResponder <UIApplicationDelegate>
@@ -246,21 +247,74 @@ static id waitFor(void (^start)(void (^done)(id))) {
     return _tunnel.status == status;
 }
 
+/// What the tunnel says about itself.
+- (NSDictionary *)askTunnel:(NSString *)message {
+    NSData *answer = waitFor(^(void (^done)(id)) {
+        NSError *error;
+        // It does not take an empty message.
+        NSData *data = [message dataUsingEncoding:NSUTF8StringEncoding];
+        if (![self->_tunnel sendProviderMessage:data returnError:&error responseHandler:done]) {
+            [self say:@"%@", error];
+            done(nil);
+        }
+    });
+    NSDictionary *where = answer ? [NSJSONSerialization JSONObjectWithData:answer options:0 error:nil] : nil;
+    if ([self expect:where != nil what:@"the tunnel does not answer"]) {
+        [self say:@"tunnel: %@; %@", where[@"summary"], where[@"client"]];
+    }
+    return where;
+}
+
+/// Many connections at once, and some of them have an answer that nobody
+/// reads. iOS ends the tunnel if it takes too much memory for them.
+- (void)floodTunnel:(int)count {
+    struct rlimit files;
+    getrlimit(RLIMIT_NOFILE, &files);
+    [self say:@"this app may open %llu files, at most %llu", files.rlim_cur, files.rlim_max];
+    files.rlim_cur = MIN(files.rlim_max, 4096);
+    setrlimit(RLIMIT_NOFILE, &files);
+    NSDictionary *before = [self askTunnel:@"?"];
+    if (!before) {
+        return;
+    }
+    int *open = calloc((size_t)count, sizeof *open);
+    for (int i = 0; i < count; i++) {
+        struct sockaddr_in address = {.sin_len = sizeof address, .sin_family = AF_INET, .sin_port = htons([before[@"forward"] unsignedShortValue])};
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        int on = 1, small = 4096;
+        struct timeval limit = {.tv_sec = 5};
+        open[i] = socket(AF_INET, SOCK_STREAM, 0);
+        setsockopt(open[i], SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+        setsockopt(open[i], SOL_SOCKET, SO_RCVBUF, &small, sizeof small);
+        setsockopt(open[i], SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit);
+        const char request[] = "GET / HTTP/1.0\r\n\r\n";
+        if (!connect(open[i], (struct sockaddr *)&address, sizeof address) && i % (count / 8) == 0) {
+            send(open[i], request, sizeof request - 1, 0);
+        }
+        // Not faster than an app would.
+        usleep(10000);
+        if (i % 100 == 99) {
+            [self askTunnel:@"?"];
+        }
+    }
+    sleep(3);
+    NSDictionary *full = [self askTunnel:@"?"];
+    [self expect:[full[@"process"] isEqual:before[@"process"]] what:@"iOS has ended the tunnel"];
+    NSDictionary *empty = [self askTunnel:@"release"];
+    [self say:@"released %@", empty[@"released"]];
+    [self expect:[empty[@"released"] intValue] > 0 && ![empty[@"connections"] intValue] what:@"release"];
+    for (int i = 0; i < count; i++) {
+        close(open[i]);
+    }
+    free(open);
+}
+
 - (void)useTunnel:(int)times {
     for (int i = 0; i <= times; i++) {
-        NSData *answer = waitFor(^(void (^done)(id)) {
-            NSError *error;
-            // It does not take an empty message.
-            if (![self->_tunnel sendProviderMessage:[NSData dataWithBytes:"?" length:1] returnError:&error responseHandler:done]) {
-                [self say:@"%@", error];
-                done(nil);
-            }
-        });
-        NSDictionary *where = answer ? [NSJSONSerialization JSONObjectWithData:answer options:0 error:nil] : nil;
-        if (![self expect:where != nil what:@"the tunnel does not answer"]) {
+        NSDictionary *where = [self askTunnel:@"?"];
+        if (!where) {
             return;
         }
-        [self say:@"tunnel: %@", where[@"summary"]];
         if (i == times) {
             return;
         }
@@ -302,7 +356,10 @@ static id waitFor(void (^start)(void (^done)(id))) {
     }
     [self say:@"started, %.1f MB", memory().now];
     [self use:_client];
-    [self say:@"used, %.1f MB", memory().now];
+    [self say:@"used, %.1f MB; %@", memory().now, summary(_client)];
+    // What NSURLSession still has open.
+    [_client releaseConnectionsQuietFor:0];
+    [self expect:!_client.statistics.connections && !_client.statistics.buffered what:@"release"];
     [_client stop];
 
     for (int i = 0; i < 40; i++) {
@@ -328,6 +385,8 @@ static id waitFor(void (^start)(void (^done)(id))) {
     _client = [[KNDClient alloc] initWithConfiguration:configuration(_settings, password, KNDLossB2on) timeout:10 error:&error];
     if (_settings[@"KANADE_TEST_TUNNEL"] && [self expect:[self startTunnel] what:@"the tunnel does not start"]) {
         [self useTunnel:3];
+        [self floodTunnel:1000];
+        [self useTunnel:1];
     }
     [self say:_failures ? @"failed" : @"passed"];
 }

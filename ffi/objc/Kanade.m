@@ -80,10 +80,23 @@ NSErrorDomain const KNDErrorDomain = @"io.github.shirabenetwork.kanade";
 
 @end
 
+@implementation KNDLimits
+
+- (id)copyWithZone:(NSZone *)zone {
+    KNDLimits *copy = [[[self class] allocWithZone:zone] init];
+    copy.connections = _connections;
+    copy.idleTimeout = _idleTimeout;
+    copy.memory = _memory;
+    return copy;
+}
+
+@end
+
 @implementation KNDConfiguration
 
 - (instancetype)init {
     if ((self = [super init])) {
+        _limits = [[KNDLimits alloc] init];
         _socks5 = @[];
         _forward = @[];
         _forwardUDP = @[];
@@ -97,6 +110,7 @@ NSErrorDomain const KNDErrorDomain = @"io.github.shirabenetwork.kanade";
     copy.link = _link;
     copy.server = _server;
     copy.loss = _loss;
+    copy.limits = _limits;
     copy.libcronet = _libcronet;
     copy.socks5 = [[NSArray alloc] initWithArray:_socks5 copyItems:YES];
     copy.forward = [[NSArray alloc] initWithArray:_forward copyItems:YES];
@@ -153,6 +167,16 @@ static kanade_config *settings(KNDConfiguration *configuration, NSError **error)
     if (ok && configuration.loss) {
         ok = check(kanade_config_set_loss(config, configuration.loss.intValue), NULL, @"the loss strategy", error);
     }
+    KNDLimits *limits = configuration.limits;
+    if (ok && limits.connections) {
+        ok = check(kanade_config_set_max_connections(config, limits.connections), NULL, @"the limit of connections", error);
+    }
+    if (ok && limits.idleTimeout > 0) {
+        ok = check(kanade_config_set_idle_timeout(config, milliseconds(limits.idleTimeout)), NULL, @"the idle timeout", error);
+    }
+    if (ok && limits.memory) {
+        ok = check(kanade_config_set_memory_limit(config, limits.memory), NULL, @"the memory limit", error);
+    }
     if (ok && configuration.libcronet) {
         ok = check(kanade_config_set_libcronet(config, configuration.libcronet.fileSystemRepresentation), NULL, @"the path of libcronet", error);
     }
@@ -172,6 +196,55 @@ static kanade_config *settings(KNDConfiguration *configuration, NSError **error)
     }
     return config;
 }
+
+@implementation KNDStatistics {
+    kanade_stats _stats;
+}
+
+- (instancetype)initWithStats:(kanade_stats)stats {
+    if ((self = [super init])) {
+        _stats = stats;
+    }
+    return self;
+}
+
+- (uint64_t)connections {
+    return _stats.connections;
+}
+
+- (uint64_t)flows {
+    return _stats.flows;
+}
+
+- (uint64_t)buffered {
+    return _stats.buffered;
+}
+
+- (uint64_t)sent {
+    return _stats.sent;
+}
+
+- (uint64_t)received {
+    return _stats.received;
+}
+
+- (uint64_t)closed {
+    return _stats.closed;
+}
+
+- (uint64_t)refused {
+    return _stats.refused;
+}
+
+- (uint64_t)memory {
+    return _stats.memory;
+}
+
+- (uint64_t)memoryLimit {
+    return _stats.memory_limit;
+}
+
+@end
 
 /// Called with what `setLogLevel:handler:` was given.
 static void forwardLog(void *context, kanade_log_level level, const char *message) {
@@ -241,6 +314,22 @@ static void forwardLog(void *context, kanade_log_level level, const char *messag
 
 - (uint16_t)forwardUDPPortAtIndex:(NSUInteger)index {
     return [self port:KANADE_INBOUND_FORWARD_UDP atIndex:index];
+}
+
+- (KNDStatistics *)statistics {
+    kanade_stats stats = {.size = sizeof stats};
+    pthread_rwlock_rdlock(&_lock);
+    // Only fails without a client.
+    kanade_get_stats(_client, &stats);
+    pthread_rwlock_unlock(&_lock);
+    return [[KNDStatistics alloc] initWithStats:stats];
+}
+
+- (NSUInteger)releaseConnectionsQuietFor:(NSTimeInterval)seconds {
+    pthread_rwlock_rdlock(&_lock);
+    uint32_t count = kanade_release(_client, milliseconds(seconds));
+    pthread_rwlock_unlock(&_lock);
+    return count;
 }
 
 - (void)stop {

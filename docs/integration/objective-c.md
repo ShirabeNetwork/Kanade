@@ -6,7 +6,7 @@ For iOS 15 or later and macOS 13 or later. It is the same package as for [Swift]
 
 ## Install
 
-In Xcode, *File › Add Package Dependencies…*, with the address `https://github.com/ShirabeNetwork/Kanade` and the exact version `0.4.0-beta`. Add the product `Kanade` to the target of your app. It brings two frameworks, `CKanade` and `Cronet`, which Xcode puts into your app and signs.
+In Xcode, *File › Add Package Dependencies…*, with the address `https://github.com/ShirabeNetwork/Kanade` and the exact version `0.4.1-beta`. Add the product `Kanade` to the target of your app. It brings two frameworks, `CKanade` and `Cronet`, which Xcode puts into your app and signs.
 
 ```objc
 #import <Kanade/Kanade.h>
@@ -89,6 +89,7 @@ Keep the client in a property if you need it longer than for one request: it end
 
 - `configuration.link` takes the server from a `kanade://` link instead.
 - `configuration.forward` and `configuration.forwardUDP` take a `KNDForward`, a port that leads to one target. `-forwardPortAtIndex:` says which port it is.
+- `configuration.limits` says when to close connections, see [below](#while-it-runs).
 - `configuration.file` reads a configuration file of `kanade-client`. Private networks need that.
 
 ## Errors
@@ -122,6 +123,7 @@ For more detail, take the log. The block is called on several threads at once an
 
 - A client connects again by itself after the network was gone or changed.
 - `-stop` closes all connections and returns when that is done. All methods block and may be called on any thread; keep them off the main one.
+- `client.statistics` says how many connections are open and how much memory the process uses. `-releaseConnectionsQuietFor:` closes those that have been quiet for so many seconds, or all with 0; call it when iOS needs memory. [More about both, and the limits](swift.md#memory-and-connections).
 - iOS suspends an app in the background and takes its ports away, and the client does not notice. Start another one when the app comes back. To go on in the background, it has to be in a Network Extension: [how](swift.md#in-the-background-of-ios), and [a complete example in Objective-C](../../ffi/objc/app).
 
 ## Ship it, and when it does not work

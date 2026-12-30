@@ -1,5 +1,6 @@
 // A SOCKS5 proxy on a free port until you press Enter. The settings come from
 // the environment, see ffi/c/examples/example.c.
+using System.Net.Sockets;
 using ShirabeNetwork.Kanade;
 
 static string? Get(string name) => Environment.GetEnvironmentVariable(name);
@@ -15,9 +16,10 @@ var server = new KanadeServer
     Ip = Get("KANADE_IP"),
     Ca = Get("KANADE_CA"),
 };
-KanadeConfig Config(KanadeServer server) => new()
+KanadeConfig Config(KanadeServer server, KanadeLimits? limits = null) => new()
 {
     Server = server,
+    Limits = limits ?? new(),
     Libcronet = Get("KANADE_LIBCRONET"),
     Socks5 = [new KanadeSocks5()],
 };
@@ -57,9 +59,26 @@ void Errors()
     Expect(KanadeError.Config, new KanadeConfig { Link = "kanade://nobody" });
     Expect(KanadeError.Argument, Config(server with { Ip = "a.example" }));
     Expect(KanadeError.Refused, Config(server with { Password = "wrong" }));
+    Expect(KanadeError.Argument, Config(server, new KanadeLimits { Memory = 1000 }));
+
+    var limits = new KanadeLimits { Connections = 100, IdleTimeout = TimeSpan.FromMinutes(5), Memory = 4UL << 30 };
+    var client = KanadeClient.Start(Config(server, limits), TimeSpan.FromSeconds(10));
+    using (var open = new TcpClient("127.0.0.1", client.Socks5Port()))
+    {
+        // It is there once it answers.
+        open.GetStream().Write([5, 1, 0]);
+        open.GetStream().ReadExactly(new byte[2]);
+        var stats = client.Stats();
+        Console.WriteLine(stats);
+        if (stats is not { Connections: 1, Flows: 0, Closed: 0, Memory: > 0, MemoryLimit: 4UL << 30 }
+            || client.Release(TimeSpan.FromHours(1)) != 0 || client.Release() != 1
+            || client.Stats() is not { Connections: 0, Closed: 1 })
+        {
+            throw new InvalidOperationException("the statistics are wrong");
+        }
+    }
 
     // Checks run while it ends.
-    var client = KanadeClient.Start(Config(server), TimeSpan.FromSeconds(10));
     var checks = Enumerable.Range(0, 8).Select(_ => Task.Factory.StartNew(() =>
     {
         try

@@ -83,6 +83,21 @@ type Forward struct {
 	Target string
 }
 
+// Limits are for a device with little memory. A client that comes to one closes
+// connections and UDP flows, those that have been quiet the longest first, and
+// applications see that they have been cut. 0 leaves what File says, or else no
+// limit, except that iOS sets one for the memory.
+type Limits struct {
+	// Connections is the most of both at once. One more takes the place of a
+	// quiet one, or is refused if there is none.
+	Connections uint32
+	// IdleTimeout closes those without a byte in either direction for so long.
+	IdleTimeout time.Duration
+	// Memory is what the process may use, in bytes, at least 16 MiB. This is
+	// about everything in it, but only connections can be closed.
+	Memory uint64
+}
+
 // Config is what a client needs: a server, from any of File, Link and Server,
 // and something to listen on.
 type Config struct {
@@ -93,6 +108,7 @@ type Config struct {
 	Link   string
 	Server Server
 	Loss   Loss
+	Limits Limits
 	// Libcronet is the shared library, by default the one next to libkanade.
 	// It becomes a part of the process, so never take the path from somebody
 	// you do not trust.
@@ -200,6 +216,58 @@ func (c *Client) Port(kind Inbound, index int) uint16 {
 	return uint16(C.kanade_port(c.client, C.kanade_inbound(kind), C.size_t(index)))
 }
 
+// Stats is what a client does and holds at the moment.
+type Stats struct {
+	// Connections and Flows are the open TCP connections and UDP flows of
+	// applications.
+	Connections, Flows uint64
+	// Buffered is the memory in their buffers. What Chromium has received and
+	// an application has not taken yet is not in here.
+	Buffered uint64
+	// Sent and Received are the bytes that applications have sent and got
+	// since the start.
+	Sent, Received uint64
+	// Closed are the connections and flows that a limit or Release has closed.
+	Closed uint64
+	// Refused are those that a limit has kept from opening.
+	Refused uint64
+	// Memory is what the whole process uses, as the system counts it, and
+	// MemoryLimit how much that may become. 0 if it is not known.
+	Memory, MemoryLimit uint64
+}
+
+// Stats is quick. All of it is 0 after Stop.
+func (c *Client) Stats() Stats {
+	c.lock.RLock()
+	defer c.lock.RUnlock()
+	var s C.kanade_stats
+	s.size = C.size_t(unsafe.Sizeof(s))
+	// Only fails without a client.
+	C.kanade_get_stats(c.client, &s)
+	return Stats{
+		Connections: uint64(s.connections),
+		Flows:       uint64(s.flows),
+		Buffered:    uint64(s.buffered),
+		Sent:        uint64(s.sent),
+		Received:    uint64(s.received),
+		Closed:      uint64(s.closed),
+		Refused:     uint64(s.refused),
+		Memory:      uint64(s.memory),
+		MemoryLimit: uint64(s.memory_limit),
+	}
+}
+
+// Release closes the TCP connections and UDP flows without a byte in either
+// direction for this long, or all of them with 0, and returns how many there
+// were. It is for when the system says that memory is low; when it returns,
+// theirs is free. Applications see connections that were cut and usually open
+// new ones: the ports stay open, and so does the connection to the server.
+func (c *Client) Release(quiet time.Duration) int {
+	c.lock.RLock()
+	defer c.lock.RUnlock()
+	return int(C.kanade_release(c.client, milliseconds(quiet)))
+}
+
 // Stop ends the client. When it returns, the ports are free and all
 // connections are closed. Stopping it again does nothing.
 func (c *Client) Stop() {
@@ -285,6 +353,15 @@ func (c *Config) build() (settings *C.kanade_config, err error) {
 	}
 	if c.Loss != B2on {
 		set("the loss strategy", C.kanade_config_set_loss(settings, C.kanade_loss(c.Loss)))
+	}
+	if c.Limits.Connections != 0 {
+		set("the limit of connections", C.kanade_config_set_max_connections(settings, C.uint32_t(c.Limits.Connections)))
+	}
+	if c.Limits.IdleTimeout != 0 {
+		set("the idle timeout", C.kanade_config_set_idle_timeout(settings, milliseconds(c.Limits.IdleTimeout)))
+	}
+	if c.Limits.Memory != 0 {
+		set("the memory limit", C.kanade_config_set_memory_limit(settings, C.uint64_t(c.Limits.Memory)))
 	}
 	if c.Libcronet != "" {
 		set("the path of libcronet", C.kanade_config_set_libcronet(settings, text(c.Libcronet)))

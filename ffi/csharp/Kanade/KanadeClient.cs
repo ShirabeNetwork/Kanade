@@ -61,6 +61,21 @@ public sealed record KanadeForward
     public required string Target { get; init; }
 }
 
+/// <summary>For a device with little memory. A client that comes to a limit closes connections and UDP
+/// flows, those that have been quiet the longest first, and applications see that they have been cut.
+/// 0 leaves what the file says, or else no limit, except that iOS sets one for the memory.</summary>
+public sealed record KanadeLimits
+{
+    /// <summary>The most TCP connections and UDP flows at once. One more takes the place of a quiet
+    /// one, or is refused if there is none.</summary>
+    public uint Connections { get; init; }
+    /// <summary>Closes those without a byte in either direction for this long.</summary>
+    public TimeSpan IdleTimeout { get; init; }
+    /// <summary>What the process may use, in bytes, at least 16 MiB. This is about everything in it,
+    /// but only connections can be closed.</summary>
+    public ulong Memory { get; init; }
+}
+
 /// <summary>What a client needs: a server, from any of <see cref="File"/>, <see cref="Link"/> and
 /// <see cref="Server"/>, and something to listen on.</summary>
 public sealed class KanadeConfig
@@ -74,6 +89,8 @@ public sealed class KanadeConfig
     public KanadeServer? Server { get; init; }
     /// <summary>What the file or the link says if it is not set.</summary>
     public KanadeLoss? Loss { get; init; }
+    /// <summary>When to close connections.</summary>
+    public KanadeLimits Limits { get; init; } = new();
     /// <summary>The libcronet shared library, by default the one that comes with this package. It
     /// becomes a part of the process, so never take the path from somebody you do not trust.</summary>
     public string? Libcronet { get; init; }
@@ -112,6 +129,18 @@ public sealed class KanadeConfig
             if (Loss is { } loss)
             {
                 Set("the loss strategy", Native.kanade_config_set_loss(config, (int)loss));
+            }
+            if (Limits.Connections != 0)
+            {
+                Set("the limit of connections", Native.kanade_config_set_max_connections(config, Limits.Connections));
+            }
+            if (Limits.IdleTimeout != TimeSpan.Zero)
+            {
+                Set("the idle timeout", Native.kanade_config_set_idle_timeout(config, KanadeClient.Milliseconds(Limits.IdleTimeout)));
+            }
+            if (Limits.Memory != 0)
+            {
+                Set("the memory limit", Native.kanade_config_set_memory_limit(config, Limits.Memory));
             }
             if (Libcronet is not null)
             {
@@ -186,6 +215,30 @@ public sealed class KanadeException : Exception
     }
 }
 
+/// <summary>What a client does and holds at the moment.</summary>
+public sealed record KanadeStats
+{
+    /// <summary>Open TCP connections of applications.</summary>
+    public ulong Connections { get; internal init; }
+    /// <summary>Open UDP flows.</summary>
+    public ulong Flows { get; internal init; }
+    /// <summary>The memory in the buffers of both. What Chromium has received and an application has
+    /// not taken yet is not in here.</summary>
+    public ulong Buffered { get; internal init; }
+    /// <summary>Bytes that applications have sent since the start.</summary>
+    public ulong Sent { get; internal init; }
+    /// <summary>Bytes that they have got.</summary>
+    public ulong Received { get; internal init; }
+    /// <summary>Connections and flows that a limit or <see cref="KanadeClient.Release"/> has closed.</summary>
+    public ulong Closed { get; internal init; }
+    /// <summary>Those that a limit has kept from opening.</summary>
+    public ulong Refused { get; internal init; }
+    /// <summary>What the whole process uses, as the system counts it. 0 if it is not known.</summary>
+    public ulong Memory { get; internal init; }
+    /// <summary>How much that may become. 0 if there is no limit.</summary>
+    public ulong MemoryLimit { get; internal init; }
+}
+
 /// <summary>How important a message is.</summary>
 public enum KanadeLogLevel
 {
@@ -256,6 +309,40 @@ public sealed class KanadeClient : IDisposable
         return port != 0 ? port : throw new ArgumentOutOfRangeException(nameof(index));
     }
 
+    /// <summary>What it does and holds at the moment. This is quick.</summary>
+    /// <exception cref="ObjectDisposedException">The client has ended.</exception>
+    public unsafe KanadeStats Stats()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        var s = new NativeStats { Size = (nuint)sizeof(NativeStats) };
+        KanadeException.ThrowIfFailed(Native.kanade_get_stats(_client, ref s), null);
+        return new KanadeStats
+        {
+            Connections = s.Connections,
+            Flows = s.Flows,
+            Buffered = s.Buffered,
+            Sent = s.Sent,
+            Received = s.Received,
+            Closed = s.Closed,
+            Refused = s.Refused,
+            Memory = s.Memory,
+            MemoryLimit = s.MemoryLimit,
+        };
+    }
+
+    /// <summary>Closes the TCP connections and UDP flows without a byte in either direction for a
+    /// while, or all of them. It is for when the system says that memory is low; when it returns,
+    /// theirs is free. Applications see connections that were cut and usually open new ones: the ports
+    /// stay open, and so does the connection to the server.</summary>
+    /// <param name="quiet">For how long. All of them with zero.</param>
+    /// <returns>How many there were.</returns>
+    /// <exception cref="ObjectDisposedException">The client has ended.</exception>
+    public int Release(TimeSpan quiet = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        return (int)Native.kanade_release(_client, Milliseconds(quiet));
+    }
+
     /// <summary>Ends the client. When this returns, its ports are free and all its connections are
     /// closed.</summary>
     public void Dispose()
@@ -266,7 +353,7 @@ public sealed class KanadeClient : IDisposable
         _client.Released.Wait();
     }
 
-    private static uint Milliseconds(TimeSpan timeout) =>
+    internal static uint Milliseconds(TimeSpan timeout) =>
         (uint)Math.Clamp(Math.Ceiling(timeout.TotalMilliseconds), 0, uint.MaxValue);
 
     private static volatile Action<KanadeLogLevel, string>? s_log;

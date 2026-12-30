@@ -28,9 +28,30 @@ struct Args {
     device_key: Option<PathBuf>,
 }
 
+/// Every connection is a file, and some systems allow a program only 256 of
+/// them until it asks for more.
+#[cfg(unix)]
+fn allow_more_files() {
+    // The most that every system takes.
+    const WANTED: libc::rlim_t = 10_240;
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: the system writes to the limit, then reads it.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur < WANTED {
+            limit.rlim_cur = limit.rlim_max.min(WANTED);
+            libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    #[cfg(unix)]
+    allow_more_files();
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt()
         .with_env_filter(filter)

@@ -19,6 +19,13 @@ static inline Memory memory(void) {
     return (Memory){now, info.ledger_phys_footprint_peak / 1e6, left > 0 ? now + left : NAN};
 }
 
+/// What a client says about itself.
+static inline NSString *summary(KNDClient *client) {
+    KNDStatistics *s = client.statistics;
+    return [NSString stringWithFormat:@"%llu connections, %llu flows, %.1f MB buffered, %llu closed, %llu refused, %.1f of %.1f MB",
+                                      s.connections, s.flows, s.buffered / 1e6, s.closed, s.refused, s.memory / 1e6, s.memoryLimit / 1e6];
+}
+
 /// A client for the server in the settings, which scripts/ffi.py explains.
 static inline KNDConfiguration *configuration(NSDictionary<NSString *, NSString *> *settings, NSString *password, KNDLoss loss) {
     NSURL *ca = [NSFileManager.defaultManager.temporaryDirectory URLByAppendingPathComponent:@"ca.pem"];

@@ -4,7 +4,7 @@ A client for [kanade](https://github.com/ShirabeNetwork/Kanade) inside of your p
 
 ```toml
 [dependencies]
-shirabe-kanade = { version = "=0.4.0-beta", default-features = false }
+shirabe-kanade = { version = "=0.4.1-beta", default-features = false }
 ```
 
 In the code it is `kanade_client`:

@@ -7,7 +7,7 @@ For Linux with glibc 2.34 or later (x64, arm64), macOS 13 or later, and Windows 
 ## Install
 
 ```sh
-version=0.4.0-beta
+version=0.4.1-beta
 target=linux-x64   # or linux-arm64, macos-arm64, macos-x64
 url=https://github.com/ShirabeNetwork/Kanade/releases/download/v$version
 curl -L -O $url/libkanade-$version-$target.tar.gz -O $url/SHA256SUMS
@@ -15,7 +15,7 @@ shasum -a 256 --check --ignore-missing SHA256SUMS
 tar xzf libkanade-$version-$target.tar.gz
 ```
 
-For Windows it is `libkanade-0.4.0-beta-windows-x64.zip`.
+For Windows it is `libkanade-0.4.1-beta-windows-x64.zip`.
 
 | | |
 |---|---|
@@ -88,7 +88,7 @@ int main(void) {
 ```
 
 ```sh
-sdk=$PWD/libkanade-0.4.0-beta-linux-x64
+sdk=$PWD/libkanade-0.4.1-beta-linux-x64
 cc app.c -I$sdk/include -L$sdk/lib -lkanade -lcurl -Wl,-rpath,$sdk/lib -o app
 KANADE_PASSWORD=... ./app
 ```
@@ -100,7 +100,7 @@ All text is UTF-8 and copied, so you may free it right after the call. Every fun
 With CMake:
 
 ```cmake
-set(KANADE "${CMAKE_SOURCE_DIR}/libkanade-0.4.0-beta-linux-x64")
+set(KANADE "${CMAKE_SOURCE_DIR}/libkanade-0.4.1-beta-linux-x64")
 add_library(kanade SHARED IMPORTED)
 set_target_properties(kanade PROPERTIES
     IMPORTED_LOCATION "${KANADE}/lib/${CMAKE_SHARED_LIBRARY_PREFIX}kanade${CMAKE_SHARED_LIBRARY_SUFFIX}"
@@ -114,6 +114,7 @@ target_link_libraries(app PRIVATE kanade)
 - `kanade_config_set_link()` takes the server from a `kanade://` link instead.
 - `kanade_config_add_forward()` and `kanade_config_add_forward_udp()` open a port that leads to one target, for programs that know no SOCKS5.
 - `kanade_config_add_socks5(config, "127.0.0.1", 0, "app", secret)` demands a login. Make `secret` anew at each start, and give both to curl with `CURLOPT_PROXYUSERPWD`.
+- `kanade_config_set_max_connections()`, `kanade_config_set_idle_timeout()` and `kanade_config_set_memory_limit()` are for devices with little memory, [see below](#memory-and-connections).
 - `kanade_config_load()` reads a configuration file of `kanade-client`. Private networks need that.
 
 ## Errors
@@ -153,6 +154,28 @@ The function is called on other threads, possibly on several at once. It must re
 - `kanade_stop()` closes all connections and returns when that is done. Nothing may use the client from then on, also not on another thread.
 - Any number of clients can run at once.
 - Call nothing of this in a child process after `fork()`, and never unload the library.
+
+### Memory and connections
+
+[What takes memory, and what the limits do](README.md#memory-and-connections). To see what a client holds:
+
+```c
+kanade_stats stats = {.size = sizeof stats};
+if (kanade_get_stats(client, &stats) == KANADE_OK)
+    printf("%llu connections, %llu UDP flows, %.1f MB\n", (unsigned long long)stats.connections,
+           (unsigned long long)stats.flows, (double)stats.memory / 1e6);
+```
+
+`size` lets later versions add something at the end without breaking your program.
+
+When the system says that it needs memory, close what is not in use:
+
+```c
+kanade_release(client, 60000); /* what has been quiet for a minute */
+kanade_release(client, 0);     /* everything */
+```
+
+It returns the number of connections it closed, once their memory is free. That takes some milliseconds, and at most about a second.
 
 ## Ship it
 

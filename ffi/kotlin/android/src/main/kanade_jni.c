@@ -107,7 +107,7 @@ NATIVE(jstring, version)(JNIEnv *env, jclass class) {
 enum { FILE_PATH, LINK, LIBCRONET, NAME, USERNAME, PASSWORD, IP, SNI, CA, TEXTS };
 
 /* Settings, to be freed, or NULL with an exception. */
-static kanade_config *settings(JNIEnv *env, char *const *t, jint port, jint loss) {
+static kanade_config *settings(JNIEnv *env, char *const *t, jint port, jint loss, const jlong *limits) {
     kanade_config *config = NULL;
     char *message = NULL;
     if (t[FILE_PATH]) {
@@ -127,6 +127,12 @@ static kanade_config *settings(JNIEnv *env, char *const *t, jint port, jint loss
              check(env, kanade_config_set_server_sni(config, t[SNI]), NULL, "sni") &&
              check(env, kanade_config_set_server_ca(config, t[CA]), NULL, "ca");
     if (ok && loss >= 0) ok = check(env, kanade_config_set_loss(config, loss), NULL, "loss");
+    if (ok && limits[0])
+        ok = check(env, kanade_config_set_max_connections(config, (uint32_t)limits[0]), NULL, "limits.connections");
+    if (ok && limits[1])
+        ok = check(env, kanade_config_set_idle_timeout(config, (uint32_t)limits[1]), NULL, "limits.idleTimeoutMillis");
+    if (ok && limits[2])
+        ok = check(env, kanade_config_set_memory_limit(config, (uint64_t)limits[2]), NULL, "limits.memory");
     if (ok && t[LIBCRONET]) ok = check(env, kanade_config_set_libcronet(config, t[LIBCRONET]), NULL, "libcronet");
     if (ok) return config;
     kanade_config_free(config);
@@ -153,17 +159,19 @@ static int add(JNIEnv *env, kanade_config *config, jint kind, jint port, jobject
     return ok;
 }
 
-NATIVE(jlong, start)(JNIEnv *env, jclass class, jobjectArray texts, jint port, jint loss, jintArray kinds,
-                     jintArray ports, jobjectArray inbounds, jint timeout) {
+NATIVE(jlong, start)(JNIEnv *env, jclass class, jobjectArray texts, jint port, jint loss, jlongArray limits,
+                     jintArray kinds, jintArray ports, jobjectArray inbounds, jint timeout) {
     (void)class;
     char *t[TEXTS] = {NULL};
+    jlong l[3];
+    (*env)->GetLongArrayRegion(env, limits, 0, 3, l);
     kanade_config *config = NULL;
     int ok = 1;
     for (jsize i = 0; ok && i < TEXTS; i++) {
         t[i] = text(env, texts, i);
         ok = !(*env)->ExceptionCheck(env);
     }
-    if (ok) config = settings(env, t, port, loss);
+    if (ok) config = settings(env, t, port, loss, l);
     for (int i = 0; i < TEXTS; i++) free(t[i]);
     if (!config) return 0;
 
@@ -194,6 +202,21 @@ NATIVE(void, check)(JNIEnv *env, jclass class, jlong client, jint timeout) {
 NATIVE(jint, port)(JNIEnv *env, jclass class, jlong client, jint kind, jint index) {
     (void)env, (void)class;
     return kanade_port((kanade_client *)(intptr_t)client, kind, (size_t)index);
+}
+
+NATIVE(void, stats)(JNIEnv *env, jclass class, jlong client, jlongArray values) {
+    (void)class;
+    kanade_stats s = {.size = sizeof s};
+    if (!check(env, kanade_get_stats((kanade_client *)(intptr_t)client, &s), NULL, "client")) return;
+    const jlong v[] = {(jlong)s.connections, (jlong)s.flows,    (jlong)s.buffered,
+                       (jlong)s.sent,        (jlong)s.received, (jlong)s.closed,
+                       (jlong)s.refused,     (jlong)s.memory,   (jlong)s.memory_limit};
+    (*env)->SetLongArrayRegion(env, values, 0, sizeof v / sizeof *v, v);
+}
+
+NATIVE(jint, release)(JNIEnv *env, jclass class, jlong client, jint quiet) {
+    (void)env, (void)class;
+    return (jint)kanade_release((kanade_client *)(intptr_t)client, (uint32_t)quiet);
 }
 
 NATIVE(void, stop)(JNIEnv *env, jclass class, jlong client) {

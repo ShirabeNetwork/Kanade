@@ -10,7 +10,7 @@ It is [`shirabe-kanade`](https://crates.io/crates/shirabe-kanade) on crates.io, 
 
 ```toml
 [dependencies]
-shirabe-kanade = { version = "=0.4.0-beta", default-features = false }
+shirabe-kanade = { version = "=0.4.1-beta", default-features = false }
 reqwest = { version = "0.12", features = ["socks"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
@@ -92,6 +92,7 @@ It is `socks5h` and not `socks5`: with the `h`, reqwest leaves the name to the p
 - `Socks5` has a `username` and a `password`. Set both, the password anew at each start: without them, every program on the computer can use the server. Give them to reqwest with `Proxy::basic_auth`.
 - `Config::set_link` takes the server from a `kanade://` link, which `link.parse()` reads.
 - `config.forward` and `config.forward_udp` take a `Forward`, a port that leads to one target, for programs that know no SOCKS5.
+- `config.limits` is for devices with little memory, [see below](#memory-and-connections).
 - `Config::load` reads a configuration file of `kanade-client`.
 
 Your program can also do without the ports: `kanade_client::tunnel` opens tunnels directly. That part changes the most.
@@ -118,6 +119,18 @@ For more detail, the crate writes to [`tracing`](https://docs.rs/tracing). At th
 - `client.stop().await` returns when the ports are free and all connections are closed. Dropping a client ends it too, but does not wait for that.
 - `client.wait().await` only returns if something in the client fails, which takes a mistake in it.
 - The runtime has to live as long as the client.
+
+### Memory and connections
+
+[What takes memory, and what the limits do](README.md#memory-and-connections). In Rust they are in the configuration:
+
+```rust
+config.limits.connections = 200;
+config.limits.idle_timeout = Some(Duration::from_secs(600));
+config.limits.memory = 64 << 20;
+```
+
+`client.stats()` says how many connections and UDP flows are open and how much memory the process uses. `client.release(Duration::from_secs(60)).await` closes what has been quiet for a minute, and with `Duration::ZERO` everything. The client itself goes on.
 
 ## Ship it
 

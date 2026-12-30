@@ -2,8 +2,9 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
+use std::time::Duration;
 
-use kanade_client::config::{self, Forward, Loss, Server, Socks5};
+use kanade_client::config::{self, Forward, Limits, Loss, Server, Socks5};
 use kanade_proto::target::Target;
 use kanade_proto::uri::KanadeUri;
 
@@ -74,6 +75,23 @@ impl Config {
             1 => Loss::B2onRecovery,
             _ => return Err(Failure::argument("unknown loss strategy")),
         };
+        Ok(())
+    }
+
+    /// Zero for no limit, here and below.
+    pub fn set_max_connections(&mut self, count: u32) {
+        self.0.limits.connections = count as usize;
+    }
+
+    pub fn set_idle_timeout(&mut self, timeout: Duration) {
+        self.0.limits.idle_timeout = Some(timeout).filter(|t| !t.is_zero());
+    }
+
+    pub fn set_memory_limit(&mut self, bytes: u64) -> Result<(), Failure> {
+        if (1..Limits::MIN_MEMORY).contains(&bytes) {
+            return Err(Failure::argument("a client needs at least 16 MiB"));
+        }
+        self.0.limits.memory = bytes;
         Ok(())
     }
 

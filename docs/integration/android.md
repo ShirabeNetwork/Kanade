@@ -35,7 +35,7 @@ dependencyResolutionManagement {
 ```kotlin
 // build.gradle.kts of the app
 dependencies {
-    implementation("io.github.shirabenetwork:kanade-android:0.4.0-beta")
+    implementation("io.github.shirabenetwork:kanade-android:0.4.1-beta")
 }
 ```
 
@@ -43,7 +43,7 @@ The package has everything in it: the native libraries, the permission to use th
 
 ### Without an account at GitHub
 
-Download `kanade-maven-0.4.0-beta.zip` from the [release](https://github.com/ShirabeNetwork/Kanade/releases/tag/v0.4.0-beta) and unpack it into a directory of your project, here `kanade-maven`. It is a Maven repository with the same files. In `settings.gradle.kts`, use it in place of the other:
+Download `kanade-maven-0.4.1-beta.zip` from the [release](https://github.com/ShirabeNetwork/Kanade/releases/tag/v0.4.1-beta) and unpack it into a directory of your project, here `kanade-maven`. It is a Maven repository with the same files. In `settings.gradle.kts`, use it in place of the other:
 
 ```kotlin
 maven {
@@ -139,7 +139,7 @@ suspend fun load(password: String): String = withContext(Dispatchers.IO) {
 
 OkHttp leaves names to a SOCKS proxy, so nothing is looked up outside of the tunnel. `HttpURLConnection` works too, with `url.openConnection(proxy)`.
 
-In Java, all settings have to be there:
+In Java, all settings up to the last one that you need have to be there:
 
 ```java
 KanadeServer server = new KanadeServer("proxy.example.org", "alice", password, 443, null, null, null);
@@ -159,6 +159,7 @@ try (KanadeClient client = KanadeClient.start(config, 10_000)) {
 
 - `KanadeConfig(link = "kanade://…")` takes the server from a link instead.
 - `forward` and `forwardUdp` open ports that lead to one target each, for libraries that know no SOCKS5. `client.forwardPort()` is the first of them.
+- `limits` says when to close connections, [see below](#memory-and-connections).
 - `file` reads a configuration file of `kanade-client`. Private networks need that.
 
 ## Errors
@@ -190,6 +191,34 @@ KanadeClient.setLog(KanadeLogLevel.INFO) { level, message -> Log.i("kanade", "$l
 - A client connects again by itself after the network was gone or changed, for example from Wi-Fi to mobile data.
 - `close` closes all connections and returns when that is done. All methods may be called on any thread but the main one.
 - The client lives as long as the process of your app, and Android ends that when it needs the memory.
+
+### Memory and connections
+
+[What takes memory, and what the limits do](README.md#memory-and-connections). Android has no limit for the memory of native code. It ends processes when the phone runs out of memory, and those that take much go first. So say what your app can do without:
+
+```kotlin
+KanadeConfig(
+    // …
+    limits = KanadeLimits(connections = 200, idleTimeoutMillis = 10 * 60_000),
+)
+```
+
+`memory` is a limit for the whole process, with the heap of Java and everything else, so it only fits if you know what the rest of your app takes.
+
+`client.stats()` says how many connections and UDP flows are open and how much memory the process uses. Close them yourself when Android asks for memory. This belongs into your `Application`, with `fun release(quietMillis: Long) = client?.release(quietMillis)` in `Tunnel`:
+
+```kotlin
+override fun onTrimMemory(level: Int) {
+    super.onTrimMemory(level)
+    when {
+        // Nothing of the app is visible any more, and Android may end it at any time.
+        level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND -> thread { Tunnel.release(quietMillis = 0) }
+        level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> thread { Tunnel.release(quietMillis = 60_000) }
+    }
+}
+```
+
+It needs the thread because `release` waits until the memory is free, usually some milliseconds and at most about a second. What Android does not say from version 14 on is that memory gets low while your app is visible or has a foreground service. That is what the limits are for.
 
 ### In the background
 

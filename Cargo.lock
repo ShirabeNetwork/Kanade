@@ -534,7 +534,7 @@ dependencies = [
 
 [[package]]
 name = "kanade-ffi"
-version = "0.4.0-beta"
+version = "0.4.1-beta"
 dependencies = [
  "anyhow",
  "libc",
@@ -546,7 +546,7 @@ dependencies = [
 
 [[package]]
 name = "kanade-server"
-version = "0.4.0-beta"
+version = "0.4.1-beta"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -1000,11 +1000,12 @@ dependencies = [
 
 [[package]]
 name = "shirabe-kanade"
-version = "0.4.0-beta"
+version = "0.4.1-beta"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
  "clap",
+ "libc",
  "libloading",
  "quinn-udp",
  "rustls",
@@ -1021,7 +1022,7 @@ dependencies = [
 
 [[package]]
 name = "shirabe-kanade-link"
-version = "0.4.0-beta"
+version = "0.4.1-beta"
 dependencies = [
  "getrandom 0.3.4",
  "shirabe-kanade-proto",
@@ -1030,7 +1031,7 @@ dependencies = [
 
 [[package]]
 name = "shirabe-kanade-proto"
-version = "0.4.0-beta"
+version = "0.4.1-beta"
 
 [[package]]
 name = "shlex"

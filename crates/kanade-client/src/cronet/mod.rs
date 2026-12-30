@@ -20,6 +20,7 @@ use tokio::time::timeout;
 
 use crate::config::Server;
 use crate::error::{Error, ErrorKind, Kind};
+use crate::meter::Meter;
 use crate::transport::{Head, Headers, Transport};
 pub use stream::{Datagrams, Stream};
 
@@ -105,6 +106,7 @@ struct Inner {
     /// Without a path.
     url: String,
     count: Arc<Count>,
+    meter: Arc<Meter>,
 }
 
 // SAFETY: the engine and its stream engine are only passed back to Cronet,
@@ -155,6 +157,15 @@ impl Engine {
         library: Library,
         server: &Server,
         connect_to: Option<SocketAddr>,
+    ) -> Result<Self, Error> {
+        Self::metered(library, server, connect_to, Arc::default())
+    }
+
+    pub(crate) fn metered(
+        library: Library,
+        server: &Server,
+        connect_to: Option<SocketAddr>,
+        meter: Arc<Meter>,
     ) -> Result<Self, Error> {
         let Library {
             api,
@@ -223,6 +234,7 @@ impl Engine {
             datagrams,
             url: format!("https://{identity}:{port}"),
             count: Arc::new(Count(watch::Sender::default())),
+            meter,
         };
         if result != 0 || streams.is_null() {
             inner.end();

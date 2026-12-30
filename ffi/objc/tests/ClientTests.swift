@@ -73,6 +73,40 @@ final class ClientTests: XCTestCase {
         }
     }
 
+    func testReleasesWhatIsOpen() async throws {
+        let configuration = try configuration()
+        configuration.limits.connections = 100
+        configuration.limits.idleTimeout = 300
+        configuration.limits.memory = 4 << 30
+        let copy = try XCTUnwrap(configuration.copy() as? KanadeConfiguration)
+        let client = try KanadeClient(configuration: copy, timeout: 20)
+        let port = NWEndpoint.Port(integerLiteral: client.forwardPort(at: 0))
+        let connection = NWConnection(host: "127.0.0.1", port: port, using: .tcp)
+        connection.start(queue: .global())
+        // The start of an answer that is larger than all buffers.
+        connection.send(content: Data("GET / HTTP/1.0\r\n\r\n".utf8), completion: .idempotent)
+        let start: Data? = await withCheckedContinuation { done in
+            connection.receive(minimumIncompleteLength: 100, maximumLength: 100) { data, _, _, _ in done.resume(returning: data) }
+        }
+        XCTAssertEqual(start?.count, 100)
+
+        let statistics = client.statistics
+        XCTAssertEqual(statistics.connections, 1)
+        XCTAssertEqual(statistics.sent, 18)
+        XCTAssertGreaterThan(statistics.memory, 0)
+        // iOS may say less, but not in a simulator.
+        XCTAssertEqual(statistics.memoryLimit, 4 << 30)
+        XCTAssertEqual(client.releaseConnections(quietFor: 60), 0)
+        XCTAssertEqual(client.releaseConnections(quietFor: 0), 1)
+        XCTAssertEqual(client.statistics.connections, 0)
+        XCTAssertEqual(client.statistics.closed, 1)
+        XCTAssertNoThrow(try client.check(timeout: 5))
+        connection.cancel()
+        client.stop()
+        XCTAssertEqual(client.statistics.memory, 0)
+        XCTAssertEqual(client.releaseConnections(quietFor: 0), 0)
+    }
+
     func testStopsWhileInUse() throws {
         final class Lines: @unchecked Sendable {
             let lock = NSLock()

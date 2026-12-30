@@ -13,8 +13,10 @@ use tokio::time::timeout;
 
 use crate::inbound_udp::{self, Flows};
 use crate::lan::visitor::{Visit, Visitor};
+use crate::meter::{Connection, Kind as Carried};
+use crate::process;
 use crate::transport::Transport;
-use crate::tunnel::{Client, Refused, Tunnel};
+use crate::tunnel::{Client, Refused, Tunnel, cut};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -61,14 +63,24 @@ pub async fn serve<T: Transport>(
                 continue;
             }
         };
+        // Whatever closes it from now on, the application sees that.
+        cut(&tcp, true);
+        let scarce = process::many_files(&tcp);
+        let Some(admitted) = client.meter().admit(Carried::Tcp, scarce) else {
+            continue;
+        };
+        let id = admitted.id();
         let (kind, shared, flows) = (Arc::clone(&kind), Arc::clone(&client), flows.clone());
         let via = via.clone();
-        client.spawn(async move {
+        let task = client.spawn(async move {
             let (flows, via) = (flows.as_deref(), via.as_deref());
-            if let Err(e) = connection(tcp, &kind, &shared, flows, via).await {
+            if let Err(e) = connection(tcp, &kind, &shared, flows, via, &admitted).await {
                 tracing::debug!("{peer}: {e:#}");
             }
         });
+        if let Some(task) = task {
+            client.meter().attach(id, task);
+        }
     }
 }
 
@@ -78,22 +90,51 @@ async fn connection<T: Transport>(
     client: &Client<T>,
     flows: Option<&Flows<T>>,
     via: Option<&Visitor>,
+    admitted: &Connection,
 ) -> Result<()> {
+    let (opened, early) = match open(&mut tcp, kind, client, flows, via, admitted).await {
+        Ok(Some(opened)) => opened,
+        // It has got the only answer that there is.
+        other => {
+            cut(&tcp, false);
+            return other.map(|_| ());
+        }
+    };
+    match opened {
+        Opened::Tunnel(tunnel) => tunnel.carry(tcp, early, Some(admitted)).await,
+        Opened::Visit(visit) => visit.carry(tcp, early, Some(admitted)).await,
+    }
+}
+
+/// Up to the tunnel, with what the application has already sent into it. None
+/// if it wanted none or cannot have one.
+async fn open<T: Transport>(
+    tcp: &mut TcpStream,
+    kind: &Kind,
+    client: &Client<T>,
+    flows: Option<&Flows<T>>,
+    via: Option<&Visitor>,
+    admitted: &Connection,
+) -> Result<Option<(Opened<T::Stream>, Vec<u8>)>> {
     tcp.set_nodelay(true)?;
     let (target, early) = match kind {
         Kind::Forward(target) => (target.clone(), Vec::new()),
         Kind::Socks5(login) => {
             let login = login.as_ref().map(|(n, p)| (n.as_str(), p.as_str()));
-            let request = timeout(HANDSHAKE_TIMEOUT, handshake(&mut tcp, login))
+            let request = timeout(HANDSHAKE_TIMEOUT, handshake(tcp, login))
                 .await
                 .context("the SOCKS5 handshake took too long")??;
             match request {
                 Request::Connect(target, early) => (target, early),
                 Request::Associate(port) => match flows {
-                    Some(flows) => return inbound_udp::associate(&mut tcp, port, flows).await,
+                    Some(flows) => {
+                        inbound_udp::associate(tcp, port, flows, admitted).await?;
+                        return Ok(None);
+                    }
                     None => {
                         let reply = Reply::CommandNotSupported.message();
-                        return Ok(tcp.write_all(&reply).await?);
+                        tcp.write_all(&reply).await?;
+                        return Ok(None);
                     }
                 },
             }
@@ -116,12 +157,8 @@ async fn connection<T: Transport>(
         };
         tcp.write_all(&reply.message()).await?;
     }
-    match opened {
-        Ok(Opened::Tunnel(tunnel)) => tunnel.run(tcp, early).await,
-        Ok(Opened::Visit(visit)) => visit.run(tcp, early).await,
-        // Reported above.
-        Err(_) => Ok(()),
-    }
+    // An error is reported above.
+    Ok(opened.ok().map(|opened| (opened, early)))
 }
 
 enum Opened<S> {

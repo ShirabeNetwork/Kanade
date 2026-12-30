@@ -11,6 +11,7 @@ use std::time::Duration;
 use common::{H3, NAME, Running, USER, echo, lossy, quic, server, slow_second};
 use h3::error::{Code, StreamError};
 use http::{Method, StatusCode};
+use kanade_client::config::Limits;
 use kanade_client::inbound::{self, Kind};
 use kanade_client::inbound_udp::{self, Flows, Listener};
 use kanade_client::recovery::{self, Status};
@@ -441,6 +442,141 @@ async fn udp_over_socks5() {
     assert_eq!(receive(&socket).await, packets[6]);
     assert!(stranger.try_recv(&mut [0; 9]).is_err());
     assert_eq!(client.open_tunnels().borrow().to_owned(), 1);
+}
+
+fn limited(server: &Running, limits: Limits) -> Arc<Client<H3>> {
+    let credentials = Credentials::new(USER.0, USER.1).unwrap();
+    let h3 = H3::new(server, server.address);
+    Arc::new(Client::limited(h3, credentials, limits))
+}
+
+/// Whether it still carries data.
+async fn works(tcp: &mut TcpStream) -> bool {
+    let mut back = [0; 5];
+    let there = async {
+        tcp.write_all(b"hello").await?;
+        tcp.read_exact(&mut back).await
+    };
+    let there = timeout(Duration::from_secs(5), there).await.unwrap();
+    there.is_ok() && back == *b"hello"
+}
+
+/// Its end has to look like a failure: data may be missing.
+async fn is_cut(tcp: &mut TcpStream) {
+    let read = timeout(Duration::from_secs(5), tcp.read(&mut [0; 9])).await;
+    let kind = read.unwrap().unwrap_err().kind();
+    assert_eq!(kind, std::io::ErrorKind::ConnectionReset);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_connection_takes_the_place_of_a_quiet_one() {
+    let server = server(true);
+    let limits = Limits {
+        connections: 2,
+        ..Limits::default()
+    };
+    let client = limited(&server, limits);
+    let kind = Kind::Forward(echo().await.to_string().parse().unwrap());
+    let forward = listen(kind, &client).await;
+    let mut quiet = TcpStream::connect(forward).await.unwrap();
+    let mut busy = TcpStream::connect(forward).await.unwrap();
+    assert!(works(&mut quiet).await && works(&mut busy).await);
+    match TcpStream::connect(forward).await {
+        Ok(mut refused) => is_cut(&mut refused).await,
+        // That was so fast that it never saw the connection.
+        Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset),
+    }
+    assert_eq!(client.stats().refused, 1);
+
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    assert!(works(&mut busy).await);
+    let mut new = TcpStream::connect(forward).await.unwrap();
+    assert!(works(&mut new).await && works(&mut busy).await);
+    is_cut(&mut quiet).await;
+    let stats = client.stats();
+    assert_eq!((stats.connections, stats.closed, stats.refused), (2, 1, 1));
+    // Each time there and back.
+    assert_eq!((stats.sent, stats.received), (25, 25));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_frees_everything_but_the_client() {
+    let server = server(true);
+    let client = limited(&server, Limits::default());
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let kind = Kind::Forward(target.local_addr().unwrap().to_string().parse().unwrap());
+    let forward = listen(kind, &client).await;
+    // One waits, and one has data that nobody reads.
+    let mut waits = TcpStream::connect(forward).await.unwrap();
+    let mut stalled = TcpStream::connect(forward).await.unwrap();
+    let (mut first, _) = target.accept().await.unwrap();
+    let (mut second, _) = target.accept().await.unwrap();
+    let data = vec![1; 30_000_000];
+    let fill = async { tokio::join!(first.write_all(&data), second.write_all(&data)) };
+    let _ = timeout(Duration::from_secs(1), fill).await;
+    let mut one = [0];
+    waits.read_exact(&mut one).await.unwrap();
+    stalled.read_exact(&mut one).await.unwrap();
+    let stats = client.stats();
+    assert_eq!(stats.connections, 2);
+    assert!(stats.buffered > 0, "{stats:?}");
+
+    assert_eq!(client.release(Duration::from_secs(60)).await, 0);
+    assert_eq!(client.release(Duration::ZERO).await, 2);
+    let stats = client.stats();
+    assert_eq!((stats.connections, stats.buffered, stats.closed), (0, 0, 2));
+    assert_eq!(*client.open_tunnels().borrow(), 0);
+    for tcp in [&mut waits, &mut stalled] {
+        // What had arrived before may still be there.
+        let rest = tcp.read_to_end(&mut Vec::new()).await;
+        let kind = rest.unwrap_err().kind();
+        assert_eq!(kind, std::io::ErrorKind::ConnectionReset);
+    }
+    // So does one that has no tunnel yet.
+    let socks = listen(Kind::Socks5(None), &client).await;
+    let mut new = TcpStream::connect(socks).await.unwrap();
+    while client.stats().connections == 0 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(client.release(Duration::ZERO).await, 1);
+    is_cut(&mut new).await;
+
+    let kind = Kind::Forward(echo().await.to_string().parse().unwrap());
+    let forward = listen(kind, &client).await;
+    assert!(works(&mut TcpStream::connect(forward).await.unwrap()).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_association_lives_as_long_as_its_packets() {
+    let server = server(true);
+    let limits = Limits {
+        idle_timeout: Some(Duration::from_millis(800)),
+        ..Limits::default()
+    };
+    let client = limited(&server, limits);
+    let socks = listen(Kind::Socks5(None), &client).await;
+    let (mut tcp, relay) = associate(socks, 0).await;
+    let socket = udp_socket(relay).await;
+    let packet = socks5_packet(udp_echo().await, b"hello");
+    for _ in 0..12 {
+        socket.send(&packet).await.unwrap();
+        assert_eq!(receive(&socket).await, packet);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    let stats = client.stats();
+    assert_eq!((stats.connections, stats.flows, stats.closed), (1, 1, 0));
+    // It ends without any packets.
+    let ended = timeout(Duration::from_secs(5), tcp.read(&mut [0; 9])).await;
+    assert_eq!(ended.unwrap().unwrap_or(0), 0);
+    let mut open = client.open_tunnels();
+    let closed = open.wait_for(|n| *n == 0);
+    timeout(Duration::from_secs(5), closed)
+        .await
+        .unwrap()
+        .unwrap();
+    // The flow may go first or with it.
+    assert!((1..=2).contains(&client.stats().closed));
 }
 
 /// `payload` behind the SOCKS5 header with `address`.

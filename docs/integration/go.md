@@ -9,13 +9,13 @@ For Go 1.22 or later with cgo, on Linux with glibc 2.34 or later (x64, arm64), m
 The module, in the directory of yours:
 
 ```sh
-go get github.com/ShirabeNetwork/Kanade/ffi/go@v0.4.0-beta
+go get github.com/ShirabeNetwork/Kanade/ffi/go@v0.4.1-beta
 ```
 
 And the library that it calls:
 
 ```sh
-version=0.4.0-beta
+version=0.4.1-beta
 target=linux-x64   # or linux-arm64, macos-arm64, macos-x64
 url=https://github.com/ShirabeNetwork/Kanade/releases/download/v$version
 curl -L -O $url/libkanade-$version-$target.tar.gz -O $url/SHA256SUMS
@@ -23,10 +23,10 @@ shasum -a 256 --check --ignore-missing SHA256SUMS
 tar xzf libkanade-$version-$target.tar.gz
 ```
 
-For Windows it is `libkanade-0.4.0-beta-windows-x64.zip`. Say where it is when you build:
+For Windows it is `libkanade-0.4.1-beta-windows-x64.zip`. Say where it is when you build:
 
 ```sh
-lib=$PWD/libkanade-0.4.0-beta-linux-x64/lib
+lib=$PWD/libkanade-0.4.1-beta-linux-x64/lib
 CGO_LDFLAGS="-L$lib -Wl,-rpath,$lib" go build
 ```
 
@@ -122,6 +122,7 @@ func main() {
 - `Config.Link` takes the server from a `kanade://` link instead.
 - `Config.Forward` and `Config.ForwardUDP` open ports that lead to one target each, for programs that know no SOCKS5. `client.Port(kanade.InboundForward, 0)` is the first of them.
 - `Socks5.Port` is 0 in the example, so the system chooses one that is free.
+- `Config.Limits` is for devices with little memory, [see below](#memory-and-connections).
 - `Config.File` reads a configuration file of `kanade-client`. Private networks need that.
 
 ## Errors
@@ -155,6 +156,16 @@ kanade.SetLog(kanade.LogInfo, func(level kanade.LogLevel, message string) {
 - A client connects again by itself after the network was gone.
 - `Stop` closes all connections and returns when that is done. All methods may be called at any time and from any goroutine, also after `Stop`.
 - A client that nobody stops runs until the program ends.
+
+### Memory and connections
+
+[What takes memory, and what the limits do](README.md#memory-and-connections). In Go they are in the configuration:
+
+```go
+config.Limits = kanade.Limits{Connections: 200, IdleTimeout: 10 * time.Minute, Memory: 64 << 20}
+```
+
+`client.Stats()` says how many connections and UDP flows are open and how much memory the process uses. `client.Release(time.Minute)` closes what has been quiet for a minute, and `client.Release(0)` everything. The client itself goes on. The memory of the process includes that of Go's own heap, so leave room for it.
 
 ## Ship it
 

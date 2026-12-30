@@ -65,12 +65,21 @@
 
 /// Tells the app where the client is and how it does.
 - (void)handleAppMessage:(NSData *)message completionHandler:(void (^)(NSData *))answer {
+    NSUInteger closed = 0;
+    if ([message isEqual:[@"release" dataUsingEncoding:NSUTF8StringEncoding]]) {
+        closed = [_client releaseConnectionsQuietFor:0];
+    }
     dispatch_async(_work, ^{
         Memory m = memory();
         answer([NSJSONSerialization dataWithJSONObject:@{
             @"socks5" : @([self->_client socks5PortAtIndex:0]),
             @"forward" : @([self->_client forwardPortAtIndex:0]),
             @"udp" : @([self->_client forwardUDPPortAtIndex:0]),
+            // Another one if iOS has ended it and started it again.
+            @"process" : @(getpid()),
+            @"connections" : @(self->_client.statistics.connections),
+            @"released" : @(closed),
+            @"client" : summary(self->_client),
             @"summary" : [NSString stringWithFormat:@"%lu checks, %lu failed, longest pause %.0f s, %.1f MB, at most %.1f of %.0f MB",
                                                     (unsigned long)self->_checks, (unsigned long)self->_failed, self->_pause, m.now, m.peak, m.limit],
         } options:0 error:nil]);

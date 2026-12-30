@@ -34,6 +34,13 @@ loss = "b2on"
 # For the formula kanade-beta, write kanade-beta in place of kanade.
 library = "libcronet.so"
 
+# Optional, for devices with little memory (0.4.1 or later). Closes the connections
+# that have been quiet the longest; applications see a reset. Default: no limits.
+# [limits]
+# connections = 200     # TCP connections + UDP flows at once
+# idle_seconds = 600    # also ends idle SSH, IMAP and similar
+# memory_mib = 64       # of the whole process, at least 16
+
 # Local SOCKS5 listener (TCP CONNECT + UDP ASSOCIATE)
 [[socks5]]
 listen = "127.0.0.1:1080"

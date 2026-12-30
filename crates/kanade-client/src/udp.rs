@@ -3,14 +3,15 @@
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
 
-use quinn_udp::{RecvMeta, Transmit, UdpSocketState};
+use quinn_udp::{BATCH_SIZE, RecvMeta, Transmit, UdpSocketState};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
 
 /// Holds the largest batch the kernel merges into one buffer.
 const RECV_BUFFER: usize = 64 * 1024;
-const RECV_BUFFERS: usize = 8;
+/// Apple's systems only fill one at a time.
+const RECV_BUFFERS: usize = if BATCH_SIZE < 8 { BATCH_SIZE } else { 8 };
 /// Chromium asks for about this much itself; the relay must not be worse.
 const SOCKET_BUFFER: usize = 4 << 20;
 
@@ -30,7 +31,8 @@ pub(crate) struct Buffers {
 impl Buffers {
     pub(crate) fn new() -> Self {
         Self {
-            data: vec![vec![0; RECV_BUFFER]; RECV_BUFFERS],
+            // Not as copies of one, which would use all of the memory at once.
+            data: (0..RECV_BUFFERS).map(|_| vec![0; RECV_BUFFER]).collect(),
             meta: [RecvMeta::default(); RECV_BUFFERS],
         }
     }

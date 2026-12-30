@@ -6,11 +6,11 @@ For iOS 15 or later and macOS 13 or later. Tested in a simulator and on a virtua
 
 ## Install
 
-In Xcode, *File › Add Package Dependencies…*, with the address `https://github.com/ShirabeNetwork/Kanade` and the exact version `0.4.0-beta`. Or in a `Package.swift`:
+In Xcode, *File › Add Package Dependencies…*, with the address `https://github.com/ShirabeNetwork/Kanade` and the exact version `0.4.1-beta`. Or in a `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/ShirabeNetwork/Kanade", exact: "0.4.0-beta"),
+    .package(url: "https://github.com/ShirabeNetwork/Kanade", exact: "0.4.1-beta"),
 ],
 targets: [
     .target(name: "App", dependencies: [.product(name: "Kanade", package: "Kanade")]),
@@ -121,6 +121,7 @@ With HTTPS that does not work as it is, because the certificate is for another n
 
 - `configuration.link` takes the server from a `kanade://` link instead.
 - `configuration.forwardUDP` opens a port for UDP.
+- `configuration.limits` says when to close connections, [see below](#memory-and-connections).
 - `configuration.file` reads a configuration file of `kanade-client`. Private networks need that.
 
 ## Errors
@@ -155,6 +156,32 @@ KanadeClient.setLogLevel(.info) { level, message in
 - A client connects again by itself after the network was gone or changed.
 - `stop()` closes all connections and returns when that is done. All methods block and may be called on any thread; keep them off the main one.
 - A client also ends when nothing refers to it any more.
+
+### Memory and connections
+
+[What takes memory, and what the limits do](README.md#memory-and-connections). iOS says how much a process may use, and a client keeps to that by itself: it closes quiet connections long before iOS would end your app or your extension. You can set less, and other limits:
+
+```swift
+configuration.limits.memory = 40 << 20    // of the whole process, in bytes
+configuration.limits.connections = 200
+configuration.limits.idleTimeout = 600    // seconds
+```
+
+`client.statistics` says how many connections and UDP flows are open, how much memory the process uses, and what its limit is.
+
+iOS also tells every process when the whole phone needs memory. That is the moment to close what is not in use:
+
+```swift
+let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: queue)
+pressure.setEventHandler { [weak self] in
+    // Quiet for a minute, or everything.
+    let closed = self?.client?.releaseConnections(quietFor: pressure.data.contains(.critical) ? 0 : 60)
+    print("closed \(closed ?? 0) connections")
+}
+pressure.resume()
+```
+
+In `Tunnel` above, this belongs into `restart`, and `pressure` into a property next to `client`. `releaseConnections(quietFor:)` returns when the memory is free, usually after some milliseconds and at most after about a second.
 
 ### In the background of iOS
 
@@ -236,7 +263,7 @@ This is not yet a VPN for the whole phone. For that, something of yours has to r
   ```
 
   No app with kanade has been through the review of the App Store yet.
-- **Licences.** Your app has to pass on those in `licenses/` of [`libkanade-0.4.0-beta-ios-arm64.tar.gz`](https://github.com/ShirabeNetwork/Kanade/releases/tag/v0.4.0-beta).
+- **Licences.** Your app has to pass on those in `licenses/` of [`libkanade-0.4.1-beta-ios-arm64.tar.gz`](https://github.com/ShirabeNetwork/Kanade/releases/tag/v0.4.1-beta).
 
 ## When it does not work
 

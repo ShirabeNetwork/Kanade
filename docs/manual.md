@@ -82,7 +82,7 @@ kanade-server --config server.toml --link proxy.example.org   # print links for 
 
 | Key | Default | Meaning |
 |---|---|---|
-| `min_version` | required | `"0.3.0"` (compatibility floor), `"0.3.1"`, or `"0.4.0"` for this release. |
+| `min_version` | required | `"0.3.0"` (compatibility floor), `"0.3.1"`, `"0.4.0"`, or `"0.4.1"` for this release. |
 | `listen` | required | Loopback UDP address with a fixed, nonzero port distinct from `front.port`. |
 | `front.port` | required | Public UDP port of the HTTP/3 Envoy service. |
 | `front.socket` | required | Absolute path for the private HTTP/2 Unix socket. See [service permissions](../skills/kanade/references/dual-envoy.md). |
@@ -193,7 +193,7 @@ kanade-client --config client.toml
 
 | Key | Default | Meaning |
 |---|---|---|
-| `min_version` | required | `"0.3.0"` (compatibility floor), `"0.3.1"` or `"0.4.0"`, including when using `--from-uri`. |
+| `min_version` | required | `"0.3.0"` (compatibility floor), `"0.3.1"`, `"0.4.0"` or `"0.4.1"`, including when using `--from-uri`. |
 | `server.name` | required | Domain name to connect to. It must be in the server's certificate unless `server.sni` is set. With `server.sni`, an IP address will do. |
 | `server.port` | `443` | |
 | `server.ip` | resolve the name | Address to connect to. |
@@ -203,6 +203,9 @@ kanade-client --config client.toml
 | `server.ca` | the system's or Chromium's | PEM file with the only roots to trust. Needs a libcronet with `Cronet_CreateCertVerifierWithRootCerts`. |
 | `transport.loss` | `"b2on"` | `"b2on"` or `"b2on+recovery"`. The old `"recovery"` value is rejected. |
 | `cronet.library` | required | Path of the shared library. |
+| `limits.connections` | none | The most TCP connections and UDP flows of applications at once. See **Limits** below. |
+| `limits.idle_seconds` | none | Close those without a byte in either direction for this long. |
+| `limits.memory_mib` | none | How much memory the process may use, at least 16. |
 | `socks5[].listen` | | Address for a SOCKS5 listener. |
 | `socks5[].username`, `socks5[].password` | none | Demand this login. |
 | `forward[].listen`, `forward[].target` | | Carry every connection to `listen` to the TCP address `target`. |
@@ -246,6 +249,20 @@ SOCKS5 supports CONNECT and UDP ASSOCIATE, not BIND. Applications should send na
 Packets for addresses, IPv4 and IPv6, leave the server from the same port as long as the application sends them from the same port, and whatever arrives there goes back to the application, from whomever it is. To peers this is a full-cone NAT, so games, calls and other programs that connect to each other directly can do so, unless the server is behind a NAT or a firewall of its own. Each target that is given as a name has another port, on which only it can answer. A server that does not have [bound flows](#bound-flows) gets one flow per target for addresses as well.
 
 At most 256 flows are open at once, of all applications together, because the server allows 512 requests per connection and TCP needs some of them. When there are more, the one that has been quiet for the longest makes room if that is at least two seconds. A flow without packets ends after two and a half minutes.
+
+**Limits.** They are for a small device, such as a router or a phone; a computer needs none. A client that comes to one closes connections, those that have been quiet for the longest first:
+
+- One more than `connections` takes the place of one that has been quiet for at least two seconds. If all are busy, the new one is refused.
+- `idle_seconds` also ends connections that are only waiting, such as a terminal or a mailbox that waits for mail. Five minutes or more is what these expect, because most NATs do the same.
+- From three quarters of `memory_mib` on, buffers get smaller, and a quarter of the connections that have been quiet for a minute is closed at a time. From nine tenths on, two seconds are enough, and a new connection only takes the place of another.
+
+Without any setting, new connections also take the place of quiet ones when three quarters of the files are open that the system allows. The program asks for 10,240 at its start, if it had fewer.
+
+An application sees a connection that the client closes as reset, not as ended, so it never takes a part of a file for the whole. The connection to the server stays open.
+
+A connection has buffers only while data is on its way. When an application does not read, its connection stops too, and the server with it. What Chromium has received until then stays in memory, at most 15 MB for all connections together. Several applications that do not read, or only slowly, can fill these, and then nothing arrives for anybody until they have read enough.
+
+So when two or more leave something unread while others are active, the client asks the server for a sign of life, at most every two seconds. If none comes for three seconds, it closes half of the connections whose applications have not read anything for that long, those that have waited the longest first, and the same again every second until the server answers. After five seconds, this also closes connections whose applications read slowly. For ten seconds after that, it asks again after one second and waits only one second, because those that are left may take the room as well. One connection alone cannot take all of it, so the last one always stays.
 
 A listener without a login on an address other than loopback lets the whole network use your server. The client warns about it.
 

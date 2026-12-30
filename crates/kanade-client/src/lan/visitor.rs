@@ -7,16 +7,16 @@ use anyhow::{Context, Result, bail};
 use kanade_proto::lan::{self, PublicKey, Reply, Request};
 use kanade_proto::pairing::Token;
 use kanade_proto::{datagram, target::Target};
-use socket2::SockRef;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, copy_bidirectional_with_sizes};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
-use super::{BUFFER, Cipher, Device, HANDSHAKE_TIMEOUT, Session, nobody};
+use super::{Cipher, Device, HANDSHAKE_TIMEOUT, Session, nobody};
+use crate::meter::{Connection, Data, Meter};
 use crate::transport::Transport;
-use crate::tunnel::{Client, Flow, Refused};
+use crate::tunnel::{Client, Flow, Refused, cut, download, upload};
 
 /// Longer than the gateway takes to connect.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -37,7 +37,10 @@ impl std::fmt::Debug for Visitor {
 
 /// A TCP connection in the other network.
 #[derive(Debug)]
-pub struct Visit(Box<TlsStream<DuplexStream>>);
+pub struct Visit {
+    stream: Box<TlsStream<DuplexStream>>,
+    meter: Arc<Meter>,
+}
 
 impl Visitor {
     /// To the gateway with this ID and key.
@@ -100,7 +103,10 @@ impl Visitor {
             packets: None,
         };
         let call = self.call(client, request).await?;
-        Ok(Visit(Box::new(call)))
+        Ok(Visit {
+            stream: Box::new(call),
+            meter: Arc::clone(client.meter()),
+        })
     }
 
     /// A UDP flow, with the [`Session`] that its packets need.
@@ -131,18 +137,26 @@ impl Visitor {
 impl Visit {
     /// Copy both ways until both directions have ended or one has failed.
     /// `early` came from `local` before the connection was open.
-    pub async fn run(mut self, mut local: TcpStream, early: Vec<u8>) -> Result<()> {
-        let result = async {
-            self.0.write_all(&early).await?;
-            self.0.flush().await?;
-            copy_bidirectional_with_sizes(&mut self.0, &mut local, BUFFER, BUFFER).await
-        };
-        if let Err(e) = result.await {
-            // A plain close would tell the application that it has
-            // everything.
-            let _ = SockRef::from(&local).set_linger(Some(Duration::ZERO));
-            return Err(e.into());
-        }
+    pub async fn run(self, local: TcpStream, early: Vec<u8>) -> Result<()> {
+        self.carry(local, early, None).await
+    }
+
+    pub(crate) async fn carry(
+        self,
+        mut local: TcpStream,
+        early: Vec<u8>,
+        connection: Option<&Connection>,
+    ) -> Result<()> {
+        cut(&local, true);
+        let (mut from_app, mut to_app) = local.split();
+        let (mut from_gateway, mut to_gateway) = tokio::io::split(self.stream);
+        let early = Data::new(early, &self.meter);
+        let late = Data::new(Vec::new(), &self.meter);
+        tokio::try_join!(
+            upload(early, &mut from_app, &mut to_gateway, None, connection),
+            download(late, &mut from_gateway, &mut to_app, None, connection),
+        )?;
+        cut(&local, false);
         Ok(())
     }
 }
