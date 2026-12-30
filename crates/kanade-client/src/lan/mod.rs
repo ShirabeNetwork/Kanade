@@ -13,6 +13,7 @@ pub mod visitor;
 
 use std::io::Write;
 use std::path::Path;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -45,11 +46,30 @@ const BUFFER: usize = 64 * 1024;
 /// UDP packets sealed and sent together.
 const BATCH: usize = 32;
 
-/// This device's key.
-#[derive(Debug, Clone)]
+/// This device's key. As text, it is the private half: keep it like a
+/// password.
+#[derive(Clone)]
 pub struct Device {
     key: Arc<CertifiedKey>,
     public: PublicKey,
+    seed: [u8; 32],
+}
+
+impl std::fmt::Debug for Device {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Device").field(&self.public).finish()
+    }
+}
+
+impl FromStr for Device {
+    type Err = anyhow::Error;
+
+    /// What [`secret`](Device::secret) returned.
+    fn from_str(text: &str) -> Result<Self> {
+        // 32 bytes in hexadecimal, like the public half.
+        let seed: PublicKey = text.trim().parse().context("not a device key")?;
+        Self::new(&seed.0)
+    }
 }
 
 impl Device {
@@ -64,24 +84,31 @@ impl Device {
         Ok(Self {
             key: Arc::new(key),
             public,
+            seed: *seed,
         })
+    }
+
+    /// Make a new key.
+    pub fn generate() -> Result<Self> {
+        Self::new(&kanade_link::random())
+    }
+
+    /// The private half, for a safe place on this device: 64 digits.
+    pub fn secret(&self) -> String {
+        PublicKey(self.seed).to_string()
     }
 
     /// Read the file that [`create`](Self::create) wrote.
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("cannot read {}", path.display()))?;
-        // 32 bytes in hexadecimal, like the public half.
-        let seed: PublicKey = text
-            .trim()
-            .parse()
-            .with_context(|| format!("{} has no device key", path.display()))?;
-        Self::new(&seed.0)
+        text.parse()
+            .with_context(|| format!("{} has no device key", path.display()))
     }
 
     /// Make a key and write it to a new file that only its owner may read.
     pub fn create(path: &Path) -> Result<Self> {
-        let seed = kanade_link::random();
+        let device = Self::generate()?;
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -89,8 +116,8 @@ impl Device {
         let mut file = options
             .open(path)
             .with_context(|| format!("cannot create {}", path.display()))?;
-        writeln!(file, "{}", PublicKey(seed))?;
-        Self::new(&seed)
+        writeln!(file, "{}", device.secret())?;
+        Ok(device)
     }
 
     /// What others put into their configuration.
@@ -402,6 +429,18 @@ mod tests {
         std::fs::write(&path, "nothing").unwrap();
         assert!(Device::load(&path).is_err());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_key_is_only_shown_when_asked_for() {
+        let device = Device::generate().unwrap();
+        let secret = device.secret();
+        let again: Device = secret.parse().unwrap();
+        assert_eq!(again.public(), device.public());
+        assert!(!format!("{device:?}").contains(&secret));
+        let error = secret[1..].parse::<Device>().unwrap_err();
+        assert!(!format!("{error:#}").contains(&secret[1..]));
+        assert_ne!(Device::generate().unwrap().public(), device.public());
     }
 
     #[test]

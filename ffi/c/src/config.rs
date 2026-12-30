@@ -4,7 +4,10 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::time::Duration;
 
-use kanade_client::config::{self, Forward, Limits, Loss, Server, Socks5};
+use kanade_client::config::{
+    self, Device, Forward, Gateway, Limits, Loss, Network, Server, Socks5,
+};
+use kanade_client::lan;
 use kanade_proto::target::Target;
 use kanade_proto::uri::KanadeUri;
 
@@ -99,8 +102,10 @@ impl Config {
         self.0.cronet.library = path.unwrap_or_default().into();
     }
 
+    /// `via` is the ID of a private network, here and below.
     pub fn add_socks5(
         &mut self,
+        via: Option<&str>,
         ip: &str,
         port: u16,
         login: (Option<&str>, Option<&str>),
@@ -113,18 +118,21 @@ impl Config {
         }
         socks5.username = login.0.map(str::to_owned);
         socks5.password = login.1.map(str::to_owned);
+        socks5.via = via.map(str::to_owned);
         self.0.socks5.push(socks5);
         Ok(())
     }
 
     pub fn add_forward(
         &mut self,
+        via: Option<&str>,
         ip: &str,
         port: u16,
         target: &str,
         udp: bool,
     ) -> Result<(), Failure> {
-        let forward = Forward::new(address(ip, port)?, target);
+        let mut forward = Forward::new(address(ip, port)?, target);
+        forward.via = via.map(str::to_owned);
         target
             .parse::<Target>()
             .map_err(|_| Failure::argument("target is not host:port"))?;
@@ -135,6 +143,44 @@ impl Config {
         };
         forwards.push(forward);
         Ok(())
+    }
+
+    pub fn set_device_key(&mut self, key: &str) -> Result<(), Failure> {
+        let device: lan::Device = key
+            .parse()
+            .map_err(|_| Failure::argument("no device key"))?;
+        self.0.device = Some(Device::Key(device));
+        Ok(())
+    }
+
+    pub fn add_network(&mut self, id: &str, key: &str) {
+        self.0.network.push(Network {
+            id: id.to_owned(),
+            key: key.to_owned(),
+        });
+    }
+
+    pub fn set_gateway(&mut self, id: &str) {
+        self.0.gateway = Some(Gateway::new(id));
+    }
+
+    /// `allow` has the rules with spaces in between.
+    pub fn add_visitor(&mut self, name: &str, key: &str, allow: &str) -> Result<(), Failure> {
+        let gateway = self.0.gateway.take();
+        let gateway = gateway.ok_or_else(|| Failure::argument("there is no gateway"))?;
+        self.0.gateway = Some(gateway.visitor(name, key, allow.split_whitespace()));
+        Ok(())
+    }
+
+    /// The private network behind each inbound, for each kind in the order of
+    /// `kanade_inbound`.
+    pub fn networks(&self) -> [Vec<Option<String>>; 3] {
+        let forwards = |all: &[Forward]| all.iter().map(|f| f.via.clone()).collect();
+        [
+            self.0.socks5.iter().map(|s| s.via.clone()).collect(),
+            forwards(&self.0.forward),
+            forwards(&self.0.forward_udp),
+        ]
     }
 
     /// A copy with everything that a client needs.

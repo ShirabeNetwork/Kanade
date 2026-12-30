@@ -42,10 +42,24 @@ pub struct Config {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Device {
+#[serde(from = "DeviceInFile")]
+pub enum Device {
     /// The file with its key, from `--device-key`.
-    pub key: PathBuf,
+    File(PathBuf),
+    /// The key itself.
+    Key(crate::lan::Device),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeviceInFile {
+    key: PathBuf,
+}
+
+impl From<DeviceInFile> for Device {
+    fn from(file: DeviceInFile) -> Self {
+        Self::File(file.key)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -84,20 +98,44 @@ pub struct Visitor {
 
 fn public_key(text: &str) -> Result<PublicKey> {
     text.parse::<PublicKey>()
-        .context("the key must be the 64 digits that --device-key prints on the other device")
+        .context("the key must be the public key of the other device, which has 64 digits")
 }
 
 impl Gateway {
+    /// Without visitors.
+    pub fn new(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            visitor: Vec::new(),
+        }
+    }
+
+    /// Let the device with the public key `key` reach what is in `allow`, and
+    /// nothing else. The name is for the log.
+    pub fn visitor<T: Into<String>>(
+        mut self,
+        name: impl Into<String>,
+        key: impl Into<String>,
+        allow: impl IntoIterator<Item = T>,
+    ) -> Self {
+        self.visitor.push(Visitor {
+            name: name.into(),
+            key: key.into(),
+            allow: allow.into_iter().map(Into::into).collect(),
+        });
+        self
+    }
+
     pub(crate) fn guests(&self) -> Result<Vec<Guest>> {
         let guest = |visitor: &Visitor| -> Result<Guest> {
             let rules = visitor.allow.iter().map(|rule| {
                 rule.parse::<Rule>()
-                    .with_context(|| format!("gateway.visitor {:?}: {rule:?}", visitor.name))
+                    .with_context(|| format!("visitor {:?}: {rule:?}", visitor.name))
             });
             Ok(Guest {
                 name: visitor.name.clone(),
                 key: public_key(&visitor.key)
-                    .with_context(|| format!("gateway.visitor {:?}", visitor.name))?,
+                    .with_context(|| format!("visitor {:?}", visitor.name))?,
                 rules: rules.collect::<Result<_>>()?,
             })
         };
@@ -373,10 +411,14 @@ impl Config {
         config.check()?;
         // Paths are relative to the file that names them.
         if let Some(directory) = path.parent() {
+            let key = match &mut config.device {
+                Some(Device::File(key)) => Some(key),
+                _ => None,
+            };
             let files = [
                 Some(&mut config.cronet.library),
                 config.server.ca.as_mut(),
-                config.device.as_mut().map(|d| &mut d.key),
+                key,
             ];
             for file in files.into_iter().flatten() {
                 *file = directory.join(&file);
@@ -458,7 +500,7 @@ impl Config {
                 || !(self.socks5.is_empty()
                     && self.forward.is_empty()
                     && self.forward_udp.is_empty()),
-            "nothing to listen on: add a [[socks5]], [[forward]] or [[forward_udp]] section"
+            "nothing to listen on: a client needs a socks5, forward or forward_udp, unless it is a gateway"
         );
         ensure!(
             !(1..Limits::MIN_MEMORY).contains(&self.limits.memory),
@@ -487,7 +529,7 @@ impl Config {
     fn check_networks(&self) -> Result<()> {
         ensure!(
             self.device.is_some() || (self.network.is_empty() && self.gateway.is_none()),
-            "[[network]] and [gateway] need a [device] section with a key"
+            "private networks need the key of this device"
         );
         let gateways = self.gateway.iter().map(|g| &g.id);
         for id in self.network.iter().map(|n| &n.id).chain(gateways) {
@@ -510,16 +552,13 @@ impl Config {
         for via in ways.chain(self.socks5.iter().map(|s| &s.via)).flatten() {
             ensure!(
                 ids.contains(via.as_str()),
-                "via = {via:?}: there is no [[network]] with this ID"
+                "via = {via:?}: there is no network with this ID"
             );
         }
         if let Some(gateway) = &self.gateway {
             let guests = gateway.guests()?;
             let keys: HashSet<_> = guests.iter().map(|g| g.key).collect();
-            ensure!(
-                keys.len() == guests.len(),
-                "two gateway.visitor sections have the same key"
-            );
+            ensure!(keys.len() == guests.len(), "two visitors have the same key");
         }
         Ok(())
     }
@@ -639,6 +678,10 @@ mod tests {
         let guests = config.gateway.unwrap().guests().unwrap();
         assert_eq!(guests[0].key, key.parse().unwrap());
         assert_eq!(guests[0].rules.len(), 1);
+
+        assert!(
+            matches!(config.device, Some(Device::File(path)) if path == Path::new("device.key"))
+        );
 
         // A gateway need not listen on anything.
         let text = MINIMAL.replace("[[socks5]]\n        listen = \"127.0.0.1:1080\"", "");

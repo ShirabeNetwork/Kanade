@@ -82,7 +82,7 @@ enum {
     KANADE_ERROR_INTERNAL = 7
 };
 
-/* Free a message. */
+/* Free a message or a key. */
 KANADE_API void kanade_string_free(char *text);
 
 /* --- Configuration ------------------------------------------------------- */
@@ -90,11 +90,12 @@ KANADE_API void kanade_string_free(char *text);
 /* Settings for clients. You free it, also after it has been used. */
 typedef struct kanade_config kanade_config;
 
-/* Without any settings. A client needs a server and something to listen on. */
+/* Without any settings. A client needs a server and something to do: inbounds,
+ * which are ports for applications, or private networks. */
 KANADE_API kanade_config *kanade_config_new(void);
 
-/* Everything from a configuration file of kanade-client. This is the only way
- * to private networks for now. The functions below can change it further. */
+/* Everything from a configuration file of kanade-client. The functions below can
+ * do the same without a file, and can change it further. */
 KANADE_API kanade_status kanade_config_load(const char *path, kanade_config **config, char **error);
 
 KANADE_API void kanade_config_free(kanade_config *config);
@@ -168,6 +169,61 @@ KANADE_API kanade_status kanade_config_add_forward(kanade_config *config, const 
 KANADE_API kanade_status kanade_config_add_forward_udp(kanade_config *config, const char *address, uint16_t port,
                                                        const char *target);
 
+/* --- Private networks ---------------------------------------------------- */
+
+/* A client inside of a private network, its gateway, lets chosen devices, the
+ * visitors, reach chosen addresses there. It opens no port to the outside: both
+ * only connect to the server, which has to allow it to their users.
+ *
+ *     // The visitor. Its port 8080 leads to the web page of the router there.
+ *     kanade_config_set_device_key(config, key);
+ *     kanade_config_add_network(config, "home", gateway_key);
+ *     kanade_config_add_forward_via(config, "home", "127.0.0.1", 8080, "192.168.1.1:80");
+ *
+ *     // The gateway, which lets it.
+ *     kanade_config_set_device_key(config, key);
+ *     kanade_config_set_gateway(config, "home");
+ *     kanade_config_add_visitor(config, "laptop", laptop_key, "tcp://192.168.1.1:80");
+ *
+ * kanade_start() says what is wrong with these settings. */
+
+/* A new key for this device, 64 digits. It is a secret: make it once and keep it
+ * where the system keeps passwords. NULL if that fails. You free it. */
+KANADE_API char *kanade_device_key_new(void);
+
+/* The public half of a device key, which others need to know this device. NULL
+ * if `key` is not one. You free it. */
+KANADE_API char *kanade_device_key_public(const char *key);
+
+/* Who this device is to gateways and visitors: a key from
+ * kanade_device_key_new(). */
+KANADE_API kanade_status kanade_config_set_device_key(kanade_config *config, const char *key);
+
+/* Visit a private network: the ID of its gateway, and the public key of that
+ * device. What goes there is up to the next three functions. */
+KANADE_API kanade_status kanade_config_add_network(kanade_config *config, const char *id, const char *key);
+
+/* As without `_via`, but everything that arrives goes into the private network
+ * with the ID `network`, and nothing to the internet. Targets are IPv4 addresses
+ * there. NULL is the same as without. */
+KANADE_API kanade_status kanade_config_add_socks5_via(kanade_config *config, const char *network, const char *address,
+                                                      uint16_t port, const char *username, const char *password);
+KANADE_API kanade_status kanade_config_add_forward_via(kanade_config *config, const char *network, const char *address,
+                                                       uint16_t port, const char *target);
+KANADE_API kanade_status kanade_config_add_forward_udp_via(kanade_config *config, const char *network,
+                                                           const char *address, uint16_t port, const char *target);
+
+/* Be the gateway with this ID, of up to 63 lowercase letters, digits and hyphens,
+ * without visitors yet. A gateway does not need any inbounds. */
+KANADE_API kanade_status kanade_config_set_gateway(kanade_config *config, const char *id);
+
+/* Let the device with the public key `key` reach what is in `allow`, and nothing
+ * else: rules with spaces in between, each of which is a protocol, an IPv4
+ * address or network, and a port or `*`, such as "tcp://192.168.1.16/28:443". The
+ * name is for the log. */
+KANADE_API kanade_status kanade_config_add_visitor(kanade_config *config, const char *name, const char *key,
+                                                   const char *allow);
+
 /* --- Client -------------------------------------------------------------- */
 
 typedef struct kanade_client kanade_client;
@@ -196,6 +252,11 @@ enum {
 /* The port of the first (`index` 0), second, ... listener of a kind, in the
  * order they were added. 0 if there is none. */
 KANADE_API uint16_t kanade_port(const kanade_client *client, kanade_inbound kind, size_t index);
+
+/* The same among those that lead into the private network with the ID `network`,
+ * or for NULL among those that do not lead into any. */
+KANADE_API uint16_t kanade_port_via(const kanade_client *client, const char *network, kanade_inbound kind,
+                                    size_t index);
 
 /* What a client does and holds at the moment. */
 typedef struct kanade_stats {

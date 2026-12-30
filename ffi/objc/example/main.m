@@ -26,13 +26,10 @@ int main(void) {
         server.port = (uint16_t)(get("KANADE_PORT") ?: @"443").intValue;
         server.ip = get("KANADE_IP");
         server.ca = path("KANADE_CA");
-        KNDConfiguration *configuration = [KNDConfiguration new];
-        configuration.server = server;
-        configuration.libcronet = path("KANADE_LIBCRONET");
-        configuration.socks5 = @[ [KNDSocks5 new] ];
+        KNDClientBuilder *builder = [[[KNDClientBuilder new] server:server] proxy:[[KNDInbounds new] socks5WithPort:0]];
 
         NSError *error;
-        KNDClient *client = [[KNDClient alloc] initWithConfiguration:configuration timeout:10 error:&error];
+        KNDClient *client = [[builder libcronet:path("KANADE_LIBCRONET")] startWithTimeout:10 error:&error];
         if (!client) {
             printf("error %ld: %s\n", (long)error.code, error.localizedDescription.UTF8String);
             return 1;

@@ -1,5 +1,11 @@
 // Package kanade runs a kanade client inside of a program: a SOCKS5 proxy, or
-// ports that lead to one target each, whose traffic goes through a server.
+// ports that lead to one target each, whose traffic goes through a server to
+// the internet or into a private network.
+//
+//	client, err := kanade.NewBuilder().
+//		Server(kanade.Server{Name: "proxy.example.org", Username: "alice", Password: password}).
+//		Proxy(kanade.NewInbounds().Socks5(kanade.Socks5{Port: 1080})).
+//		Start(10 * time.Second)
 //
 // Experimental: this may still change in incompatible ways before 1.0.
 //
@@ -30,6 +36,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"time"
 	"unsafe"
@@ -79,14 +86,119 @@ type Forward struct {
 	Address string
 	Port    uint16
 	// Target is a name or an address with a port as the server sees it, such
-	// as "example.net:22".
+	// as "example.net:22". In a private network it is an IPv4 address.
 	Target string
+}
+
+// Inbounds are ports of this device for its applications. What they lead to
+// depends on where they are given: to Builder.Proxy or to PrivateNet.Network.
+type Inbounds struct {
+	socks5     []Socks5
+	forward    []Forward
+	forwardUDP []Forward
+}
+
+// NewInbounds returns none yet.
+func NewInbounds() *Inbounds { return &Inbounds{} }
+
+// Socks5 adds a SOCKS5 proxy for TCP and UDP.
+func (i *Inbounds) Socks5(socks5 Socks5) *Inbounds {
+	i.socks5 = append(i.socks5, socks5)
+	return i
+}
+
+// Forward adds a TCP port that leads to one target.
+func (i *Inbounds) Forward(forward Forward) *Inbounds {
+	i.forward = append(i.forward, forward)
+	return i
+}
+
+// ForwardUDP adds the same for UDP.
+func (i *Inbounds) ForwardUDP(forward Forward) *Inbounds {
+	i.forwardUDP = append(i.forwardUDP, forward)
+	return i
+}
+
+// PrivateNet is what a client has to do with private networks: visit them, or
+// let others into the one that this device is in. No port to the outside is
+// open for that; both sides only connect to the server, which has to allow it.
+type PrivateNet struct {
+	deviceKey string
+	networks  []network
+	gateway   *Gateway
+}
+
+type network struct {
+	id, key  string
+	inbounds *Inbounds
+}
+
+// NewPrivateNet takes the key from NewDeviceKey, which is how others recognize
+// this device.
+func NewPrivateNet(deviceKey string) *PrivateNet { return &PrivateNet{deviceKey: deviceKey} }
+
+// Network visits the network behind the gateway with this ID and this public
+// key. Everything that arrives at the inbounds goes into it, and nothing to the
+// internet.
+func (p *PrivateNet) Network(id, key string, inbounds *Inbounds) *PrivateNet {
+	p.networks = append(p.networks, network{id, key, inbounds})
+	return p
+}
+
+// Gateway lets others into the network that this device is in.
+func (p *PrivateNet) Gateway(gateway *Gateway) *PrivateNet {
+	p.gateway = gateway
+	return p
+}
+
+// Gateway says who may come into the network that this device is in.
+type Gateway struct {
+	id       string
+	visitors []visitor
+}
+
+type visitor struct{ name, key, allow string }
+
+// NewGateway lets nobody in yet. The ID has up to 63 lowercase letters, digits
+// and hyphens.
+func NewGateway(id string) *Gateway { return &Gateway{id: id} }
+
+// Visitor lets the device with this public key reach what the rules allow, and
+// nothing else. A rule is a protocol, an IPv4 address or network, and a port or
+// *, such as "tcp://192.168.1.1:80" or "udp://192.168.1.16/28:*". The name is
+// for the log.
+func (g *Gateway) Visitor(name, key string, allow ...string) *Gateway {
+	g.visitors = append(g.visitors, visitor{name, key, strings.Join(allow, " ")})
+	return g
+}
+
+// NewDeviceKey makes a key for PrivateNet. It is a secret: make it once for
+// each device and keep it where the system keeps passwords.
+func NewDeviceKey() (string, error) {
+	key := C.kanade_device_key_new()
+	if key == nil {
+		return "", &Error{Internal, "cannot make a key"}
+	}
+	defer C.kanade_string_free(key)
+	return C.GoString(key), nil
+}
+
+// PublicKey is the half of a device key that others need to know this device.
+func PublicKey(deviceKey string) (string, error) {
+	text := C.CString(deviceKey)
+	defer C.free(unsafe.Pointer(text))
+	key := C.kanade_device_key_public(text)
+	if key == nil {
+		return "", &Error{InvalidArgument, "this is not a device key"}
+	}
+	defer C.kanade_string_free(key)
+	return C.GoString(key), nil
 }
 
 // Limits are for a device with little memory. A client that comes to one closes
 // connections and UDP flows, those that have been quiet the longest first, and
-// applications see that they have been cut. 0 leaves what File says, or else no
-// limit, except that iOS sets one for the memory.
+// applications see that they have been cut. 0 leaves what a file says, or else
+// no limit, except that iOS sets one for the memory.
 type Limits struct {
 	// Connections is the most of both at once. One more takes the place of a
 	// quiet one, or is refused if there is none.
@@ -98,25 +210,70 @@ type Limits struct {
 	Memory uint64
 }
 
-// Config is what a client needs: a server, from any of File, Link and Server,
-// and something to listen on.
-type Config struct {
-	// File is a configuration file of kanade-client. It is the only way to
-	// private networks for now. The other settings change it further.
-	File string
-	// Link is a kanade:// link with a server.
-	Link   string
-	Server Server
-	Loss   Loss
-	Limits Limits
-	// Libcronet is the shared library, by default the one next to libkanade.
-	// It becomes a part of the process, so never take the path from somebody
-	// you do not trust.
-	Libcronet string
+// Builder puts a client together. Every step is optional, but there must be a
+// server, from Server or Link, and something to do: a proxy or a private
+// network. What is wrong with the settings, Start says.
+type Builder struct {
+	file, link, libcronet string
+	server                Server
+	loss                  *Loss
+	limits                Limits
+	proxy                 *Inbounds
+	privateNet            *PrivateNet
+}
 
-	Socks5     []Socks5
-	Forward    []Forward
-	ForwardUDP []Forward
+// NewBuilder returns one without any settings.
+func NewBuilder() *Builder { return &Builder{} }
+
+// Server sets the server.
+func (b *Builder) Server(server Server) *Builder {
+	b.server = server
+	return b
+}
+
+// Link takes the server from a kanade:// link.
+func (b *Builder) Link(link string) *Builder {
+	b.link = link
+	return b
+}
+
+// Proxy leads applications through the server to the internet.
+func (b *Builder) Proxy(inbounds *Inbounds) *Builder {
+	b.proxy = inbounds
+	return b
+}
+
+// PrivateNet visits private networks, or lets others into this one.
+func (b *Builder) PrivateNet(net *PrivateNet) *Builder {
+	b.privateNet = net
+	return b
+}
+
+// Loss sets what makes uploads survive packet loss.
+func (b *Builder) Loss(loss Loss) *Builder {
+	b.loss = &loss
+	return b
+}
+
+// Limits says when to close connections.
+func (b *Builder) Limits(limits Limits) *Builder {
+	b.limits = limits
+	return b
+}
+
+// Libcronet is the shared library, by default the one next to libkanade. It
+// becomes a part of the process, so never take the path from somebody you do
+// not trust.
+func (b *Builder) Libcronet(path string) *Builder {
+	b.libcronet = path
+	return b
+}
+
+// File reads a configuration file of the program kanade-client first. All other
+// steps change it further.
+func (b *Builder) File(path string) *Builder {
+	b.file = path
+	return b
 }
 
 // Status says what went wrong.
@@ -177,11 +334,11 @@ type Client struct {
 // itself whenever the network comes back.
 //
 // It has to be stopped, or it runs until the program ends.
-func Start(config Config, timeout time.Duration) (*Client, error) {
+func (b *Builder) Start(timeout time.Duration) (*Client, error) {
 	if version := C.kanade_api_version(); version != C.KANADE_API_VERSION {
 		return nil, &Error{Internal, fmt.Sprintf("libkanade has version %d of the interface instead of %d", version, C.KANADE_API_VERSION)}
 	}
-	settings, err := config.build()
+	settings, err := b.build()
 	if err != nil {
 		return nil, err
 	}
@@ -205,15 +362,25 @@ func (c *Client) Check(timeout time.Duration) error {
 	return result(C.kanade_check(c.client, milliseconds(timeout), &message), message)
 }
 
-// Port is the port of the listener with this index among those of its kind, in
-// the order of the configuration. It is 0 if there is none.
-func (c *Client) Port(kind Inbound, index int) uint16 {
+// Port is the port of the inbound with this index among those of its kind that
+// the proxy has, in the order in which they were added. It is 0 if there is
+// none.
+func (c *Client) Port(kind Inbound, index int) uint16 { return c.port(nil, kind, index) }
+
+// NetworkPort is the same for what leads into the private network with this ID.
+func (c *Client) NetworkPort(id string, kind Inbound, index int) uint16 {
+	text := C.CString(id)
+	defer C.free(unsafe.Pointer(text))
+	return c.port(text, kind, index)
+}
+
+func (c *Client) port(network *C.char, kind Inbound, index int) uint16 {
 	c.lock.RLock()
 	defer c.lock.RUnlock()
 	if index < 0 {
 		return 0
 	}
-	return uint16(C.kanade_port(c.client, C.kanade_inbound(kind), C.size_t(index)))
+	return uint16(C.kanade_port_via(c.client, network, C.kanade_inbound(kind), C.size_t(index)))
 }
 
 // Stats is what a client does and holds at the moment.
@@ -296,7 +463,7 @@ func result(status C.kanade_status, message *C.char) error {
 }
 
 // build returns the settings as the library wants them, to be freed.
-func (c *Config) build() (settings *C.kanade_config, err error) {
+func (b *Builder) build() (settings *C.kanade_config, err error) {
 	var texts []*C.char
 	// NULL for what is not set.
 	text := func(text string) *C.char {
@@ -322,49 +489,50 @@ func (c *Config) build() (settings *C.kanade_config, err error) {
 		}
 	}()
 
-	if c.File == "" {
+	if b.file == "" {
 		settings = C.kanade_config_new()
 	} else {
 		var message *C.char
-		if err := result(C.kanade_config_load(text(c.File), &settings, &message), message); err != nil {
+		if err := result(C.kanade_config_load(text(b.file), &settings, &message), message); err != nil {
 			return nil, err
 		}
 	}
-	if c.Link != "" {
+	if b.link != "" {
 		var message *C.char
-		if err := result(C.kanade_config_set_link(settings, text(c.Link), &message), message); err != nil {
+		if err := result(C.kanade_config_set_link(settings, text(b.link), &message), message); err != nil {
 			return settings, err
 		}
 	}
-	if s := c.Server; s.Name != "" {
+	server := b.server
+	if s := server; s.Name != "" {
 		if s.Port == 0 {
 			s.Port = 443
 		}
 		set("the server", C.kanade_config_set_server(settings, text(s.Name), C.uint16_t(s.Port), text(s.Username), text(s.Password)))
 	}
-	if c.Server.IP != "" {
-		set("the server's IP address", C.kanade_config_set_server_ip(settings, text(c.Server.IP)))
+	if server.IP != "" {
+		set("the server's IP address", C.kanade_config_set_server_ip(settings, text(server.IP)))
 	}
-	if c.Server.SNI != "" {
-		set("the server's SNI", C.kanade_config_set_server_sni(settings, text(c.Server.SNI)))
+	if server.SNI != "" {
+		set("the server's SNI", C.kanade_config_set_server_sni(settings, text(server.SNI)))
 	}
-	if c.Server.CA != "" {
-		set("the server's CA", C.kanade_config_set_server_ca(settings, text(c.Server.CA)))
+	if server.CA != "" {
+		set("the server's CA", C.kanade_config_set_server_ca(settings, text(server.CA)))
 	}
-	if c.Loss != B2on {
-		set("the loss strategy", C.kanade_config_set_loss(settings, C.kanade_loss(c.Loss)))
+	if b.loss != nil {
+		set("the loss strategy", C.kanade_config_set_loss(settings, C.kanade_loss(*b.loss)))
 	}
-	if c.Limits.Connections != 0 {
-		set("the limit of connections", C.kanade_config_set_max_connections(settings, C.uint32_t(c.Limits.Connections)))
+	if b.limits.Connections != 0 {
+		set("the limit of connections", C.kanade_config_set_max_connections(settings, C.uint32_t(b.limits.Connections)))
 	}
-	if c.Limits.IdleTimeout != 0 {
-		set("the idle timeout", C.kanade_config_set_idle_timeout(settings, milliseconds(c.Limits.IdleTimeout)))
+	if b.limits.IdleTimeout != 0 {
+		set("the idle timeout", C.kanade_config_set_idle_timeout(settings, milliseconds(b.limits.IdleTimeout)))
 	}
-	if c.Limits.Memory != 0 {
-		set("the memory limit", C.kanade_config_set_memory_limit(settings, C.uint64_t(c.Limits.Memory)))
+	if b.limits.Memory != 0 {
+		set("the memory limit", C.kanade_config_set_memory_limit(settings, C.uint64_t(b.limits.Memory)))
 	}
-	if c.Libcronet != "" {
-		set("the path of libcronet", C.kanade_config_set_libcronet(settings, text(c.Libcronet)))
+	if b.libcronet != "" {
+		set("the path of libcronet", C.kanade_config_set_libcronet(settings, text(b.libcronet)))
 	}
 	local := func(address string) *C.char {
 		if address == "" {
@@ -372,14 +540,35 @@ func (c *Config) build() (settings *C.kanade_config, err error) {
 		}
 		return text(address)
 	}
-	for _, s := range c.Socks5 {
-		set("a SOCKS5 proxy", C.kanade_config_add_socks5(settings, local(s.Address), C.uint16_t(s.Port), text(s.Username), text(s.Password)))
+	add := func(network *C.char, inbounds *Inbounds) {
+		if inbounds == nil {
+			return
+		}
+		for _, s := range inbounds.socks5 {
+			set("a SOCKS5 proxy", C.kanade_config_add_socks5_via(settings, network, local(s.Address), C.uint16_t(s.Port), text(s.Username), text(s.Password)))
+		}
+		for _, f := range inbounds.forward {
+			set("a forward", C.kanade_config_add_forward_via(settings, network, local(f.Address), C.uint16_t(f.Port), text(f.Target)))
+		}
+		for _, f := range inbounds.forwardUDP {
+			set("a UDP forward", C.kanade_config_add_forward_udp_via(settings, network, local(f.Address), C.uint16_t(f.Port), text(f.Target)))
+		}
 	}
-	for _, f := range c.Forward {
-		set("a forward", C.kanade_config_add_forward(settings, local(f.Address), C.uint16_t(f.Port), text(f.Target)))
-	}
-	for _, f := range c.ForwardUDP {
-		set("a UDP forward", C.kanade_config_add_forward_udp(settings, local(f.Address), C.uint16_t(f.Port), text(f.Target)))
+	add(nil, b.proxy)
+	if p := b.privateNet; p != nil {
+		set("the device key", C.kanade_config_set_device_key(settings, text(p.deviceKey)))
+		for _, n := range p.networks {
+			set("a private network", C.kanade_config_add_network(settings, text(n.id), text(n.key)))
+			add(text(n.id), n.inbounds)
+		}
+		if g := p.gateway; g != nil {
+			set("the gateway", C.kanade_config_set_gateway(settings, text(g.id)))
+			for _, v := range g.visitors {
+				allow := C.CString(v.allow)
+				texts = append(texts, allow)
+				set("a visitor", C.kanade_config_add_visitor(settings, text(v.name), text(v.key), allow))
+			}
+		}
 	}
 	return settings, err
 }

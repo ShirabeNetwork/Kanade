@@ -37,88 +37,10 @@ NSErrorDomain const KNDErrorDomain = @"io.github.shirabenetwork.kanade";
 
 @end
 
-@implementation KNDSocks5
-
-- (instancetype)init {
-    return [self initWithPort:0];
-}
-
-- (instancetype)initWithPort:(uint16_t)port {
-    if ((self = [super init])) {
-        _address = @"127.0.0.1";
-        _port = port;
-    }
-    return self;
-}
-
-- (id)copyWithZone:(NSZone *)zone {
-    KNDSocks5 *copy = [[[self class] allocWithZone:zone] initWithPort:_port];
-    copy.address = _address;
-    copy.username = _username;
-    copy.password = _password;
-    return copy;
-}
-
-@end
-
-@implementation KNDForward
-
-- (instancetype)initWithPort:(uint16_t)port target:(NSString *)target {
-    if ((self = [super init])) {
-        _address = @"127.0.0.1";
-        _port = port;
-        _target = [target copy];
-    }
-    return self;
-}
-
-- (id)copyWithZone:(NSZone *)zone {
-    KNDForward *copy = [[[self class] allocWithZone:zone] initWithPort:_port target:_target];
-    copy.address = _address;
-    return copy;
-}
-
-@end
-
-@implementation KNDLimits
-
-- (id)copyWithZone:(NSZone *)zone {
-    KNDLimits *copy = [[[self class] allocWithZone:zone] init];
-    copy.connections = _connections;
-    copy.idleTimeout = _idleTimeout;
-    copy.memory = _memory;
-    return copy;
-}
-
-@end
-
-@implementation KNDConfiguration
-
-- (instancetype)init {
-    if ((self = [super init])) {
-        _limits = [[KNDLimits alloc] init];
-        _socks5 = @[];
-        _forward = @[];
-        _forwardUDP = @[];
-    }
-    return self;
-}
-
-- (id)copyWithZone:(NSZone *)zone {
-    KNDConfiguration *copy = [[[self class] allocWithZone:zone] init];
-    copy.file = _file;
-    copy.link = _link;
-    copy.server = _server;
-    copy.loss = _loss;
-    copy.limits = _limits;
-    copy.libcronet = _libcronet;
-    copy.socks5 = [[NSArray alloc] initWithArray:_socks5 copyItems:YES];
-    copy.forward = [[NSArray alloc] initWithArray:_forward copyItems:YES];
-    copy.forwardUDP = [[NSArray alloc] initWithArray:_forwardUDP copyItems:YES];
-    return copy;
-}
-
-@end
+/// What adds one setting, and whether it worked.
+typedef BOOL (^KNDStep)(kanade_config *config, NSError **error);
+/// The same for an inbound, which leads into a network unless that is NULL.
+typedef BOOL (^KNDInbound)(kanade_config *config, const char *network, NSError **error);
 
 static BOOL fail(NSError **error, NSInteger code, NSString *message) {
     if (error) {
@@ -137,64 +59,206 @@ static BOOL check(kanade_status status, char *message, NSString *what, NSError *
     return fail(error, status, text ?: [what stringByAppendingString:@" is not what it should be"]);
 }
 
+/// Text that the library has made.
+static NSString *take(char *text) {
+    NSString *taken = text ? @(text) : nil;
+    kanade_string_free(text);
+    return taken;
+}
+
+@interface KNDInbounds ()
+- (BOOL)addTo:(kanade_config *)config network:(NSString *)network error:(NSError **)error;
+@end
+
+@implementation KNDInbounds {
+    NSArray<KNDInbound> *_all;
+}
+
+- (instancetype)init {
+    if ((self = [super init])) {
+        _all = @[];
+    }
+    return self;
+}
+
+- (id)copyWithZone:(NSZone *)zone {
+    KNDInbounds *copy = [[[self class] allocWithZone:zone] init];
+    copy->_all = _all;
+    return copy;
+}
+
+- (instancetype)with:(KNDInbound)inbound {
+    // It may still be on the stack.
+    _all = [_all arrayByAddingObject:[inbound copy]];
+    return self;
+}
+
+- (instancetype)socks5WithPort:(uint16_t)port {
+    return [self socks5WithPort:port username:nil password:nil];
+}
+
+- (instancetype)socks5WithPort:(uint16_t)port username:(NSString *)username password:(NSString *)password {
+    return [self socks5WithPort:port address:@"127.0.0.1" username:username password:password];
+}
+
+- (instancetype)socks5WithPort:(uint16_t)port address:(NSString *)address username:(NSString *)username password:(NSString *)password {
+    return [self with:^BOOL(kanade_config *config, const char *network, NSError **error) {
+        return check(kanade_config_add_socks5_via(config, network, address.UTF8String, port, username.UTF8String, password.UTF8String),
+                     NULL, @"a SOCKS5 proxy", error);
+    }];
+}
+
+- (instancetype)forwardTo:(NSString *)target port:(uint16_t)port {
+    return [self forwardTo:target port:port address:@"127.0.0.1"];
+}
+
+- (instancetype)forwardTo:(NSString *)target port:(uint16_t)port address:(NSString *)address {
+    return [self with:^BOOL(kanade_config *config, const char *network, NSError **error) {
+        return check(kanade_config_add_forward_via(config, network, address.UTF8String, port, target.UTF8String), NULL, @"a forward", error);
+    }];
+}
+
+- (instancetype)forwardUDPTo:(NSString *)target port:(uint16_t)port {
+    return [self forwardUDPTo:target port:port address:@"127.0.0.1"];
+}
+
+- (instancetype)forwardUDPTo:(NSString *)target port:(uint16_t)port address:(NSString *)address {
+    return [self with:^BOOL(kanade_config *config, const char *network, NSError **error) {
+        return check(kanade_config_add_forward_udp_via(config, network, address.UTF8String, port, target.UTF8String), NULL, @"a UDP forward", error);
+    }];
+}
+
+- (BOOL)addTo:(kanade_config *)config network:(NSString *)network error:(NSError **)error {
+    for (KNDInbound add in _all) {
+        if (!add(config, network.UTF8String, error)) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
+@end
+
+static BOOL addAll(NSArray<KNDStep> *steps, kanade_config *config, NSError **error) {
+    for (KNDStep add in steps) {
+        if (!add(config, error)) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
+@interface KNDGateway ()
+- (BOOL)addTo:(kanade_config *)config error:(NSError **)error;
+@end
+
+@implementation KNDGateway {
+    NSString *_id;
+    NSArray<KNDStep> *_visitors;
+}
+
+- (instancetype)initWithID:(NSString *)identifier {
+    if ((self = [super init])) {
+        _id = [identifier copy];
+        _visitors = @[];
+    }
+    return self;
+}
+
+- (id)copyWithZone:(NSZone *)zone {
+    KNDGateway *copy = [[[self class] allocWithZone:zone] initWithID:_id];
+    copy->_visitors = _visitors;
+    return copy;
+}
+
+- (instancetype)visitor:(NSString *)name key:(NSString *)key allow:(NSArray<NSString *> *)rules {
+    NSString *allow = [rules componentsJoinedByString:@" "];
+    KNDStep add = ^BOOL(kanade_config *config, NSError **error) {
+        return check(kanade_config_add_visitor(config, name.UTF8String, key.UTF8String, allow.UTF8String), NULL, @"a visitor", error);
+    };
+    _visitors = [_visitors arrayByAddingObject:[add copy]];
+    return self;
+}
+
+- (BOOL)addTo:(kanade_config *)config error:(NSError **)error {
+    return check(kanade_config_set_gateway(config, _id.UTF8String), NULL, @"the gateway", error) && addAll(_visitors, config, error);
+}
+
+@end
+
+@interface KNDPrivateNet ()
+- (BOOL)addTo:(kanade_config *)config error:(NSError **)error;
+@end
+
+@implementation KNDPrivateNet {
+    NSString *_deviceKey;
+    NSArray<KNDStep> *_networks;
+    KNDGateway *_gateway;
+}
+
+- (instancetype)initWithDeviceKey:(NSString *)deviceKey {
+    if ((self = [super init])) {
+        _deviceKey = [deviceKey copy];
+        _networks = @[];
+    }
+    return self;
+}
+
+- (id)copyWithZone:(NSZone *)zone {
+    KNDPrivateNet *copy = [[[self class] allocWithZone:zone] initWithDeviceKey:_deviceKey];
+    copy->_networks = _networks;
+    copy->_gateway = _gateway;
+    return copy;
+}
+
+- (instancetype)network:(NSString *)identifier key:(NSString *)key inbounds:(KNDInbounds *)inbounds {
+    KNDInbounds *all = [inbounds copy];
+    KNDStep add = ^BOOL(kanade_config *config, NSError **error) {
+        return check(kanade_config_add_network(config, identifier.UTF8String, key.UTF8String), NULL, @"a private network", error) &&
+               [all addTo:config network:identifier error:error];
+    };
+    _networks = [_networks arrayByAddingObject:[add copy]];
+    return self;
+}
+
+- (instancetype)gateway:(KNDGateway *)gateway {
+    _gateway = [gateway copy];
+    return self;
+}
+
+- (BOOL)addTo:(kanade_config *)config error:(NSError **)error {
+    return check(kanade_config_set_device_key(config, _deviceKey.UTF8String), NULL, @"the device key", error) &&
+           addAll(_networks, config, error) && (!_gateway || [_gateway addTo:config error:error]);
+}
+
++ (NSString *)makeDeviceKey {
+    NSString *key = take(kanade_device_key_new());
+    // Only without a source of random numbers.
+    NSAssert(key, @"cannot make a key");
+    return key;
+}
+
++ (NSString *)publicKeyOf:(NSString *)deviceKey {
+    return take(kanade_device_key_public(deviceKey.UTF8String));
+}
+
+@end
+
+@implementation KNDLimits
+
+- (id)copyWithZone:(NSZone *)zone {
+    KNDLimits *copy = [[[self class] allocWithZone:zone] init];
+    copy.connections = _connections;
+    copy.idleTimeout = _idleTimeout;
+    copy.memory = _memory;
+    return copy;
+}
+
+@end
+
 static uint32_t milliseconds(NSTimeInterval timeout) {
     // This way around, it also stops what is not a number.
     return timeout > 0 ? (uint32_t)fmin(ceil(timeout * 1000), UINT32_MAX) : 0;
-}
-
-/// Settings as the library wants them, to be freed, or NULL.
-static kanade_config *settings(KNDConfiguration *configuration, NSError **error) {
-    kanade_config *config = NULL;
-    char *message = NULL;
-    BOOL ok = YES;
-    if (configuration.file) {
-        ok = check(kanade_config_load(configuration.file.fileSystemRepresentation, &config, &message), message, @"the file", error);
-    } else {
-        config = kanade_config_new();
-    }
-    if (ok && configuration.link) {
-        message = NULL;
-        ok = check(kanade_config_set_link(config, configuration.link.UTF8String, &message), message, @"the link", error);
-    }
-    KNDServer *server = configuration.server;
-    if (ok && server) {
-        ok = check(kanade_config_set_server(config, server.name.UTF8String, server.port, server.username.UTF8String, server.password.UTF8String),
-                   NULL, @"the server", error) &&
-             check(kanade_config_set_server_ip(config, server.ip.UTF8String), NULL, @"the server's IP address", error) &&
-             check(kanade_config_set_server_sni(config, server.sni.UTF8String), NULL, @"the server's SNI", error) &&
-             check(kanade_config_set_server_ca(config, server.ca ? server.ca.fileSystemRepresentation : NULL), NULL, @"the server's CA", error);
-    }
-    if (ok && configuration.loss) {
-        ok = check(kanade_config_set_loss(config, configuration.loss.intValue), NULL, @"the loss strategy", error);
-    }
-    KNDLimits *limits = configuration.limits;
-    if (ok && limits.connections) {
-        ok = check(kanade_config_set_max_connections(config, limits.connections), NULL, @"the limit of connections", error);
-    }
-    if (ok && limits.idleTimeout > 0) {
-        ok = check(kanade_config_set_idle_timeout(config, milliseconds(limits.idleTimeout)), NULL, @"the idle timeout", error);
-    }
-    if (ok && limits.memory) {
-        ok = check(kanade_config_set_memory_limit(config, limits.memory), NULL, @"the memory limit", error);
-    }
-    if (ok && configuration.libcronet) {
-        ok = check(kanade_config_set_libcronet(config, configuration.libcronet.fileSystemRepresentation), NULL, @"the path of libcronet", error);
-    }
-    for (KNDSocks5 *s in configuration.socks5) {
-        ok = ok && check(kanade_config_add_socks5(config, s.address.UTF8String, s.port, s.username.UTF8String, s.password.UTF8String),
-                         NULL, @"a SOCKS5 proxy", error);
-    }
-    for (KNDForward *f in configuration.forward) {
-        ok = ok && check(kanade_config_add_forward(config, f.address.UTF8String, f.port, f.target.UTF8String), NULL, @"a forward", error);
-    }
-    for (KNDForward *f in configuration.forwardUDP) {
-        ok = ok && check(kanade_config_add_forward_udp(config, f.address.UTF8String, f.port, f.target.UTF8String), NULL, @"a UDP forward", error);
-    }
-    if (!ok) {
-        kanade_config_free(config);
-        return NULL;
-    }
-    return config;
 }
 
 @implementation KNDStatistics {
@@ -246,6 +310,11 @@ static kanade_config *settings(KNDConfiguration *configuration, NSError **error)
 
 @end
 
+@interface KNDClient ()
+/// Takes the client.
+- (instancetype)initWithClient:(kanade_client *)client NS_DESIGNATED_INITIALIZER;
+@end
+
 /// Called with what `setLogLevel:handler:` was given.
 static void forwardLog(void *context, kanade_log_level level, const char *message) {
     @autoreleasepool {
@@ -264,23 +333,12 @@ static void forwardLog(void *context, kanade_log_level level, const char *messag
     return @(kanade_version());
 }
 
-- (nullable instancetype)initWithConfiguration:(KNDConfiguration *)configuration timeout:(NSTimeInterval)timeout error:(NSError **)error {
-    if (!(self = [super init])) {
-        return nil;
+- (instancetype)initWithClient:(kanade_client *)client {
+    if ((self = [super init])) {
+        pthread_rwlock_init(&_lock, NULL);
+        _client = client;
     }
-    pthread_rwlock_init(&_lock, NULL);
-    if (kanade_api_version() != KANADE_API_VERSION) {
-        fail(error, KNDErrorInternal, @"the library has another version of the interface");
-        return nil;
-    }
-    kanade_config *config = settings(configuration, error);
-    if (!config) {
-        return nil;
-    }
-    char *message = NULL;
-    kanade_status status = kanade_start(config, milliseconds(timeout), &_client, &message);
-    kanade_config_free(config);
-    return check(status, message, @"a setting", error) ? self : nil;
+    return self;
 }
 
 - (void)dealloc {
@@ -297,23 +355,35 @@ static void forwardLog(void *context, kanade_log_level level, const char *messag
     return ok;
 }
 
-- (uint16_t)port:(kanade_inbound)kind atIndex:(NSUInteger)index {
+- (uint16_t)port:(kanade_inbound)kind atIndex:(NSUInteger)index network:(NSString *)network {
     pthread_rwlock_rdlock(&_lock);
-    uint16_t port = kanade_port(_client, kind, index);
+    uint16_t port = kanade_port_via(_client, network.UTF8String, kind, index);
     pthread_rwlock_unlock(&_lock);
     return port;
 }
 
 - (uint16_t)socks5PortAtIndex:(NSUInteger)index {
-    return [self port:KANADE_INBOUND_SOCKS5 atIndex:index];
+    return [self port:KANADE_INBOUND_SOCKS5 atIndex:index network:nil];
 }
 
 - (uint16_t)forwardPortAtIndex:(NSUInteger)index {
-    return [self port:KANADE_INBOUND_FORWARD atIndex:index];
+    return [self port:KANADE_INBOUND_FORWARD atIndex:index network:nil];
 }
 
 - (uint16_t)forwardUDPPortAtIndex:(NSUInteger)index {
-    return [self port:KANADE_INBOUND_FORWARD_UDP atIndex:index];
+    return [self port:KANADE_INBOUND_FORWARD_UDP atIndex:index network:nil];
+}
+
+- (uint16_t)socks5PortAtIndex:(NSUInteger)index network:(NSString *)identifier {
+    return [self port:KANADE_INBOUND_SOCKS5 atIndex:index network:identifier];
+}
+
+- (uint16_t)forwardPortAtIndex:(NSUInteger)index network:(NSString *)identifier {
+    return [self port:KANADE_INBOUND_FORWARD atIndex:index network:identifier];
+}
+
+- (uint16_t)forwardUDPPortAtIndex:(NSUInteger)index network:(NSString *)identifier {
+    return [self port:KANADE_INBOUND_FORWARD_UDP atIndex:index network:identifier];
 }
 
 - (KNDStatistics *)statistics {
@@ -350,6 +420,117 @@ static void forwardLog(void *context, kanade_log_level level, const char *messag
         }
         current = next;
     }
+}
+
+@end
+
+@implementation KNDClientBuilder {
+    NSURL *_file;
+    NSString *_link;
+    KNDServer *_server;
+    KNDInbounds *_proxy;
+    KNDPrivateNet *_privateNet;
+    NSNumber *_loss;
+    KNDLimits *_limits;
+    NSURL *_libcronet;
+}
+
+- (instancetype)server:(KNDServer *)server {
+    _server = [server copy];
+    return self;
+}
+
+- (instancetype)link:(NSString *)link {
+    _link = [link copy];
+    return self;
+}
+
+- (instancetype)proxy:(KNDInbounds *)inbounds {
+    _proxy = [inbounds copy];
+    return self;
+}
+
+- (instancetype)privateNet:(KNDPrivateNet *)net {
+    _privateNet = [net copy];
+    return self;
+}
+
+- (instancetype)loss:(KNDLoss)loss {
+    _loss = @(loss);
+    return self;
+}
+
+- (instancetype)limits:(KNDLimits *)limits {
+    _limits = [limits copy];
+    return self;
+}
+
+- (instancetype)libcronet:(NSURL *)library {
+    _libcronet = [library copy];
+    return self;
+}
+
+- (instancetype)file:(NSURL *)file {
+    _file = [file copy];
+    return self;
+}
+
+- (KNDClient *)startWithTimeout:(NSTimeInterval)timeout error:(NSError **)error {
+    if (kanade_api_version() != KANADE_API_VERSION) {
+        fail(error, KNDErrorInternal, @"the library has another version of the interface");
+        return nil;
+    }
+    kanade_config *config = NULL;
+    char *message = NULL;
+    if (!_file) {
+        config = kanade_config_new();
+    } else if (!check(kanade_config_load(_file.fileSystemRepresentation, &config, &message), message, @"the file", error)) {
+        return nil;
+    }
+    kanade_client *client = NULL;
+    BOOL ok = [self addTo:config error:error];
+    if (ok) {
+        message = NULL;
+        ok = check(kanade_start(config, milliseconds(timeout), &client, &message), message, @"a setting", error);
+    }
+    kanade_config_free(config);
+    return ok ? [[KNDClient alloc] initWithClient:client] : nil;
+}
+
+- (BOOL)addTo:(kanade_config *)config error:(NSError **)error {
+    if (_link) {
+        char *message = NULL;
+        if (!check(kanade_config_set_link(config, _link.UTF8String, &message), message, @"the link", error)) {
+            return NO;
+        }
+    }
+    KNDServer *server = _server;
+    if (server &&
+        !(check(kanade_config_set_server(config, server.name.UTF8String, server.port, server.username.UTF8String, server.password.UTF8String),
+                NULL, @"the server", error) &&
+          check(kanade_config_set_server_ip(config, server.ip.UTF8String), NULL, @"the server's IP address", error) &&
+          check(kanade_config_set_server_sni(config, server.sni.UTF8String), NULL, @"the server's SNI", error) &&
+          check(kanade_config_set_server_ca(config, server.ca ? server.ca.fileSystemRepresentation : NULL), NULL, @"the server's CA", error))) {
+        return NO;
+    }
+    if (_loss && !check(kanade_config_set_loss(config, _loss.intValue), NULL, @"the loss strategy", error)) {
+        return NO;
+    }
+    KNDLimits *limits = _limits;
+    if (limits.connections && !check(kanade_config_set_max_connections(config, limits.connections), NULL, @"the limit of connections", error)) {
+        return NO;
+    }
+    if (limits.idleTimeout > 0 &&
+        !check(kanade_config_set_idle_timeout(config, milliseconds(limits.idleTimeout)), NULL, @"the idle timeout", error)) {
+        return NO;
+    }
+    if (limits.memory && !check(kanade_config_set_memory_limit(config, limits.memory), NULL, @"the memory limit", error)) {
+        return NO;
+    }
+    if (_libcronet && !check(kanade_config_set_libcronet(config, _libcronet.fileSystemRepresentation), NULL, @"the path of libcronet", error)) {
+        return NO;
+    }
+    return (!_proxy || [_proxy addTo:config network:nil error:error]) && (!_privateNet || [_privateNet addTo:config error:error]);
 }
 
 @end

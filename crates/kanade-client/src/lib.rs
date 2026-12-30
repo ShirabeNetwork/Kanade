@@ -8,13 +8,14 @@
 //!
 //! ```no_run
 //! # async fn example() -> anyhow::Result<()> {
-//! use kanade_client::config::{Config, Server, Socks5};
+//! use kanade_client::config::{Server, Socks5};
+//! use kanade_client::{Builder, Inbounds};
 //!
 //! let server = Server::new("proxy.example.org", "alice", "a long password");
-//! let mut config = Config::new(server, "/opt/example/libcronet.so");
-//! config.socks5.push(Socks5::new("127.0.0.1:0".parse()?));
-//!
-//! let client = kanade_client::start(config).await?;
+//! let client = Builder::new(server, "/opt/example/libcronet.so")
+//!     .proxy(Inbounds::new().socks5(Socks5::new("127.0.0.1:0".parse()?)))
+//!     .start()
+//!     .await?;
 //! client.check(std::time::Duration::from_secs(10)).await?;
 //! println!("SOCKS5 on {}", client.listening().socks5[0]);
 //! client.stop().await;
@@ -22,6 +23,7 @@
 //! # }
 //! ```
 //!
+//! - [`Builder`]: what a client is to do, step by step;
 //! - [`config`]: the settings, also as a TOML file;
 //! - [`link`]: `kanade://` links instead of its server;
 //! - [`cronet`]: HTTP/3 as Chromium speaks it;
@@ -30,6 +32,7 @@
 //! - [`inbound`] and [`inbound_udp`]: what listens on this machine;
 //! - [`lan`]: private networks behind other clients. Experimental.
 
+mod builder;
 pub mod config;
 pub mod cronet;
 mod error;
@@ -46,6 +49,7 @@ pub mod transport;
 pub mod tunnel;
 mod udp;
 
+pub use builder::{Builder, Inbounds, PrivateNet};
 pub use error::{Error, ErrorKind};
 pub use meter::Stats;
 pub use running::{Listening, Running, start};

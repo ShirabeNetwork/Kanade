@@ -57,13 +57,31 @@ internal static unsafe partial class Native
     public static partial int kanade_config_set_libcronet(ConfigHandle config, string? path);
 
     [LibraryImport(Library, StringMarshalling = StringMarshalling.Utf8)]
-    public static partial int kanade_config_add_socks5(ConfigHandle config, string address, ushort port, string? username, string? password);
+    public static partial int kanade_config_add_socks5_via(ConfigHandle config, string? network, string? address, ushort port, string? username, string? password);
 
     [LibraryImport(Library, StringMarshalling = StringMarshalling.Utf8)]
-    public static partial int kanade_config_add_forward(ConfigHandle config, string address, ushort port, string? target);
+    public static partial int kanade_config_add_forward_via(ConfigHandle config, string? network, string? address, ushort port, string? target);
 
     [LibraryImport(Library, StringMarshalling = StringMarshalling.Utf8)]
-    public static partial int kanade_config_add_forward_udp(ConfigHandle config, string address, ushort port, string? target);
+    public static partial int kanade_config_add_forward_udp_via(ConfigHandle config, string? network, string? address, ushort port, string? target);
+
+    [LibraryImport(Library)]
+    public static partial byte* kanade_device_key_new();
+
+    [LibraryImport(Library, StringMarshalling = StringMarshalling.Utf8)]
+    public static partial byte* kanade_device_key_public(string? key);
+
+    [LibraryImport(Library, StringMarshalling = StringMarshalling.Utf8)]
+    public static partial int kanade_config_set_device_key(ConfigHandle config, string? key);
+
+    [LibraryImport(Library, StringMarshalling = StringMarshalling.Utf8)]
+    public static partial int kanade_config_add_network(ConfigHandle config, string? id, string? key);
+
+    [LibraryImport(Library, StringMarshalling = StringMarshalling.Utf8)]
+    public static partial int kanade_config_set_gateway(ConfigHandle config, string? id);
+
+    [LibraryImport(Library, StringMarshalling = StringMarshalling.Utf8)]
+    public static partial int kanade_config_add_visitor(ConfigHandle config, string? name, string? key, string? allow);
 
     [LibraryImport(Library)]
     public static partial int kanade_start(ConfigHandle config, uint timeout, out nint client, out byte* error);
@@ -71,8 +89,8 @@ internal static unsafe partial class Native
     [LibraryImport(Library)]
     public static partial int kanade_check(ClientHandle client, uint timeout, out byte* error);
 
-    [LibraryImport(Library)]
-    public static partial ushort kanade_port(ClientHandle client, int kind, nuint index);
+    [LibraryImport(Library, StringMarshalling = StringMarshalling.Utf8)]
+    public static partial ushort kanade_port_via(ClientHandle client, string? network, int kind, nuint index);
 
     [LibraryImport(Library)]
     public static partial int kanade_get_stats(ClientHandle client, ref NativeStats stats);

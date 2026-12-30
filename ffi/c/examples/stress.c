@@ -155,6 +155,69 @@ static void misuse(void) {
     kanade_config_free(config);
 }
 
+static void private_networks(void) {
+    char *key = kanade_device_key_new(), *other = kanade_device_key_new();
+    char *shown = kanade_device_key_public(key);
+    EXPECT(key && other && strlen(key) == 64 && strcmp(key, other) != 0);
+    EXPECT(shown && strlen(shown) == 64 && strcmp(key, shown) != 0);
+    EXPECT(kanade_device_key_public(NULL) == NULL);
+    EXPECT(kanade_device_key_public("no key") == NULL);
+
+    kanade_config *config = configured(getenv("KANADE_PASSWORD"));
+    EXPECT(kanade_config_set_device_key(config, NULL) == KANADE_ERROR_ARGUMENT);
+    EXPECT(kanade_config_set_device_key(config, "no key") == KANADE_ERROR_ARGUMENT);
+    EXPECT(kanade_config_add_network(config, "home", NULL) == KANADE_ERROR_ARGUMENT);
+    EXPECT(kanade_config_set_gateway(config, NULL) == KANADE_ERROR_ARGUMENT);
+    /* There is no gateway to visit. */
+    EXPECT(kanade_config_add_visitor(config, "laptop", shown, "") == KANADE_ERROR_ARGUMENT);
+    EXPECT(!kanade_config_add_forward_via(config, "home", "127.0.0.1", 0, "192.168.1.1:80"));
+    EXPECT(fails(config, 0, "no network") == KANADE_ERROR_CONFIG);
+    EXPECT(!kanade_config_add_network(config, "home", shown));
+    EXPECT(fails(config, 0, "key of this device") == KANADE_ERROR_CONFIG);
+    EXPECT(!kanade_config_set_device_key(config, other));
+    EXPECT(!kanade_config_add_socks5_via(config, NULL, "127.0.0.1", 0, NULL, NULL));
+    EXPECT(!kanade_config_add_socks5_via(config, "home", "127.0.0.1", 0, NULL, NULL));
+    EXPECT(!kanade_config_add_forward_udp_via(config, "home", "127.0.0.1", 0, "192.168.1.1:53"));
+
+    kanade_client *client = NULL;
+    EXPECT(!kanade_start(config, 10000, &client, NULL));
+    for (kanade_inbound kind = KANADE_INBOUND_SOCKS5; kind <= KANADE_INBOUND_FORWARD_UDP; kind++) {
+        /* Only the first kind has one that does not go there. */
+        size_t before = kind == KANADE_INBOUND_SOCKS5;
+        EXPECT(kanade_port_via(client, "home", kind, 0) != 0);
+        EXPECT(kanade_port_via(client, "home", kind, 0) == kanade_port(client, kind, before));
+        EXPECT(kanade_port_via(client, "home", kind, 1) == 0);
+        EXPECT(kanade_port_via(client, NULL, kind, 0) == (before ? kanade_port(client, kind, 0) : 0));
+        EXPECT(kanade_port_via(client, "office", kind, 0) == 0);
+    }
+    EXPECT(kanade_port_via(client, "home", 7, 0) == 0 && kanade_port_via(client, "home", -1, 0) == 0);
+    EXPECT(kanade_port_via(NULL, "home", 0, 0) == 0);
+    kanade_stop(client);
+
+    EXPECT(!kanade_config_add_forward_via(config, "home", "127.0.0.1", 0, "nas.example:80"));
+    EXPECT(fails(config, 0, "IPv4") == KANADE_ERROR_CONFIG);
+    kanade_config_free(config);
+
+    /* A gateway needs no port. */
+    config = configured(getenv("KANADE_PASSWORD"));
+    EXPECT(!kanade_config_set_device_key(config, key));
+    EXPECT(!kanade_config_set_gateway(config, "home"));
+    EXPECT(!kanade_config_add_visitor(config, "laptop", shown, " tcp://192.168.1.1:80  udp://192.168.1.0/24:* "));
+    EXPECT(!kanade_start(config, 10000, &client, NULL));
+    kanade_stop(client);
+    EXPECT(!kanade_config_add_visitor(config, "phone", shown, ""));
+    EXPECT(fails(config, 0, "the same key") == KANADE_ERROR_CONFIG);
+    EXPECT(!kanade_config_set_gateway(config, "home"));
+    EXPECT(!kanade_config_add_visitor(config, "laptop", shown, "192.168.1.1:80"));
+    EXPECT(fails(config, 0, "expected tcp://") == KANADE_ERROR_CONFIG);
+    EXPECT(!kanade_config_set_gateway(config, "My home"));
+    EXPECT(fails(config, 0, "an ID") == KANADE_ERROR_CONFIG);
+    kanade_config_free(config);
+    kanade_string_free(key);
+    kanade_string_free(other);
+    kanade_string_free(shown);
+}
+
 static void statistics(void) {
     kanade_config *config = configured(getenv("KANADE_PASSWORD"));
     EXPECT(!kanade_config_add_socks5(config, "127.0.0.1", 0, NULL, NULL));
@@ -285,6 +348,7 @@ static void again_and_again(int rounds) {
 
 int main(int argc, char **argv) {
     misuse();
+    private_networks();
     statistics();
     refusals();
     again_and_again(argc > 1 ? atoi(argv[1]) : 40);

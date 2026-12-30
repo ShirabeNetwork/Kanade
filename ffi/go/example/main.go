@@ -17,18 +17,18 @@ func main() {
 		log.Printf("[%d] %s", level, message)
 	})
 	port, _ := strconv.ParseUint(os.Getenv("KANADE_PORT"), 10, 16)
-	client, err := kanade.Start(kanade.Config{
-		Server: kanade.Server{
+	client, err := kanade.NewBuilder().
+		Server(kanade.Server{
 			Name:     os.Getenv("KANADE_SERVER"),
 			Port:     uint16(port),
 			Username: os.Getenv("KANADE_USERNAME"),
 			Password: os.Getenv("KANADE_PASSWORD"),
 			IP:       os.Getenv("KANADE_IP"),
 			CA:       os.Getenv("KANADE_CA"),
-		},
-		Libcronet: os.Getenv("KANADE_LIBCRONET"),
-		Socks5:    []kanade.Socks5{{}},
-	}, 10*time.Second)
+		}).
+		Libcronet(os.Getenv("KANADE_LIBCRONET")).
+		Proxy(kanade.NewInbounds().Socks5(kanade.Socks5{})).
+		Start(10 * time.Second)
 	if err != nil {
 		log.Fatal(err)
 	}

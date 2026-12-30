@@ -246,7 +246,12 @@ async fn interop_peer() {
     let server = common::peer(
         port,
         tls,
-        vec![common::user((USER.0, password.as_str()))],
+        // It may visit itself.
+        vec![crate::config::User {
+            gateways: vec!["home".into()],
+            networks: vec!["home".into()],
+            ..common::user((USER.0, password.as_str()))
+        }],
         true,
     );
     eprintln!("listening on {}", server.local_addr().unwrap());

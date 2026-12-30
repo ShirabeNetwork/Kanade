@@ -33,37 +33,134 @@ public sealed record KanadeServer
     public override string ToString() => $"{Username}@{Name}:{Port}";
 }
 
-/// <summary>A SOCKS5 proxy for TCP and UDP.</summary>
-public sealed record KanadeSocks5
+/// <summary>Ports of this device for its applications. What they lead to depends on where these are
+/// given: to <see cref="KanadeClientBuilder.Proxy"/> or to <see cref="KanadePrivateNet.Network"/>.</summary>
+/// <remarks>Port 0 lets the system choose, see <see cref="KanadeClient.Socks5Port"/>. Everybody who can
+/// reach the address can use the port, also the other programs and users of the computer.</remarks>
+public sealed class KanadeInbounds
 {
-    /// <summary>The IP address to listen on. Everybody who can reach it can use the server, also the
-    /// other programs and users of the computer.</summary>
-    public string Address { get; init; } = "127.0.0.1";
-    /// <summary>0 lets the system choose, see <see cref="KanadeClient.Socks5Port"/>.</summary>
-    public ushort Port { get; init; }
-    /// <summary>With this and a password, applications have to log in.</summary>
-    public string? Username { get; init; }
-    /// <summary>The password for applications.</summary>
-    public string? Password { get; init; }
+    private readonly List<Func<ConfigHandle, string?, (string What, int Status)>> _all = [];
 
-    /// <summary>Without the password.</summary>
-    public override string ToString() => $"{Address}:{Port}";
+    /// <summary>A SOCKS5 proxy for TCP and UDP. With a user name and a password, applications have to
+    /// log in.</summary>
+    public KanadeInbounds Socks5(ushort port = 0, string address = "127.0.0.1", string? username = null, string? password = null)
+    {
+        _all.Add((config, network) => ("a SOCKS5 proxy", Native.kanade_config_add_socks5_via(config, network, address, port, username, password)));
+        return this;
+    }
+
+    /// <summary>A TCP port that leads to one target: a name or an address with a port as the server sees
+    /// it, such as "example.net:22", or an IPv4 address in a private network.</summary>
+    public KanadeInbounds Forward(string target, ushort port = 0, string address = "127.0.0.1")
+    {
+        _all.Add((config, network) => ("a forward", Native.kanade_config_add_forward_via(config, network, address, port, target)));
+        return this;
+    }
+
+    /// <summary>The same for UDP.</summary>
+    public KanadeInbounds ForwardUdp(string target, ushort port = 0, string address = "127.0.0.1")
+    {
+        _all.Add((config, network) => ("a UDP forward", Native.kanade_config_add_forward_udp_via(config, network, address, port, target)));
+        return this;
+    }
+
+    internal void AddTo(ConfigHandle config, string? network)
+    {
+        foreach (var add in _all)
+        {
+            var (what, status) = add(config, network);
+            KanadeException.ThrowIfFailed(what, status);
+        }
+    }
 }
 
-/// <summary>A port that leads to one target.</summary>
-public sealed record KanadeForward
+/// <summary>What a client has to do with private networks: visit them, or let others into the one that
+/// this device is in. No port to the outside is open for that; both sides only connect to the server,
+/// which has to allow it.</summary>
+/// <param name="deviceKey">From <see cref="NewDeviceKey"/>. It is how others recognize this device.</param>
+public sealed class KanadePrivateNet(string deviceKey)
 {
-    /// <summary>The IP address to listen on.</summary>
-    public string Address { get; init; } = "127.0.0.1";
-    /// <summary>0 lets the system choose, see <see cref="KanadeClient.Socks5Port"/>.</summary>
-    public ushort Port { get; init; }
-    /// <summary>A name or an address with a port as the server sees it, such as "example.net:22".</summary>
-    public required string Target { get; init; }
+    private readonly List<(string Id, string Key, KanadeInbounds Inbounds)> _networks = [];
+    private KanadeGateway? _gateway;
+
+    /// <summary>Visits a network. Everything that arrives at the inbounds goes into it, and nothing to
+    /// the internet.</summary>
+    /// <param name="id">The ID of its gateway.</param>
+    /// <param name="key">The public key of its gateway.</param>
+    /// <param name="inbounds">Ports for applications.</param>
+    public KanadePrivateNet Network(string id, string key, KanadeInbounds inbounds)
+    {
+        _networks.Add((id, key, inbounds));
+        return this;
+    }
+
+    /// <summary>Lets others into the network that this device is in.</summary>
+    public KanadePrivateNet Gateway(KanadeGateway gateway)
+    {
+        _gateway = gateway;
+        return this;
+    }
+
+    /// <summary>Makes a key. It is a secret: make it once for each device and keep it where the system
+    /// keeps passwords.</summary>
+    public static unsafe string NewDeviceKey() =>
+        Take(Native.kanade_device_key_new()) ?? throw new KanadeException(KanadeError.Internal, "cannot make a key");
+
+    /// <summary>The half of a device key that others need to know this device.</summary>
+    /// <exception cref="KanadeException">This is not a device key.</exception>
+    public static unsafe string PublicKey(string deviceKey) =>
+        Take(Native.kanade_device_key_public(deviceKey)) ?? throw new KanadeException(KanadeError.Argument, "this is not a device key");
+
+    private static unsafe string? Take(byte* text)
+    {
+        var taken = Marshal.PtrToStringUTF8((nint)text);
+        Native.kanade_string_free(text);
+        return taken;
+    }
+
+    internal void AddTo(ConfigHandle config)
+    {
+        KanadeException.ThrowIfFailed("the device key", Native.kanade_config_set_device_key(config, deviceKey));
+        foreach (var (id, key, inbounds) in _networks)
+        {
+            KanadeException.ThrowIfFailed("a private network", Native.kanade_config_add_network(config, id, key));
+            inbounds.AddTo(config, id);
+        }
+        _gateway?.AddTo(config);
+    }
+}
+
+/// <summary>Who may come into the network that this device is in. Nobody at first.</summary>
+/// <param name="id">What the server and visitors call it: up to 63 lowercase letters, digits and
+/// hyphens.</param>
+public sealed class KanadeGateway(string id)
+{
+    private readonly List<(string Name, string Key, string Allow)> _visitors = [];
+
+    /// <summary>Lets a device reach what the rules allow, and nothing else.</summary>
+    /// <param name="name">For the log.</param>
+    /// <param name="key">Its public key.</param>
+    /// <param name="allow">Rules: a protocol, an IPv4 address or network, and a port or *, such as
+    /// "tcp://192.168.1.1:80" or "udp://192.168.1.16/28:*".</param>
+    public KanadeGateway Visitor(string name, string key, params string[] allow)
+    {
+        _visitors.Add((name, key, string.Join(' ', allow)));
+        return this;
+    }
+
+    internal void AddTo(ConfigHandle config)
+    {
+        KanadeException.ThrowIfFailed("the gateway", Native.kanade_config_set_gateway(config, id));
+        foreach (var (name, key, allow) in _visitors)
+        {
+            KanadeException.ThrowIfFailed("a visitor", Native.kanade_config_add_visitor(config, name, key, allow));
+        }
+    }
 }
 
 /// <summary>For a device with little memory. A client that comes to a limit closes connections and UDP
 /// flows, those that have been quiet the longest first, and applications see that they have been cut.
-/// 0 leaves what the file says, or else no limit, except that iOS sets one for the memory.</summary>
+/// 0 leaves what a file says, or else no limit, except that iOS sets one for the memory.</summary>
 public sealed record KanadeLimits
 {
     /// <summary>The most TCP connections and UDP flows at once. One more takes the place of a quiet
@@ -76,102 +173,147 @@ public sealed record KanadeLimits
     public ulong Memory { get; init; }
 }
 
-/// <summary>What a client needs: a server, from any of <see cref="File"/>, <see cref="Link"/> and
-/// <see cref="Server"/>, and something to listen on.</summary>
-public sealed class KanadeConfig
+/// <summary>Puts a client together. Every step is optional, but there must be a server, from
+/// <see cref="Server"/> or <see cref="Link"/>, and something to do: a proxy or a private network. What is
+/// wrong with the settings, <see cref="Start"/> says.</summary>
+public sealed class KanadeClientBuilder
 {
-    /// <summary>A configuration file of kanade-client. This is the only way to private networks for
-    /// now. The other settings change it further.</summary>
-    public string? File { get; init; }
-    /// <summary>A kanade:// link with a server.</summary>
-    public string? Link { get; init; }
+    private string? _file;
+    private string? _link;
+    private string? _libcronet;
+    private KanadeServer? _server;
+    private KanadeLoss? _loss;
+    private KanadeLimits _limits = new();
+    private KanadeInbounds? _proxy;
+    private KanadePrivateNet? _privateNet;
+
     /// <summary>The server.</summary>
-    public KanadeServer? Server { get; init; }
-    /// <summary>What the file or the link says if it is not set.</summary>
-    public KanadeLoss? Loss { get; init; }
+    public KanadeClientBuilder Server(KanadeServer server)
+    {
+        _server = server;
+        return this;
+    }
+
+    /// <summary>Takes the server from a kanade:// link.</summary>
+    public KanadeClientBuilder Link(string link)
+    {
+        _link = link;
+        return this;
+    }
+
+    /// <summary>Leads applications through the server to the internet.</summary>
+    public KanadeClientBuilder Proxy(KanadeInbounds inbounds)
+    {
+        _proxy = inbounds;
+        return this;
+    }
+
+    /// <summary>Visits private networks, or lets others into this one.</summary>
+    public KanadeClientBuilder PrivateNet(KanadePrivateNet net)
+    {
+        _privateNet = net;
+        return this;
+    }
+
+    /// <summary>What makes uploads survive packet loss.</summary>
+    public KanadeClientBuilder Loss(KanadeLoss loss)
+    {
+        _loss = loss;
+        return this;
+    }
+
     /// <summary>When to close connections.</summary>
-    public KanadeLimits Limits { get; init; } = new();
+    public KanadeClientBuilder Limits(KanadeLimits limits)
+    {
+        _limits = limits;
+        return this;
+    }
+
     /// <summary>The libcronet shared library, by default the one that comes with this package. It
     /// becomes a part of the process, so never take the path from somebody you do not trust.</summary>
-    public string? Libcronet { get; init; }
-    /// <summary>SOCKS5 proxies.</summary>
-    public IReadOnlyList<KanadeSocks5> Socks5 { get; init; } = [];
-    /// <summary>TCP ports that lead to one target each.</summary>
-    public IReadOnlyList<KanadeForward> Forward { get; init; } = [];
-    /// <summary>The same for UDP.</summary>
-    public IReadOnlyList<KanadeForward> ForwardUdp { get; init; } = [];
+    public KanadeClientBuilder Libcronet(string? path)
+    {
+        _libcronet = path;
+        return this;
+    }
 
-    internal unsafe ConfigHandle Build()
+    /// <summary>Reads a configuration file of the program kanade-client first. All other steps change it
+    /// further.</summary>
+    public KanadeClientBuilder File(string path)
+    {
+        _file = path;
+        return this;
+    }
+
+    /// <summary>Starts a client and sees that the server answers and accepts the login.</summary>
+    /// <param name="timeout">How long that may take. With zero it does not ask the server; the client
+    /// then connects when an application first needs it. A client connects again by itself whenever
+    /// the network comes back.</param>
+    /// <exception cref="KanadeException">Nothing is left running.</exception>
+    public unsafe KanadeClient Start(TimeSpan timeout)
+    {
+        if (Native.kanade_api_version() is var version and not Native.ApiVersion)
+        {
+            throw new KanadeException(KanadeError.Internal, $"the library has version {version} of the interface instead of {Native.ApiVersion}");
+        }
+        using var config = Build();
+        KanadeException.ThrowIfFailed(Native.kanade_start(config, KanadeClient.Milliseconds(timeout), out var client, out var error), error);
+        return new KanadeClient(new ClientHandle(client));
+    }
+
+    private unsafe ConfigHandle Build()
     {
         nint loaded;
-        if (File is null)
+        if (_file is null)
         {
             loaded = Native.kanade_config_new();
         }
         else
         {
-            KanadeException.ThrowIfFailed(Native.kanade_config_load(File, out loaded, out var error), error);
+            KanadeException.ThrowIfFailed(Native.kanade_config_load(_file, out loaded, out var error), error);
         }
         var config = new ConfigHandle(loaded);
         try
         {
-            if (Link is not null)
+            if (_link is not null)
             {
-                KanadeException.ThrowIfFailed(Native.kanade_config_set_link(config, Link, out var error), error);
+                KanadeException.ThrowIfFailed(Native.kanade_config_set_link(config, _link, out var error), error);
             }
-            if (Server is { } server)
+            if (_server is { } server)
             {
-                Set("the server", Native.kanade_config_set_server(config, server.Name, server.Port, server.Username, server.Password));
-                Set("the server's IP address", Native.kanade_config_set_server_ip(config, server.Ip));
-                Set("the server's SNI", Native.kanade_config_set_server_sni(config, server.Sni));
-                Set("the server's CA", Native.kanade_config_set_server_ca(config, server.Ca));
+                KanadeException.ThrowIfFailed("the server", Native.kanade_config_set_server(config, server.Name, server.Port, server.Username, server.Password));
+                KanadeException.ThrowIfFailed("the server's IP address", Native.kanade_config_set_server_ip(config, server.Ip));
+                KanadeException.ThrowIfFailed("the server's SNI", Native.kanade_config_set_server_sni(config, server.Sni));
+                KanadeException.ThrowIfFailed("the server's CA", Native.kanade_config_set_server_ca(config, server.Ca));
             }
-            if (Loss is { } loss)
+            if (_loss is { } loss)
             {
-                Set("the loss strategy", Native.kanade_config_set_loss(config, (int)loss));
+                KanadeException.ThrowIfFailed("the loss strategy", Native.kanade_config_set_loss(config, (int)loss));
             }
-            if (Limits.Connections != 0)
+            if (_limits.Connections != 0)
             {
-                Set("the limit of connections", Native.kanade_config_set_max_connections(config, Limits.Connections));
+                KanadeException.ThrowIfFailed("the limit of connections", Native.kanade_config_set_max_connections(config, _limits.Connections));
             }
-            if (Limits.IdleTimeout != TimeSpan.Zero)
+            if (_limits.IdleTimeout != TimeSpan.Zero)
             {
-                Set("the idle timeout", Native.kanade_config_set_idle_timeout(config, KanadeClient.Milliseconds(Limits.IdleTimeout)));
+                KanadeException.ThrowIfFailed("the idle timeout", Native.kanade_config_set_idle_timeout(config, KanadeClient.Milliseconds(_limits.IdleTimeout)));
             }
-            if (Limits.Memory != 0)
+            if (_limits.Memory != 0)
             {
-                Set("the memory limit", Native.kanade_config_set_memory_limit(config, Limits.Memory));
+                KanadeException.ThrowIfFailed("the memory limit", Native.kanade_config_set_memory_limit(config, _limits.Memory));
             }
-            if (Libcronet is not null)
+            if (_libcronet is not null)
             {
-                Set("the path of libcronet", Native.kanade_config_set_libcronet(config, Libcronet));
+                KanadeException.ThrowIfFailed("the path of libcronet", Native.kanade_config_set_libcronet(config, _libcronet));
             }
-            foreach (var s in Socks5)
-            {
-                Set("a SOCKS5 proxy", Native.kanade_config_add_socks5(config, s.Address, s.Port, s.Username, s.Password));
-            }
-            foreach (var f in Forward)
-            {
-                Set("a forward", Native.kanade_config_add_forward(config, f.Address, f.Port, f.Target));
-            }
-            foreach (var f in ForwardUdp)
-            {
-                Set("a UDP forward", Native.kanade_config_add_forward_udp(config, f.Address, f.Port, f.Target));
-            }
+            _proxy?.AddTo(config, null);
+            _privateNet?.AddTo(config);
             return config;
         }
         catch
         {
             config.Dispose();
             throw;
-        }
-    }
-
-    private static void Set(string what, int status)
-    {
-        if (status != 0)
-        {
-            throw new KanadeException((KanadeError)status, $"{what} is not what it should be");
         }
     }
 }
@@ -203,6 +345,14 @@ public sealed class KanadeException : Exception
     public KanadeError Error { get; }
 
     internal KanadeException(KanadeError error, string message) : base(message) => Error = error;
+
+    internal static void ThrowIfFailed(string what, int status)
+    {
+        if (status != 0)
+        {
+            throw new KanadeException((KanadeError)status, $"{what} is not what it should be");
+        }
+    }
 
     internal static unsafe void ThrowIfFailed(int status, byte* error)
     {
@@ -252,7 +402,8 @@ public enum KanadeLogLevel
     Debug = 4,
 }
 
-/// <summary>A running client. All methods block and may be called on any thread.</summary>
+/// <summary>A running client, from <see cref="Builder"/>. All methods block and may be called on any
+/// thread.</summary>
 /// <remarks>Experimental: this may still change in incompatible ways before 1.0.</remarks>
 public sealed class KanadeClient : IDisposable
 {
@@ -261,27 +412,13 @@ public sealed class KanadeClient : IDisposable
     // the last one to use it closes it, and until then more may come.
     private volatile bool _disposed;
 
-    private KanadeClient(ClientHandle client) => _client = client;
+    internal KanadeClient(ClientHandle client) => _client = client;
+
+    /// <summary>The way to a client.</summary>
+    public static KanadeClientBuilder Builder() => new();
 
     /// <summary>The version of the library.</summary>
     public static unsafe string Version => Marshal.PtrToStringUTF8((nint)Native.kanade_version())!;
-
-    /// <summary>Starts a client and sees that the server answers and accepts the login.</summary>
-    /// <param name="config">The settings.</param>
-    /// <param name="timeout">How long that may take. With zero it does not ask the server; the client
-    /// then connects when an application first needs it. A client connects again by itself whenever
-    /// the network comes back.</param>
-    /// <exception cref="KanadeException">Nothing is left running.</exception>
-    public static unsafe KanadeClient Start(KanadeConfig config, TimeSpan timeout)
-    {
-        if (Native.kanade_api_version() is var version and not Native.ApiVersion)
-        {
-            throw new KanadeException(KanadeError.Internal, $"the library has version {version} of the interface instead of {Native.ApiVersion}");
-        }
-        using var settings = config.Build();
-        KanadeException.ThrowIfFailed(Native.kanade_start(settings, Milliseconds(timeout), out var client, out var error), error);
-        return new KanadeClient(new ClientHandle(client));
-    }
 
     /// <summary>Sees whether the server answers and accepts the login now.</summary>
     /// <exception cref="KanadeException">It does not.</exception>
@@ -292,20 +429,24 @@ public sealed class KanadeClient : IDisposable
         KanadeException.ThrowIfFailed(Native.kanade_check(_client, Milliseconds(timeout), out var error), error);
     }
 
-    /// <summary>The port of the SOCKS5 proxy with this index.</summary>
-    public ushort Socks5Port(int index = 0) => Port(0, index);
+    /// <summary>The port of a SOCKS5 inbound.</summary>
+    /// <param name="index">Its index, in the order in which they were added.</param>
+    /// <param name="network">The ID of the private network that it leads into. Null, the default, is for
+    /// those of <see cref="KanadeClientBuilder.Proxy"/>.</param>
+    /// <exception cref="ArgumentOutOfRangeException">There is none.</exception>
+    public ushort Socks5Port(int index = 0, string? network = null) => Port(0, index, network);
 
-    /// <summary>The port of the TCP forward with this index.</summary>
-    public ushort ForwardPort(int index = 0) => Port(1, index);
+    /// <summary>The port of a TCP forward, as for <see cref="Socks5Port"/>.</summary>
+    public ushort ForwardPort(int index = 0, string? network = null) => Port(1, index, network);
 
-    /// <summary>The port of the UDP forward with this index.</summary>
-    public ushort ForwardUdpPort(int index = 0) => Port(2, index);
+    /// <summary>The port of a UDP forward, as for <see cref="Socks5Port"/>.</summary>
+    public ushort ForwardUdpPort(int index = 0, string? network = null) => Port(2, index, network);
 
-    private ushort Port(int kind, int index)
+    private ushort Port(int kind, int index, string? network)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentOutOfRangeException.ThrowIfNegative(index);
-        var port = Native.kanade_port(_client, kind, (nuint)index);
+        var port = Native.kanade_port_via(_client, network, kind, (nuint)index);
         return port != 0 ? port : throw new ArgumentOutOfRangeException(nameof(index));
     }
 

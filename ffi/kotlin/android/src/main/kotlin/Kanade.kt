@@ -22,7 +22,7 @@ public enum class KanadeLoss { B2ON, B2ON_RECOVERY }
  *   a relay
  * @property ca a PEM file with the only root certificates to trust
  */
-public class KanadeServer(
+public class KanadeServer @JvmOverloads constructor(
     public val name: String,
     public val username: String,
     public val password: String,
@@ -36,34 +36,110 @@ public class KanadeServer(
 }
 
 /**
- * A SOCKS5 proxy for TCP and UDP. With a user name and a password, applications have to log in.
+ * Ports of this phone for its applications. What they lead to depends on where these are given: to
+ * [KanadeClient.Builder.proxy] or to [KanadePrivateNet.network].
  *
- * @property port 0 lets the system choose, see [KanadeClient.socks5Port]
- * @property address the IP address to listen on. Everybody who can reach it can use the server,
- *   also the other apps of the phone or users of the computer.
+ * Port 0 lets the system choose, see [KanadeClient.socks5Port]. Everybody who can reach the address can
+ * use the port, also the other apps of the phone or users of the computer.
  */
-public class KanadeSocks5(
-    public val port: Int = 0,
-    public val address: String = "127.0.0.1",
-    public val username: String? = null,
-    public val password: String? = null,
-)
+public class KanadeInbounds {
+    internal class Inbound(val kind: Int, val address: String, val port: Int, val first: String?, val second: String?)
+
+    internal val all = mutableListOf<Inbound>()
+
+    /** A SOCKS5 proxy for TCP and UDP. With a user name and a password, applications have to log in. */
+    @JvmOverloads
+    public fun socks5(
+        port: Int = 0,
+        address: String = "127.0.0.1",
+        username: String? = null,
+        password: String? = null,
+    ): KanadeInbounds = apply { all += Inbound(0, address, port, username, password) }
+
+    /**
+     * A TCP port that leads to one target.
+     *
+     * @param target a name or an address with a port as the server sees it, such as "example.net:22",
+     *   or an IPv4 address in a private network
+     */
+    @JvmOverloads
+    public fun forward(target: String, port: Int = 0, address: String = "127.0.0.1"): KanadeInbounds =
+        apply { all += Inbound(1, address, port, target, null) }
+
+    /** The same for UDP. */
+    @JvmOverloads
+    public fun forwardUdp(target: String, port: Int = 0, address: String = "127.0.0.1"): KanadeInbounds =
+        apply { all += Inbound(2, address, port, target, null) }
+}
 
 /**
- * A port that leads to one target.
+ * Who may come into the network that this phone is in. Nobody at first.
  *
- * @property target a name or an address with a port as the server sees it, such as "example.net:22"
+ * @property id what the server and visitors call it: up to 63 lowercase letters, digits and hyphens
  */
-public class KanadeForward(
-    public val target: String,
-    public val port: Int = 0,
-    public val address: String = "127.0.0.1",
-)
+public class KanadeGateway(public val id: String) {
+    internal val visitors = mutableListOf<String>()
+
+    /**
+     * Let a device reach what the rules allow, and nothing else.
+     *
+     * @param name for the log
+     * @param key its public key
+     * @param allow rules: a protocol, an IPv4 address or network, and a port or *, such as
+     *   "tcp://192.168.1.1:80" or "udp://192.168.1.16/28:*"
+     */
+    public fun visitor(name: String, key: String, vararg allow: String): KanadeGateway =
+        apply { visitors += listOf(name, key, allow.joinToString(" ")) }
+}
+
+/**
+ * What a client has to do with private networks: visit them, or let others into the one that this phone
+ * is in. No port to the outside is open for that; both sides only connect to the server, which has to
+ * allow it.
+ *
+ * @param deviceKey from [newDeviceKey]. It is how others recognize this device.
+ */
+public class KanadePrivateNet(internal val deviceKey: String) {
+    internal class Network(val id: String, val key: String, val inbounds: KanadeInbounds)
+
+    internal val networks = mutableListOf<Network>()
+    internal var gateway: KanadeGateway? = null
+
+    /**
+     * Visit a network. Everything that arrives at the inbounds goes into it, and nothing to the internet.
+     *
+     * @param id the ID of its gateway
+     * @param key the public key of its gateway
+     */
+    public fun network(id: String, key: String, inbounds: KanadeInbounds): KanadePrivateNet =
+        apply { networks += Network(id, key, inbounds) }
+
+    /** Let others into the network that this phone is in. */
+    public fun gateway(gateway: KanadeGateway): KanadePrivateNet = apply { this.gateway = gateway }
+
+    public companion object {
+        /**
+         * Make a key. It is a secret: make it once for each device and keep it where the system keeps
+         * passwords.
+         */
+        @JvmStatic
+        public fun newDeviceKey(): String = checkNotNull(Native.newDeviceKey()) { "cannot make a key" }
+
+        /**
+         * The half of a device key that others need to know this device.
+         *
+         * @throws IllegalArgumentException if this is not a device key
+         */
+        @JvmStatic
+        public fun publicKey(deviceKey: String): String =
+            requireNotNull(Native.publicKey(deviceKey)) { "this is not a device key" }
+    }
+}
 
 /**
  * For a phone with little memory. A client that comes to a limit closes connections and UDP flows,
  * those that have been quiet the longest first, and applications see that they have been cut. 0 leaves
- * what the file says, or else no limit.
+ * what a file says, or else no limit.
  *
  * @property connections the most TCP connections and UDP flows at once. One more takes the place of a
  *   quiet one, or is refused if there is none.
@@ -75,29 +151,6 @@ public class KanadeLimits @JvmOverloads constructor(
     public val connections: Int = 0,
     public val idleTimeoutMillis: Long = 0,
     public val memory: Long = 0,
-)
-
-/**
- * What a client needs: a server, from any of [file], [link] and [server], and something to listen on.
- *
- * @property file a configuration file of kanade-client. This is the only way to private networks for
- *   now. The other settings change it further.
- * @property link a kanade:// link with a server
- * @property loss what the file or the link says if it is null
- * @property libcronet the libcronet shared library, by default the one that comes with this. It
- *   becomes a part of the process, so never take the path from somebody you do not trust.
- * @property limits when to close connections
- */
-public class KanadeConfig @JvmOverloads constructor(
-    public val server: KanadeServer? = null,
-    public val socks5: List<KanadeSocks5> = emptyList(),
-    public val forward: List<KanadeForward> = emptyList(),
-    public val forwardUdp: List<KanadeForward> = emptyList(),
-    public val file: File? = null,
-    public val link: String? = null,
-    public val loss: KanadeLoss? = null,
-    public val libcronet: File? = null,
-    public val limits: KanadeLimits = KanadeLimits(),
 )
 
 /** What went wrong. */
@@ -175,7 +228,7 @@ public fun interface KanadeLog {
 }
 
 /**
- * A running client. All methods block, so do not call them on the main thread, and may be called on
+ * A running client, from [Builder]. All methods block, so do not call them on the main thread, and may be called on
  * any other. It has to be closed, or it runs until the process ends.
  */
 public class KanadeClient private constructor(private var client: Long) : AutoCloseable {
@@ -194,20 +247,26 @@ public class KanadeClient private constructor(private var client: Long) : AutoCl
         Native.check(client, milliseconds(timeoutMillis))
     }
 
-    /** The port of the SOCKS5 proxy with this index in the configuration, 0 if there is none. */
+    /**
+     * The port of a SOCKS5 inbound, 0 if there is none.
+     *
+     * @param index its index, in the order in which they were added
+     * @param network the ID of the private network that it leads into, or null for those of
+     *   [Builder.proxy]
+     */
     @JvmOverloads
-    public fun socks5Port(index: Int = 0): Int = port(0, index)
+    public fun socks5Port(index: Int = 0, network: String? = null): Int = port(0, index, network)
 
-    /** The port of the TCP forward with this index in the configuration, 0 if there is none. */
+    /** The port of a TCP forward, as for [socks5Port]. */
     @JvmOverloads
-    public fun forwardPort(index: Int = 0): Int = port(1, index)
+    public fun forwardPort(index: Int = 0, network: String? = null): Int = port(1, index, network)
 
-    /** The port of the UDP forward with this index in the configuration, 0 if there is none. */
+    /** The port of a UDP forward, as for [socks5Port]. */
     @JvmOverloads
-    public fun forwardUdpPort(index: Int = 0): Int = port(2, index)
+    public fun forwardUdpPort(index: Int = 0, network: String? = null): Int = port(2, index, network)
 
-    private fun port(kind: Int, index: Int): Int = lock.read {
-        if (index < 0) 0 else Native.port(client, kind, index)
+    private fun port(kind: Int, index: Int, network: String?): Int = lock.read {
+        if (index < 0) 0 else Native.port(client, network, kind, index)
     }
 
     /**
@@ -238,11 +297,46 @@ public class KanadeClient private constructor(private var client: Long) : AutoCl
         client = 0
     }
 
-    public companion object {
-        /** The version of the library. */
-        @JvmStatic
-        public val version: String
-            get() = Native.version()
+    /**
+     * Puts a client together. Every step is optional, but there must be a server, from [server] or
+     * [link], and something to do: a proxy or a private network. What is wrong with the settings, [start]
+     * says.
+     */
+    public class Builder {
+        private var server: KanadeServer? = null
+        private var link: String? = null
+        private var file: File? = null
+        private var libcronet: File? = null
+        private var proxy: KanadeInbounds? = null
+        private var privateNet: KanadePrivateNet? = null
+        private var loss: KanadeLoss? = null
+        private var limits = KanadeLimits()
+
+        public fun server(server: KanadeServer): Builder = apply { this.server = server }
+
+        /** Take the server from a kanade:// link. */
+        public fun link(link: String): Builder = apply { this.link = link }
+
+        /** Lead applications through the server to the internet. */
+        public fun proxy(inbounds: KanadeInbounds): Builder = apply { proxy = inbounds }
+
+        /** Visit private networks, or let others into this one. */
+        public fun privateNet(net: KanadePrivateNet): Builder = apply { privateNet = net }
+
+        /** [KanadeLoss.B2ON] by default. */
+        public fun loss(loss: KanadeLoss): Builder = apply { this.loss = loss }
+
+        /** When to close connections. */
+        public fun limits(limits: KanadeLimits): Builder = apply { this.limits = limits }
+
+        /**
+         * The libcronet shared library, by default the one that comes with this. It becomes a part of the
+         * process, so never take the path from somebody you do not trust.
+         */
+        public fun libcronet(library: File): Builder = apply { libcronet = library }
+
+        /** Read a configuration file of the program kanade-client first. All other steps change it further. */
+        public fun file(file: File): Builder = apply { this.file = file }
 
         /**
          * Start a client and see that the server answers and accepts the login.
@@ -252,30 +346,39 @@ public class KanadeClient private constructor(private var client: Long) : AutoCl
          *   whenever the network comes back.
          * @throws KanadeException if it cannot; nothing is left running
          */
-        @JvmStatic
         @Throws(KanadeException::class)
-        public fun start(config: KanadeConfig, timeoutMillis: Long): KanadeClient {
-            val server = config.server
-            val inbounds = config.socks5.map { Triple(0, it.address, it.port) to listOf(it.username, it.password) } +
-                config.forward.map { Triple(1, it.address, it.port) to listOf(it.target, null) } +
-                config.forwardUdp.map { Triple(2, it.address, it.port) to listOf(it.target, null) }
+        public fun start(timeoutMillis: Long): KanadeClient {
+            val networks = privateNet?.networks.orEmpty()
+            // Each with the ID of its network.
+            val inbounds: List<Pair<String?, KanadeInbounds.Inbound>> = proxy?.all.orEmpty().map { null to it } +
+                networks.flatMap { network -> network.inbounds.all.map { network.id to it } }
             val client = Native.start(
                 arrayOf(
-                    config.file?.path, config.link, config.libcronet?.path,
+                    file?.path, link, libcronet?.path,
                     server?.name, server?.username, server?.password, server?.ip, server?.sni, server?.ca?.path,
+                    privateNet?.deviceKey, privateNet?.gateway?.id,
                 ),
                 port(server?.port ?: 443),
-                config.loss?.ordinal ?: -1,
-                config.limits.run {
+                loss?.ordinal ?: -1,
+                limits.run {
                     longArrayOf(connections.toLong(), milliseconds(idleTimeoutMillis).toLong(), memory)
                 }.onEach { require(it >= 0) { "a limit is negative" } },
-                inbounds.map { it.first.first }.toIntArray(),
-                inbounds.map { port(it.first.third) }.toIntArray(),
-                inbounds.flatMap { listOf(it.first.second) + it.second }.toTypedArray(),
+                networks.flatMap { listOf(it.id, it.key) }.toTypedArray(),
+                privateNet?.gateway?.visitors.orEmpty().toTypedArray(),
+                inbounds.map { (_, it) -> it.kind }.toIntArray(),
+                inbounds.map { (_, it) -> port(it.port) }.toIntArray(),
+                inbounds.flatMap { (network, it) -> listOf(network, it.address, it.first, it.second) }.toTypedArray(),
                 milliseconds(timeoutMillis),
             )
             return KanadeClient(client)
         }
+    }
+
+    public companion object {
+        /** The version of the library. */
+        @JvmStatic
+        public val version: String
+            get() = Native.version()
 
         /** Hand every message up to [level] to [log], for all clients. null, the default, logs nothing. */
         @JvmStatic
@@ -303,12 +406,17 @@ internal object Native {
 
     @JvmStatic external fun start(
         texts: Array<String?>, port: Int, loss: Int, limits: LongArray,
+        networks: Array<String>, visitors: Array<String>,
         kinds: IntArray, ports: IntArray, inbounds: Array<String?>, timeout: Int,
     ): Long
 
+    @JvmStatic external fun newDeviceKey(): String?
+
+    @JvmStatic external fun publicKey(deviceKey: String): String?
+
     @JvmStatic external fun check(client: Long, timeout: Int)
 
-    @JvmStatic external fun port(client: Long, kind: Int, index: Int): Int
+    @JvmStatic external fun port(client: Long, network: String?, kind: Int, index: Int): Int
 
     @JvmStatic external fun stats(client: Long, values: LongArray)
 

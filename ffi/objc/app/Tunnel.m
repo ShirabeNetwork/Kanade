@@ -22,9 +22,7 @@
     NSDictionary *wanted = ((NETunnelProviderProtocol *)self.protocolConfiguration).providerConfiguration;
     dispatch_async(_work, ^{
         NSError *error;
-        self->_client = [[KNDClient alloc] initWithConfiguration:configuration(wanted, wanted[@"KANADE_PASSWORD"], KNDLossB2on)
-                                                         timeout:10
-                                                           error:&error];
+        self->_client = [builder(wanted, wanted[@"KANADE_PASSWORD"], KNDLossB2on) startWithTimeout:10 error:&error];
         if (!self->_client) {
             done(error);
             return;

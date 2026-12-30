@@ -345,7 +345,7 @@ static id waitFor(void (^start)(void (^done)(id))) {
     NSError *error;
     // Somebody may have to allow it to use the local network first.
     for (int i = 0; i < 12 && !_client; i++) {
-        _client = [[KNDClient alloc] initWithConfiguration:configuration(_settings, password, KNDLossB2on) timeout:5 error:&error];
+        _client = [builder(_settings, password, KNDLossB2on) startWithTimeout:5 error:&error];
         if (!_client) {
             [self say:@"%ld: %@", (long)error.code, error.localizedDescription];
         }
@@ -363,9 +363,7 @@ static id waitFor(void (^start)(void (^done)(id))) {
     [_client stop];
 
     for (int i = 0; i < 40; i++) {
-        KNDClient *client = [[KNDClient alloc] initWithConfiguration:configuration(_settings, password, (KNDLoss)(i % 2))
-                                                             timeout:10
-                                                               error:&error];
+        KNDClient *client = [builder(_settings, password, (KNDLoss)(i % 2)) startWithTimeout:10 error:&error];
         if (![self expect:client != nil what:[NSString stringWithFormat:@"start %d: %@", i, error.localizedDescription]]) {
             break;
         }
@@ -378,11 +376,11 @@ static id waitFor(void (^start)(void (^done)(id))) {
         }
     }
 
-    KNDClient *wrong = [[KNDClient alloc] initWithConfiguration:configuration(_settings, @"wrong", KNDLossB2on) timeout:10 error:&error];
+    KNDClient *wrong = [builder(_settings, @"wrong", KNDLossB2on) startWithTimeout:10 error:&error];
     [self expect:!wrong && error.code == KNDErrorRefused what:@"a wrong password"];
     [self say:@"wrong password: %@", error.localizedDescription];
 
-    _client = [[KNDClient alloc] initWithConfiguration:configuration(_settings, password, KNDLossB2on) timeout:10 error:&error];
+    _client = [builder(_settings, password, KNDLossB2on) startWithTimeout:10 error:&error];
     if (_settings[@"KANADE_TEST_TUNNEL"] && [self expect:[self startTunnel] what:@"the tunnel does not start"]) {
         [self useTunnel:3];
         [self floodTunnel:1000];
@@ -400,9 +398,7 @@ static id waitFor(void (^start)(void (^done)(id))) {
               data ? @"works" : @"does not work"];
     [_client stop];
     _failures = 0;
-    _client = [[KNDClient alloc] initWithConfiguration:configuration(_settings, _settings[@"KANADE_PASSWORD"], KNDLossB2on)
-                                               timeout:10
-                                                 error:&error];
+    _client = [builder(_settings, _settings[@"KANADE_PASSWORD"], KNDLossB2on) startWithTimeout:10 error:&error];
     if ([self expect:_client != nil what:@"start again"]) {
         [self use:_client];
     }

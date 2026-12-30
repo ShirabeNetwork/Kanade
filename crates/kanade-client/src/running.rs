@@ -14,7 +14,7 @@ use tokio::task::JoinSet;
 use tokio::time::error::Elapsed;
 use tokio::time::timeout;
 
-use crate::config::{Config, Loss};
+use crate::config::{Config, Device, Loss};
 use crate::cronet::{Engine, Library};
 use crate::error::{Error, ErrorKind, Kind};
 use crate::inbound_udp::{Flows, Listener};
@@ -205,7 +205,10 @@ fn networks(config: &Config) -> Result<Networks> {
     let mut visitors = HashMap::new();
     let mut gateway = None;
     if let Some(device) = &config.device {
-        let device = lan::Device::load(&device.key)?;
+        let device = match device {
+            Device::File(path) => lan::Device::load(path)?,
+            Device::Key(key) => key.clone(),
+        };
         tracing::info!("this device is {}", device.public());
         for network in &config.network {
             let visitor = Visitor::new(&device, &network.id, network.key()?)?;

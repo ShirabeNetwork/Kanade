@@ -1,10 +1,13 @@
 package kanade
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"strconv"
@@ -13,25 +16,35 @@ import (
 	"time"
 )
 
-func config(t *testing.T) Config {
+func server(t *testing.T) Server {
 	port, err := strconv.ParseUint(os.Getenv("KANADE_PORT"), 10, 16)
 	if err != nil {
 		t.Skip("scripts/ffi.py runs this")
 	}
-	return Config{
-		Server: Server{
-			Name: os.Getenv("KANADE_SERVER"), Port: uint16(port),
-			Username: os.Getenv("KANADE_USERNAME"), Password: os.Getenv("KANADE_PASSWORD"),
-			IP: os.Getenv("KANADE_IP"), CA: os.Getenv("KANADE_CA"),
-		},
-		Libcronet: os.Getenv("KANADE_LIBCRONET"),
-		Socks5:    []Socks5{{}},
+	return Server{
+		Name: os.Getenv("KANADE_SERVER"), Port: uint16(port),
+		Username: os.Getenv("KANADE_USERNAME"), Password: os.Getenv("KANADE_PASSWORD"),
+		IP: os.Getenv("KANADE_IP"), CA: os.Getenv("KANADE_CA"),
 	}
 }
 
-func expect(t *testing.T, config Config, status Status) {
+func builder(t *testing.T) *Builder {
+	return NewBuilder().Server(server(t)).Libcronet(os.Getenv("KANADE_LIBCRONET"))
+}
+
+func start(t *testing.T, builder *Builder) *Client {
 	t.Helper()
-	client, err := Start(config, 10*time.Second)
+	client, err := builder.Start(10 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Stop)
+	return client
+}
+
+func expect(t *testing.T, builder *Builder, status Status) {
+	t.Helper()
+	client, err := builder.Start(10 * time.Second)
 	var failure *Error
 	if client != nil || !errors.As(err, &failure) || failure.Status != status || failure.Message == "" {
 		t.Fatalf("%v instead of status %d", err, status)
@@ -39,26 +52,123 @@ func expect(t *testing.T, config Config, status Status) {
 }
 
 func TestErrors(t *testing.T) {
-	expect(t, Config{}, InvalidConfig)
-	expect(t, Config{File: "nowhere.toml"}, InvalidConfig)
-	expect(t, Config{Link: "kanade://nobody"}, InvalidConfig)
+	expect(t, NewBuilder(), InvalidConfig)
+	expect(t, NewBuilder().File("nowhere.toml"), InvalidConfig)
+	expect(t, NewBuilder().Link("kanade://nobody"), InvalidConfig)
 
-	good := config(t)
-	bad := good
-	bad.Server.IP = "a.example"
-	expect(t, bad, InvalidArgument)
-	bad = good
-	bad.Forward = []Forward{{Target: "nowhere"}}
-	expect(t, bad, InvalidArgument)
-	bad = good
-	bad.Limits.Memory = 1000
-	expect(t, bad, InvalidArgument)
-	bad = good
-	bad.Server.Password = "wrong"
-	expect(t, bad, Refused)
-	bad = good
-	bad.Libcronet = "nowhere.so"
-	expect(t, bad, NoLibcronet)
+	good := NewInbounds().Socks5(Socks5{})
+	expect(t, builder(t), InvalidConfig)
+	bad := server(t)
+	bad.IP = "a.example"
+	expect(t, builder(t).Proxy(good).Server(bad), InvalidArgument)
+	expect(t, builder(t).Proxy(NewInbounds().Forward(Forward{Target: "nowhere"})), InvalidArgument)
+	expect(t, builder(t).Proxy(good).Limits(Limits{Memory: 1000}), InvalidArgument)
+	bad = server(t)
+	bad.Password = "wrong"
+	expect(t, builder(t).Proxy(good).Server(bad), Refused)
+	expect(t, builder(t).Proxy(good).Libcronet("nowhere.so"), NoLibcronet)
+
+	// They come from the library, so they need not say everything here.
+	key, public := device(t)
+	into := func(id, key, target string) *PrivateNet {
+		own, _ := device(t)
+		return NewPrivateNet(own).Network(id, key, NewInbounds().Forward(Forward{Target: target}))
+	}
+	expect(t, builder(t).PrivateNet(NewPrivateNet("")), InvalidArgument)
+	expect(t, builder(t).PrivateNet(NewPrivateNet(public[1:]).Gateway(NewGateway("home"))), InvalidArgument)
+	expect(t, builder(t).PrivateNet(into("", public, "192.168.1.1:80")), InvalidArgument)
+	expect(t, builder(t).PrivateNet(into("home", "no key", "192.168.1.1:80")), InvalidConfig)
+	expect(t, builder(t).PrivateNet(into("home", public, "a.example:80")), InvalidConfig)
+	expect(t, builder(t).PrivateNet(NewPrivateNet(key).Gateway(NewGateway("home").Visitor("a", public, "192.168.1.1"))), InvalidConfig)
+}
+
+// device returns a new key and its public half.
+func device(t *testing.T) (string, string) {
+	t.Helper()
+	key, err := NewDeviceKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	public, err := PublicKey(key)
+	if err != nil || public == key {
+		t.Fatal(public, err)
+	}
+	if _, err := PublicKey(key[1:]); err == nil {
+		t.Fatal("half a key")
+	}
+	return key, public
+}
+
+func TestPrivateNet(t *testing.T) {
+	website, err := url.Parse(os.Getenv("KANADE_TEST_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	echo := os.Getenv("KANADE_TEST_UDP")
+	home, homePublic := device(t)
+	laptop, laptopPublic := device(t)
+	gateway := NewGateway("home").Visitor("laptop", laptopPublic, "tcp://"+website.Host, "udp://"+echo)
+	start(t, builder(t).PrivateNet(NewPrivateNet(home).Gateway(gateway)))
+	inside := NewInbounds().
+		Forward(Forward{Target: "127.0.0.1:9"}).
+		Forward(Forward{Target: website.Host}).
+		ForwardUDP(Forward{Target: echo})
+	visitor := start(t, builder(t).
+		Proxy(NewInbounds().Forward(Forward{Target: website.Host})).
+		PrivateNet(NewPrivateNet(laptop).Network("home", homePublic, inside)))
+	ports := map[uint16]bool{
+		visitor.Port(InboundForward, 0):                   true,
+		visitor.NetworkPort("home", InboundForward, 0):    true,
+		visitor.NetworkPort("home", InboundForward, 1):    true,
+		visitor.NetworkPort("home", InboundForwardUDP, 0): true,
+	}
+	if len(ports) != 4 || ports[0] || visitor.Port(InboundForward, 1) != 0 || visitor.Port(InboundForwardUDP, 0) != 0 ||
+		visitor.NetworkPort("home", InboundForward, 2) != 0 || visitor.NetworkPort("office", InboundForward, 0) != 0 {
+		t.Fatal(ports)
+	}
+
+	web := &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	get := func(port uint16) ([]byte, error) {
+		response, err := web.Get(fmt.Sprintf("http://127.0.0.1:%d/", port))
+		if err != nil {
+			return nil, err
+		}
+		defer response.Body.Close()
+		return io.ReadAll(response.Body)
+	}
+	// The gateway tells the server that it is there after it has started.
+	var body []byte
+	for begin := time.Now(); ; time.Sleep(100 * time.Millisecond) {
+		if body, err = get(visitor.NetworkPort("home", InboundForward, 1)); err == nil {
+			break
+		} else if time.Since(begin) > 20*time.Second {
+			t.Fatal(err)
+		}
+	}
+	if digest := fmt.Sprintf("%x", sha256.Sum256(body)); digest != os.Getenv("KANADE_TEST_SHA256") {
+		t.Fatal(len(body), digest)
+	}
+	if body, err := get(visitor.NetworkPort("home", InboundForward, 0)); err == nil {
+		t.Fatalf("not allowed: %q", body)
+	}
+
+	packets, err := net.Dial("udp", fmt.Sprintf("127.0.0.1:%d", visitor.NetworkPort("home", InboundForwardUDP, 0)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer packets.Close()
+	sent, got := bytes.Repeat([]byte("kanade"), 100), make([]byte, 2000)
+	for range 20 {
+		packets.Write(sent)
+		packets.SetReadDeadline(time.Now().Add(time.Second))
+		if n, err := packets.Read(got); err == nil {
+			if !bytes.Equal(got[:n], sent) {
+				t.Fatalf("%q", got[:n])
+			}
+			return
+		}
+	}
+	t.Fatal("no answer")
 }
 
 // connect returns connections to the forward that have sent nothing.
@@ -104,18 +214,13 @@ func cut(t *testing.T, connection net.Conn) {
 }
 
 func TestRelease(t *testing.T) {
-	config := config(t)
 	website, err := url.Parse(os.Getenv("KANADE_TEST_URL"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	config.Forward = []Forward{{Target: website.Host}}
-	config.Limits = Limits{Connections: 20, IdleTimeout: time.Hour, Memory: 4 << 30}
-	client, err := Start(config, 10*time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.Stop()
+	client := start(t, builder(t).
+		Proxy(NewInbounds().Forward(Forward{Target: website.Host})).
+		Limits(Limits{Connections: 20, IdleTimeout: time.Hour, Memory: 4 << 30}))
 	for range 3 {
 		before := client.Stats()
 		all := append(open(t, client, 3), connect(t, client, 17)...)
@@ -196,14 +301,8 @@ func someDoNotRead(t *testing.T, read func(net.Conn)) {
 			}()
 		}
 	}()
-	config := config(t)
-	config.Forward = []Forward{{Target: target.Addr().String()}}
-	client, err := Start(config, 10*time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.Stop()
-	start := time.Now()
+	client := start(t, builder(t).Proxy(NewInbounds().Forward(Forward{Target: target.Addr().String()})))
+	begin := time.Now()
 	for _, connection := range connect(t, client, 4) {
 		go read(connection)
 	}
@@ -213,29 +312,23 @@ func someDoNotRead(t *testing.T, read func(net.Conn)) {
 		t.Fatal(got, err, client.Stats())
 	}
 	stats := client.Stats()
-	t.Logf("%v, %+v", time.Since(start), stats)
+	t.Logf("%v, %+v", time.Since(begin), stats)
 	if stats.Closed == 0 || stats.Closed > 4 {
 		t.Fatal("closed the wrong number")
 	}
 }
 
 func TestStopWhileInUse(t *testing.T) {
-	config := config(t)
-	config.Forward = []Forward{{Target: "127.0.0.1:9"}}
-	config.ForwardUDP = []Forward{{Target: "127.0.0.1:9"}}
-	config.Loss = B2onRecovery
-	client, err := Start(config, 10*time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
+	nowhere := Forward{Target: "127.0.0.1:9"}
+	inbounds := NewInbounds().Socks5(Socks5{}).Forward(nowhere).ForwardUDP(nowhere)
+	client := start(t, builder(t).Proxy(inbounds).Loss(B2onRecovery))
 	for _, kind := range []Inbound{InboundSocks5, InboundForward, InboundForwardUDP} {
 		if client.Port(kind, 0) == 0 || client.Port(kind, 1) != 0 || client.Port(kind, -1) != 0 {
 			t.Fatal(kind)
 		}
 	}
-	taken := config
-	taken.Socks5 = []Socks5{{Port: client.Port(InboundSocks5, 0)}}
-	expect(t, taken, CannotListen)
+	taken := NewInbounds().Socks5(Socks5{Port: client.Port(InboundSocks5, 0)})
+	expect(t, builder(t).Proxy(taken), CannotListen)
 
 	var checks sync.WaitGroup
 	for range 8 {

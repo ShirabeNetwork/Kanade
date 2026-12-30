@@ -45,11 +45,9 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
  * the methods of String. */
 
 /* To be freed. NULL for null, or with an exception pending. */
-static char *text(JNIEnv *env, jobjectArray texts, jsize index) {
-    jstring string = (*env)->GetObjectArrayElement(env, texts, index);
+static char *text(JNIEnv *env, jstring string) {
     if (!string) return NULL;
     jbyteArray bytes = (*env)->CallObjectMethod(env, string, get_bytes, utf8);
-    (*env)->DeleteLocalRef(env, string);
     if ((*env)->ExceptionCheck(env)) return NULL;
     jsize length = (*env)->GetArrayLength(env, bytes);
     char *copy = malloc((size_t)length + 1);
@@ -61,6 +59,23 @@ static char *text(JNIEnv *env, jobjectArray texts, jsize index) {
     }
     (*env)->DeleteLocalRef(env, bytes);
     return copy;
+}
+
+/* The element `index` of an array that has `count` texts for each. Free them with
+ * drop() in any case. 0 with an exception pending. */
+static int read_texts(JNIEnv *env, jobjectArray all, jsize index, char **t, int count) {
+    memset(t, 0, (size_t)count * sizeof *t);
+    for (int i = 0; i < count; i++) {
+        jstring string = (*env)->GetObjectArrayElement(env, all, index * count + i);
+        t[i] = text(env, string);
+        (*env)->DeleteLocalRef(env, string);
+        if ((*env)->ExceptionCheck(env)) return 0;
+    }
+    return 1;
+}
+
+static void drop(char **t, int count) {
+    for (int i = 0; i < count; i++) free(t[i]);
 }
 
 static jbyteArray to_bytes(JNIEnv *env, const char *message) {
@@ -104,7 +119,7 @@ NATIVE(jstring, version)(JNIEnv *env, jclass class) {
     return to_string(env, kanade_version());
 }
 
-enum { FILE_PATH, LINK, LIBCRONET, NAME, USERNAME, PASSWORD, IP, SNI, CA, TEXTS };
+enum { FILE_PATH, LINK, LIBCRONET, NAME, USERNAME, PASSWORD, IP, SNI, CA, DEVICE_KEY, GATEWAY, TEXTS };
 
 /* Settings, to be freed, or NULL with an exception. */
 static kanade_config *settings(JNIEnv *env, char *const *t, jint port, jint loss, const jlong *limits) {
@@ -134,53 +149,71 @@ static kanade_config *settings(JNIEnv *env, char *const *t, jint port, jint loss
     if (ok && limits[2])
         ok = check(env, kanade_config_set_memory_limit(config, (uint64_t)limits[2]), NULL, "limits.memory");
     if (ok && t[LIBCRONET]) ok = check(env, kanade_config_set_libcronet(config, t[LIBCRONET]), NULL, "libcronet");
+    if (ok && t[DEVICE_KEY])
+        ok = check(env, kanade_config_set_device_key(config, t[DEVICE_KEY]), NULL, "the device key");
+    if (ok && t[GATEWAY]) ok = check(env, kanade_config_set_gateway(config, t[GATEWAY]), NULL, "the gateway");
     if (ok) return config;
     kanade_config_free(config);
     return NULL;
 }
 
-/* Three texts for each: the address, and a login or a target. */
-static int add(JNIEnv *env, kanade_config *config, jint kind, jint port, jobjectArray texts, jsize index) {
-    char *t[3] = {NULL, NULL, NULL};
-    int ok = 1;
-    for (int i = 0; ok && i < 3; i++) {
-        t[i] = text(env, texts, index * 3 + i);
-        ok = !(*env)->ExceptionCheck(env);
-    }
+/* Its ID and its key. */
+static int add_network(JNIEnv *env, kanade_config *config, jobjectArray networks, jsize index) {
+    char *t[2];
+    int ok = read_texts(env, networks, index, t, 2) &&
+             check(env, kanade_config_add_network(config, t[0], t[1]), NULL, "a private network");
+    drop(t, 2);
+    return ok;
+}
+
+/* Its name, its key and what it may reach. */
+static int add_visitor(JNIEnv *env, kanade_config *config, jobjectArray visitors, jsize index) {
+    char *t[3];
+    int ok = read_texts(env, visitors, index, t, 3) &&
+             check(env, kanade_config_add_visitor(config, t[0], t[1], t[2]), NULL, "a visitor");
+    drop(t, 3);
+    return ok;
+}
+
+/* Four texts for each: the network or NULL, the address, and a login or a target. */
+static int add_inbound(JNIEnv *env, kanade_config *config, jint kind, jint port, jobjectArray inbounds, jsize index) {
+    char *t[4];
+    int ok = read_texts(env, inbounds, index, t, 4);
     if (ok) {
         uint16_t p = (uint16_t)port;
-        kanade_status status = kind == KANADE_INBOUND_SOCKS5 ? kanade_config_add_socks5(config, t[0], p, t[1], t[2])
+        kanade_status status = kind == KANADE_INBOUND_SOCKS5
+                                   ? kanade_config_add_socks5_via(config, t[0], t[1], p, t[2], t[3])
                                : kind == KANADE_INBOUND_FORWARD
-                                   ? kanade_config_add_forward(config, t[0], p, t[1])
-                                   : kanade_config_add_forward_udp(config, t[0], p, t[1]);
+                                   ? kanade_config_add_forward_via(config, t[0], t[1], p, t[2])
+                                   : kanade_config_add_forward_udp_via(config, t[0], t[1], p, t[2]);
         ok = check(env, status, NULL, kind == KANADE_INBOUND_SOCKS5 ? "a SOCKS5 proxy" : "a forward");
     }
-    for (int i = 0; i < 3; i++) free(t[i]);
+    drop(t, 4);
     return ok;
 }
 
 NATIVE(jlong, start)(JNIEnv *env, jclass class, jobjectArray texts, jint port, jint loss, jlongArray limits,
-                     jintArray kinds, jintArray ports, jobjectArray inbounds, jint timeout) {
+                     jobjectArray networks, jobjectArray visitors, jintArray kinds, jintArray ports,
+                     jobjectArray inbounds, jint timeout) {
     (void)class;
-    char *t[TEXTS] = {NULL};
+    char *t[TEXTS];
     jlong l[3];
     (*env)->GetLongArrayRegion(env, limits, 0, 3, l);
-    kanade_config *config = NULL;
-    int ok = 1;
-    for (jsize i = 0; ok && i < TEXTS; i++) {
-        t[i] = text(env, texts, i);
-        ok = !(*env)->ExceptionCheck(env);
-    }
-    if (ok) config = settings(env, t, port, loss, l);
-    for (int i = 0; i < TEXTS; i++) free(t[i]);
+    kanade_config *config = read_texts(env, texts, 0, t, TEXTS) ? settings(env, t, port, loss, l) : NULL;
+    drop(t, TEXTS);
     if (!config) return 0;
 
-    jsize count = (*env)->GetArrayLength(env, kinds);
+    int ok = 1;
+    jsize count = (*env)->GetArrayLength(env, networks) / 2;
+    for (jsize i = 0; ok && i < count; i++) ok = add_network(env, config, networks, i);
+    count = (*env)->GetArrayLength(env, visitors) / 3;
+    for (jsize i = 0; ok && i < count; i++) ok = add_visitor(env, config, visitors, i);
+    count = (*env)->GetArrayLength(env, kinds);
     for (jsize i = 0; ok && i < count; i++) {
         jint kind, local_port;
         (*env)->GetIntArrayRegion(env, kinds, i, 1, &kind);
         (*env)->GetIntArrayRegion(env, ports, i, 1, &local_port);
-        ok = add(env, config, kind, local_port, inbounds, i);
+        ok = add_inbound(env, config, kind, local_port, inbounds, i);
     }
     kanade_client *client = NULL;
     if (ok) {
@@ -192,6 +225,26 @@ NATIVE(jlong, start)(JNIEnv *env, jclass class, jobjectArray texts, jint port, j
     return (jlong)(intptr_t)client;
 }
 
+/* Text that the library has made, or null. */
+static jstring take(JNIEnv *env, char *made) {
+    jstring string = made ? to_string(env, made) : NULL;
+    kanade_string_free(made);
+    return string;
+}
+
+NATIVE(jstring, newDeviceKey)(JNIEnv *env, jclass class) {
+    (void)class;
+    return take(env, kanade_device_key_new());
+}
+
+NATIVE(jstring, publicKey)(JNIEnv *env, jclass class, jstring device_key) {
+    (void)class;
+    char *key = text(env, device_key);
+    jstring public_key = (*env)->ExceptionCheck(env) ? NULL : take(env, kanade_device_key_public(key));
+    free(key);
+    return public_key;
+}
+
 NATIVE(void, check)(JNIEnv *env, jclass class, jlong client, jint timeout) {
     (void)class;
     char *message = NULL;
@@ -199,9 +252,13 @@ NATIVE(void, check)(JNIEnv *env, jclass class, jlong client, jint timeout) {
     check(env, status, message, NULL);
 }
 
-NATIVE(jint, port)(JNIEnv *env, jclass class, jlong client, jint kind, jint index) {
-    (void)env, (void)class;
-    return kanade_port((kanade_client *)(intptr_t)client, kind, (size_t)index);
+NATIVE(jint, port)(JNIEnv *env, jclass class, jlong client, jstring network, jint kind, jint index) {
+    (void)class;
+    char *id = text(env, network);
+    if ((*env)->ExceptionCheck(env)) return 0;
+    jint port = kanade_port_via((kanade_client *)(intptr_t)client, id, kind, (size_t)index);
+    free(id);
+    return port;
 }
 
 NATIVE(void, stats)(JNIEnv *env, jclass class, jlong client, jlongArray values) {

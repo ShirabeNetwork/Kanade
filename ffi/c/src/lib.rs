@@ -19,6 +19,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::time::Duration;
 
+use kanade_client::lan::Device;
 use kanade_client::{ErrorKind, Running};
 use tokio::runtime::{Builder, Runtime};
 
@@ -88,6 +89,13 @@ unsafe fn guard(error: *mut *mut c_char, body: impl FnOnce() -> Result<(), Failu
     status
 }
 
+/// Text that the caller frees, or null.
+fn give(text: impl FnOnce() -> Option<String>) -> *mut c_char {
+    let text = catch_unwind(AssertUnwindSafe(text)).ok().flatten();
+    let text = text.and_then(|text| CString::new(text).ok());
+    text.map_or(ptr::null_mut(), CString::into_raw)
+}
+
 /// # Safety
 /// `text` is null or a C string that nobody changes during the call.
 unsafe fn optional<'a>(text: *const c_char, what: &str) -> Result<Option<&'a str>, Failure> {
@@ -138,7 +146,7 @@ pub extern "C" fn kanade_version() -> *const c_char {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kanade_string_free(text: *mut c_char) {
     if !text.is_null() {
-        // SAFETY: it came from `into_raw` in `guard`.
+        // SAFETY: it came from `into_raw` in `guard` or `give`.
         drop(unsafe { CString::from_raw(text) });
     }
 }
@@ -313,13 +321,27 @@ pub unsafe extern "C" fn kanade_config_add_socks5(
     password: *const c_char,
 ) -> Status {
     // SAFETY: the pointers are as the header demands.
+    unsafe { kanade_config_add_socks5_via(config, ptr::null(), address, port, username, password) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kanade_config_add_socks5_via(
+    config: *mut Config,
+    network: *const c_char,
+    address: *const c_char,
+    port: u16,
+    username: *const c_char,
+    password: *const c_char,
+) -> Status {
+    // SAFETY: the pointers are as the header demands.
     unsafe {
         change(config, |config| {
+            let network = optional(network, "network")?;
             let login = (
                 optional(username, "username")?,
                 optional(password, "password")?,
             );
-            config.add_socks5(required(address, "address")?, port, login)
+            config.add_socks5(network, required(address, "address")?, port, login)
         })
     }
 }
@@ -332,10 +354,23 @@ pub unsafe extern "C" fn kanade_config_add_forward(
     target: *const c_char,
 ) -> Status {
     // SAFETY: the pointers are as the header demands.
+    unsafe { kanade_config_add_forward_via(config, ptr::null(), address, port, target) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kanade_config_add_forward_via(
+    config: *mut Config,
+    network: *const c_char,
+    address: *const c_char,
+    port: u16,
+    target: *const c_char,
+) -> Status {
+    // SAFETY: the pointers are as the header demands.
     unsafe {
         change(config, |config| {
+            let network = optional(network, "network")?;
             let target = required(target, "target")?;
-            config.add_forward(required(address, "address")?, port, target, false)
+            config.add_forward(network, required(address, "address")?, port, target, false)
         })
     }
 }
@@ -348,10 +383,95 @@ pub unsafe extern "C" fn kanade_config_add_forward_udp(
     target: *const c_char,
 ) -> Status {
     // SAFETY: the pointers are as the header demands.
+    unsafe { kanade_config_add_forward_udp_via(config, ptr::null(), address, port, target) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kanade_config_add_forward_udp_via(
+    config: *mut Config,
+    network: *const c_char,
+    address: *const c_char,
+    port: u16,
+    target: *const c_char,
+) -> Status {
+    // SAFETY: the pointers are as the header demands.
     unsafe {
         change(config, |config| {
+            let network = optional(network, "network")?;
             let target = required(target, "target")?;
-            config.add_forward(required(address, "address")?, port, target, true)
+            config.add_forward(network, required(address, "address")?, port, target, true)
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kanade_device_key_new() -> *mut c_char {
+    give(|| Some(Device::generate().ok()?.secret()))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kanade_device_key_public(key: *const c_char) -> *mut c_char {
+    give(|| {
+        // SAFETY: the pointer is as the header demands.
+        let key = unsafe { required(key, "key") }.ok()?;
+        Some(key.parse::<Device>().ok()?.public().to_string())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kanade_config_set_device_key(
+    config: *mut Config,
+    key: *const c_char,
+) -> Status {
+    // SAFETY: the pointers are as the header demands.
+    unsafe {
+        change(config, |config| {
+            config.set_device_key(required(key, "key")?)
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kanade_config_add_network(
+    config: *mut Config,
+    id: *const c_char,
+    key: *const c_char,
+) -> Status {
+    // SAFETY: the pointers are as the header demands.
+    unsafe {
+        change(config, |config| {
+            config.add_network(required(id, "id")?, required(key, "key")?);
+            Ok(())
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kanade_config_set_gateway(
+    config: *mut Config,
+    id: *const c_char,
+) -> Status {
+    // SAFETY: the pointers are as the header demands.
+    unsafe {
+        change(config, |config| {
+            config.set_gateway(required(id, "id")?);
+            Ok(())
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kanade_config_add_visitor(
+    config: *mut Config,
+    name: *const c_char,
+    key: *const c_char,
+    allow: *const c_char,
+) -> Status {
+    // SAFETY: the pointers are as the header demands.
+    unsafe {
+        change(config, |config| {
+            let (name, key) = (required(name, "name")?, required(key, "key")?);
+            config.add_visitor(name, key, required(allow, "allow")?)
         })
     }
 }
@@ -359,12 +479,15 @@ pub unsafe extern "C" fn kanade_config_add_forward_udp(
 /// `kanade_client`.
 pub struct Client {
     running: Running,
+    /// See [`Config::networks`].
+    networks: [Vec<Option<String>>; 3],
     /// Its own, so that a client brings its threads and takes them away.
     runtime: Runtime,
 }
 
 impl Client {
     fn start(config: &Config, timeout: Duration) -> Result<Self, Failure> {
+        let networks = config.networks();
         let config = config.complete()?;
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
         let runtime = Builder::new_multi_thread()
@@ -384,7 +507,11 @@ impl Client {
             Ok(running)
         });
         match started {
-            Ok(running) => Ok(Self { running, runtime }),
+            Ok(running) => Ok(Self {
+                running,
+                networks,
+                runtime,
+            }),
             Err(e) => {
                 runtime.shutdown_timeout(RESOLVER);
                 Err(e.into())
@@ -455,6 +582,34 @@ pub unsafe extern "C" fn kanade_port(client: *const Client, kind: i32, index: us
         _ => return 0,
     };
     addresses.get(index).map_or(0, |address| address.port())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kanade_port_via(
+    client: *const Client,
+    network: *const c_char,
+    kind: i32,
+    index: usize,
+) -> u16 {
+    let mut port = 0;
+    // SAFETY: the pointers are as the header demands. No message goes
+    // anywhere.
+    unsafe {
+        guard(ptr::null_mut(), || {
+            let network = optional(network, "network")?;
+            let known = client.as_ref().map(|client| &client.networks);
+            let kinds = known.zip(usize::try_from(kind).ok());
+            let Some(ways) = kinds.and_then(|(known, kind)| known.get(kind)) else {
+                return Ok(());
+            };
+            let mut there = (0..ways.len()).filter(|at| ways[*at].as_deref() == network);
+            if let Some(at) = there.nth(index) {
+                port = kanade_port(client, kind, at);
+            }
+            Ok(())
+        })
+    };
+    port
 }
 
 /// `kanade_stats`. More may come, but only at the end.
