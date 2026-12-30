@@ -78,7 +78,8 @@ mod tests {
         assert!(check(INSTALLED).is_ok());
         assert!(check("0.3.1").is_ok());
         assert!(check("0.4.0").is_ok());
-        assert!(check("0.4.2").is_err());
+        let [major, minor, patch] = triple(INSTALLED).unwrap();
+        assert!(check(&format!("{major}.{minor}.{}", patch + 1)).is_err());
         assert!(check("0.4.0-beta").is_err());
         assert!(triple("0.3.10") > triple("0.3.9"));
         assert!(triple("0.10.0") > triple("0.3.0"));
