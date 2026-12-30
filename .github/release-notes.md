@@ -58,7 +58,7 @@ Only for programs that contain the library, and not for those in C. The programs
   initial_connection_window_size: 134217728
   ```
 
-- The last three keep such tunnels of many clients, 16 together, from stopping everybody at the server. Envoy also needs much less memory for them. For uploads, the new `kanade-server` does the same on its side.
+- The last three keep such tunnels of many clients, 16 together, from stopping everybody at the server. Envoy also needs much less memory for them: in a test with 96 uploads that no target took, 0.2 GiB instead of 2.9. For uploads, the new `kanade-server` does the same on its side.
 - [What they mean, and what to use on a server with little memory](https://github.com/ShirabeNetwork/Kanade/blob/main/docs/manual.md#tunnels-that-nobody-reads-from).
 - Without Envoy, nothing changes.
 

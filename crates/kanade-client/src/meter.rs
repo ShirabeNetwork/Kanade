@@ -162,6 +162,8 @@ struct Moments {
     /// Since when the application has not taken what is there for it.
     /// `u64::MAX` if it has.
     offered: AtomicU64,
+    /// It was slow to take the piece before that.
+    slow: AtomicBool,
 }
 
 impl Active {
@@ -169,6 +171,7 @@ impl Active {
         Self(Arc::new(Moments {
             last: now().into(),
             offered: u64::MAX.into(),
+            slow: false.into(),
         }))
     }
 
@@ -180,9 +183,20 @@ impl Active {
         since(self.0.last.load(Relaxed))
     }
 
-    /// Zero if it is not.
+    /// Zero if it is not. A slow one does not look fast because it has just
+    /// got the next piece.
     fn stalled_for(&self) -> Duration {
-        since(self.0.offered.load(Relaxed))
+        let offered = self.0.offered.load(Relaxed);
+        if offered != u64::MAX && self.0.slow.load(Relaxed) {
+            since(offered).max(SLOW.1)
+        } else {
+            since(offered)
+        }
+    }
+
+    fn taken(&self) {
+        let offered = self.0.offered.swap(u64::MAX, Relaxed);
+        self.0.slow.store(since(offered) >= SLOW.1, Relaxed);
     }
 }
 
@@ -502,7 +516,7 @@ impl Connection {
     /// The application has got it.
     pub(crate) fn received(&self, bytes: usize) {
         self.active.touch();
-        self.active.0.offered.store(u64::MAX, Relaxed);
+        self.active.taken();
         self.meter.received.fetch_add(bytes as u64, Relaxed);
         self.meter.look();
     }
@@ -696,6 +710,25 @@ mod tests {
         stalled(1, 8);
         assert_eq!(left(3), [0]);
         assert_eq!(meter.stats().closed, 3);
+    }
+
+    #[tokio::test]
+    async fn the_next_piece_does_not_hide_that_one_is_slow() {
+        let meter = meter(0, None, 0);
+        let one = open(&meter, Kind::Tcp).unwrap();
+        let offered = |since| one.0.offered.store(since, Relaxed);
+        // Still that on a machine that is busy.
+        let just_now = now() + 60_000;
+        let slow = || one.stalled_for() >= SLOW.1;
+        offered(now() - 4000);
+        one.taken();
+        assert!(!slow(), "there is nothing left");
+        offered(just_now);
+        assert!(slow());
+        assert!(one.stalled_for() < STOPPED, "but it does take something");
+        one.taken();
+        offered(just_now);
+        assert!(!slow(), "it was fast this time");
     }
 
     #[tokio::test]
