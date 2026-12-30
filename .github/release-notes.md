@@ -6,11 +6,11 @@
 > **如果你的 App 或程序集成了 0.4.0-beta 的 kanade 库，必须更新。** 0.4.0-beta 完全没有限制内存和连接数，在手机上内存耗尽后，iOS 和 Android 会直接杀掉你的 App 或隧道进程（OOM kill）。请不要再发布使用它的产品，已经发布的请尽快替换。**Android 还需要自己设置上限。** 见 [Memory and connections](https://github.com/ShirabeNetwork/Kanade/blob/main/docs/integration/README.md#memory-and-connections)（英文）。
 
 > [!CAUTION]
-> **If you run a server, you must update its Envoy configuration.** With the one from any earlier version, a single paused video or download stops all other connections of the same client. A new `kanade-server` alone does not fix this. See [Envoy in front](#envoy-in-front).
+> **If you run a server, you must update its Envoy configuration.** With the one from any earlier version, a single paused video or download stops all other connections of the same client. A new `kanade-server` alone does not fix this. See *Envoy in front* below.
 >
-> **所有已部署的服务端都必须更新 Envoy 配置。** 用之前任何版本的配置，只要有一个视频或下载暂停，同一客户端的其他连接就会全部卡住。仅升级 `kanade-server` 程序不够，见 [Envoy in front](#envoy-in-front)（英文）。
+> **所有已部署的服务端都必须更新 Envoy 配置。** 用之前任何版本的配置，只要有一个视频或下载暂停，同一客户端的其他连接就会全部卡住。仅升级 `kanade-server` 程序不够，见下文 *Envoy in front*（英文）。
 
-If you use neither the library nor private networks, stay on 0.3.1, but [with Envoy in front, change its configuration](#envoy-in-front). If you only use the program `kanade-client`, you do not have to change anything for this version.
+If you use neither the library nor private networks, stay on 0.3.1, but change the configuration of Envoy as described below. If you only use the program `kanade-client`, you do not have to change anything for this version.
 
 > [!WARNING]
 > **The library and private networks are still very unstable.** If you put kanade into your own program or app and something does not work, please [open an issue](https://github.com/ShirabeNetwork/Kanade/issues), however small it is. We will answer as soon as we can. Thank you very much for trying it and for telling us!
@@ -19,7 +19,7 @@ If you use neither the library nor private networks, stay on 0.3.1, but [with En
 
 ### Breaking changes
 
-Only for programs that contain the library, and not for those in C. The programs, the server, all configurations and all links go on as they are.
+Only for programs that contain the library, and not for those in C. The programs, their configurations and all links go on as they are. Only the one of Envoy needs the change below.
 
 **A client is put together with a builder** and no longer with an object that has all settings. Each step is optional, except the server and something to do. `port` is that of the SOCKS5 proxy in these lines:
 
