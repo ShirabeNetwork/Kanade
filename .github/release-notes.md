@@ -10,7 +10,7 @@
 >
 > **所有已部署的服务端都必须更新 Envoy 配置。** 用之前任何版本的配置，只要有一个视频或下载暂停，同一客户端的其他连接就会全部卡住。仅升级 `kanade-server` 程序不够，见 [Envoy in front](#envoy-in-front)（英文）。
 
-If you use neither the library nor private networks, stay on 0.3.1, but [with Envoy in front, change its configuration](#envoy-in-front). If you only use the program `kanade-client`, nothing changes from 0.4.1-beta to this version.
+If you use neither the library nor private networks, stay on 0.3.1, but [with Envoy in front, change its configuration](#envoy-in-front). If you only use the program `kanade-client`, you do not have to change anything for this version.
 
 > [!WARNING]
 > **The library and private networks are still very unstable.** If you put kanade into your own program or app and something does not work, please [open an issue](https://github.com/ShirabeNetwork/Kanade/issues), however small it is. We will answer as soon as we can. Thank you very much for trying it and for telling us!
