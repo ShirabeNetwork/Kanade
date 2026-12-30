@@ -14,7 +14,7 @@ let libraries: [Target] =
         [
             .binaryTarget(
                 name: "CKanade",
-                url: "https://github.com/ShirabeNetwork/Kanade/releases/download/v0.4.1-beta/CKanade.xcframework.zip",
+                url: "https://github.com/ShirabeNetwork/Kanade/releases/download/v0.4.2-beta/CKanade.xcframework.zip",
                 checksum: "ee8d393e879f0f1dc9436c9ecf62bccb487160274838f26714195ed941bce404"
             ),
             .binaryTarget(

@@ -1,11 +1,11 @@
-## Kanade 0.4.1-beta
+## Kanade 0.4.2-beta
 
 > [!CAUTION]
-> **If your app or program contains the kanade library, you must update.** 0.4.0-beta has no limits for memory or connections at all, so iOS and Android will kill your app or its tunnel when it runs out of memory. Do not ship it, and replace it where you have. This version releases connections by itself, lets you do it at any time, and shows what the client holds. Only Rust programs may have to change their code. **On Android, set the limits too:** the system tells iOS apps how much memory they may use, but not Android apps. See [Memory and connections](https://github.com/ShirabeNetwork/Kanade/blob/main/docs/integration/README.md#memory-and-connections).
+> **If your app or program contains 0.4.0-beta of the kanade library, you must update.** It has no limits for memory or connections at all, so iOS and Android will kill your app or its tunnel when it runs out of memory. Do not ship it, and replace it where you have. **On Android, set the limits too.** See [Memory and connections](https://github.com/ShirabeNetwork/Kanade/blob/main/docs/integration/README.md#memory-and-connections).
 >
-> **如果你的 App 或程序集成了 kanade 库，必须更新到本版本。** 0.4.0-beta 完全没有限制内存和连接数，在手机上内存耗尽后，iOS 和 Android 会直接杀掉你的 App 或隧道进程（OOM kill）。请不要再发布使用旧版的产品，已经发布的请尽快替换。本版本会自动释放连接，也可以随时手动释放，并能查看客户端占用的资源。只有 Rust 程序可能需要改代码。**Android 还需要自己设置上限：** iOS 会告诉 App 可用内存有多少，Android 不会。见 [Memory and connections](https://github.com/ShirabeNetwork/Kanade/blob/main/docs/integration/README.md#memory-and-connections)（英文）。
+> **如果你的 App 或程序集成了 0.4.0-beta 的 kanade 库，必须更新。** 0.4.0-beta 完全没有限制内存和连接数，在手机上内存耗尽后，iOS 和 Android 会直接杀掉你的 App 或隧道进程（OOM kill）。请不要再发布使用它的产品，已经发布的请尽快替换。**Android 还需要自己设置上限。** 见 [Memory and connections](https://github.com/ShirabeNetwork/Kanade/blob/main/docs/integration/README.md#memory-and-connections)（英文）。
 
-If you use neither the library nor private networks, stay on 0.3.1.
+If you use neither the library nor private networks, stay on 0.3.1. If you only use the programs `kanade-client` and `kanade-server`, nothing changes from 0.4.1-beta to this version.
 
 > [!WARNING]
 > **The library and private networks are still very unstable.** If you put kanade into your own program or app and something does not work, please [open an issue](https://github.com/ShirabeNetwork/Kanade/issues), however small it is. We will answer as soon as we can. Thank you very much for trying it and for telling us!
@@ -14,29 +14,35 @@ If you use neither the library nor private networks, stay on 0.3.1.
 
 ### Breaking changes
 
-Only for programs in Rust that use the crate `shirabe-kanade`; every other language, all configurations and all links go on as they are.
+Only for programs that contain the library, and not for those in C. The programs, the server, all configurations and all links go on as they are.
 
-- `Config` has the new field `limits`. Whoever writes all fields of a `Config` adds `limits: Default::default()`.
-- `inbound_udp::associate` is no longer public. `inbound::serve` does the same for a SOCKS5 proxy.
+**A client is put together with a builder** and no longer with an object that has all settings. Each step is optional, except the server and something to do. `port` is that of the SOCKS5 proxy in these lines:
 
-### Memory and connections
+| | Before | Now |
+|---|---|---|
+| Go | `kanade.Start(kanade.Config{Server: server, Socks5: []kanade.Socks5{{Port: port}}}, timeout)` | `kanade.NewBuilder().Server(server).Proxy(kanade.NewInbounds().Socks5(kanade.Socks5{Port: port})).Start(timeout)` |
+| C# | `KanadeClient.Start(new KanadeConfig { Server = server, Socks5 = [new() { Port = port }] }, timeout)` | `KanadeClient.Builder().Server(server).Proxy(new KanadeInbounds().Socks5(port)).Start(timeout)` |
+| Swift | `configuration.server = server`, `configuration.socks5 = [KanadeSocks5(port: port)]`, `try KanadeClient(configuration: configuration, timeout: 10)` | `try KanadeClient.Builder().server(server).proxy(KanadeInbounds().socks5(port: port)).start(timeout: 10)` |
+| Objective-C | `[[KNDClient alloc] initWithConfiguration:configuration timeout:10 error:&error]` | `[[[[KNDClientBuilder new] server:server] proxy:[[KNDInbounds new] socks5WithPort:port]] startWithTimeout:10 error:&error]` |
+| Kotlin | `KanadeClient.start(KanadeConfig(server, socks5 = listOf(KanadeSocks5(port))), 10_000)` | `KanadeClient.Builder().server(server).proxy(KanadeInbounds().socks5(port)).start(10_000)` |
+| Java | `KanadeClient.start(new KanadeConfig(server, …), 10_000)` | `new KanadeClient.Builder().server(server).proxy(new KanadeInbounds().socks5(port)).start(10_000)` |
 
-- **Statistics:** how many connections and UDP flows are open, what is in buffers, how many bytes went either way, how many connections the client has closed or refused, and how much memory the process has and may have.
-- **Release by hand:** close all connections, or those that have been quiet for some time, and give the memory back to the system, except on macOS, which keeps it for the process. The ports and the connection to the server stay. Call it when the system says that memory is low.
-- **Release by itself:** limits for the number of connections, for how long one may be idle, and for the memory of the process. A client that comes to one closes the connections that have been quiet the longest. On iOS, it knows the limit of the system and needs no setting.
-- In C, Go, C#, Swift, Objective-C, Kotlin, Java and Rust, and as `[limits]` in the configuration of `kanade-client`. [What to set and what applications see](https://github.com/ShirabeNetwork/Kanade/blob/main/docs/integration/README.md#memory-and-connections).
-- An idle connection takes 20 to 40 kB instead of about 90 kB, because it has no buffers while it waits. On a virtual iPhone, 1,000 connections to a client in a Network Extension took at most 15 MB of the 52 MB that iOS allows, and iOS did not end it.
+- `forward` and `forwardUdp` are next to `socks5` in the same object, and `link`, `limits`, `loss`, `libcronet` and `file` are steps of the builder with the same names as before.
+- A login for the SOCKS5 proxy is an argument of `socks5`, and in Go still a field of `kanade.Socks5`.
+- What you do with a running client, and all errors, stay as they are.
+- **Rust:** `config::Device` is now an enum, so `Device { key }` becomes `Device::File(key)`. `Config` and `start` stay, and the builder is an easier way to the same.
 
-### Fixed
+### Private networks in your own program
 
-- When two or more applications did not read their answers, or only slowly, these could fill all the room that Chromium has, and then nothing arrived for any other connection. Now the client closes some of them after a few seconds, first those that have stopped reading.
-- A connection that breaks in the middle is now reset instead of closed, so an application no longer takes a part of the data for all of it.
-- When a process has most of the files open that the system allows, 256 on iOS and macOS, a new connection takes the place of a quiet one. `kanade-client` asks for more files at its start.
+- **They no longer need a configuration file.** They are a step of the builder next to the proxy, in Go, C#, Swift, Objective-C, Kotlin, Java and Rust: `privateNet` takes the key of this device, the networks to visit, and who may come into the network of this device. C has functions for the same. A client can have a proxy, private networks, or both.
+- **The ports decide where something goes.** Ports given to the proxy lead to the internet, and ports given to a network lead only into that.
+- The library also makes the keys of devices and their public halves, so your program can keep them in the keychain or wherever the system keeps passwords.
+- [What the server needs, and what to look out for](https://github.com/ShirabeNetwork/Kanade/blob/main/docs/integration/README.md#private-networks). Each guide has the code for both sides.
 
 ### Compatibility
 
-- The wire format is still `kanade-version: 0.3.0`, and `min_version = "0.3.0"` stays valid. Clients, servers, configurations and links of 0.3.0, 0.3.1, 0.4.0-beta and this beta work together in every combination. The server has not changed; there is no need to upgrade it.
-- `KANADE_API_VERSION` is still 1: a program made with the library of 0.4.0-beta runs with this one.
+- The wire format is still `kanade-version: 0.3.0`, and `min_version = "0.3.0"` stays valid. Clients, servers, configurations and links of 0.3.0, 0.3.1, 0.4.0-beta, 0.4.1-beta and this beta work together in every combination. Private networks need 0.4.0-beta or later at both clients and the server. The server has not changed; there is no need to upgrade it.
+- `KANADE_API_VERSION` is still 1: a program made with the library of 0.4.0-beta or 0.4.1-beta runs with this one.
 - The library and private networks may still change in incompatible ways before they lose the word *experimental*.
 
 ## Downloads
@@ -60,4 +66,4 @@ On macOS and Linux, Homebrew has both programs of this beta together with libcro
 
 Check a download with `sha256sum --check --ignore-missing SHA256SUMS`, or see that this repository's workflow built it: `gh attestation verify <file> --repo ShirabeNetwork/Kanade`.
 
-kanade is source-available under [AGPL-3.0 + No Capture](https://github.com/ShirabeNetwork/Kanade/blob/v0.4.1-beta/LICENSE), not OSI-approved open source. This applies to programs that contain the library too. Every archive has its terms, and in `licenses/` those of everything that is linked into it.
+kanade is source-available under [AGPL-3.0 + No Capture](https://github.com/ShirabeNetwork/Kanade/blob/v0.4.2-beta/LICENSE), not OSI-approved open source. This applies to programs that contain the library too. Every archive has its terms, and in `licenses/` those of everything that is linked into it.

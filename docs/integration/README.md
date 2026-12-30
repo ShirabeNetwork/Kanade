@@ -1,18 +1,18 @@
 # Third-party integration
 
 > [!CAUTION]
-> **If your app or program contains the kanade library, you must update to [0.4.1-beta](https://github.com/ShirabeNetwork/Kanade/releases/tag/v0.4.1-beta).** 0.4.0-beta has no limits for memory or connections at all, so iOS and Android will kill your app or its tunnel when it runs out of memory. Do not ship it, and replace it where you have. On Android, set the limits too. See [Memory and connections](#memory-and-connections).
+> **If your app or program contains 0.4.0-beta of the kanade library, you must update to [0.4.2-beta](https://github.com/ShirabeNetwork/Kanade/releases/tag/v0.4.2-beta).** 0.4.0-beta has no limits for memory or connections at all, so iOS and Android will kill your app or its tunnel when it runs out of memory. Do not ship it, and replace it where you have. On Android, set the limits too. See [Memory and connections](#memory-and-connections).
 
 How to put a kanade client inside of your own program or app, one guide for each way to do it. Each goes from the installation over the first request to the handling of errors, and needs none of the others.
 
 | Your program | Guide | Install it with | |
 |---|---|---|---|
-| C#, .NET 8 or later | [csharp.md](csharp.md) | [NuGet](https://www.nuget.org/packages/ShirabeNetwork.Kanade) | `dotnet add package ShirabeNetwork.Kanade --version 0.4.1-beta` |
-| Android, in Kotlin or Java | [android.md](android.md) | Gradle, from [GitHub Packages](https://github.com/ShirabeNetwork/Kanade/packages) | `implementation("io.github.shirabenetwork:kanade-android:0.4.1-beta")` |
-| iOS and macOS, in Swift | [swift.md](swift.md) | the Swift Package Manager | `.package(url: "https://github.com/ShirabeNetwork/Kanade", exact: "0.4.1-beta")` |
+| C#, .NET 8 or later | [csharp.md](csharp.md) | [NuGet](https://www.nuget.org/packages/ShirabeNetwork.Kanade) | `dotnet add package ShirabeNetwork.Kanade --version 0.4.2-beta` |
+| Android, in Kotlin or Java | [android.md](android.md) | Gradle, from [GitHub Packages](https://github.com/ShirabeNetwork/Kanade/packages) | `implementation("io.github.shirabenetwork:kanade-android:0.4.2-beta")` |
+| iOS and macOS, in Swift | [swift.md](swift.md) | the Swift Package Manager | `.package(url: "https://github.com/ShirabeNetwork/Kanade", exact: "0.4.2-beta")` |
 | iOS and macOS, in Objective-C | [objective-c.md](objective-c.md) | the same, in Xcode | |
-| Rust | [rust.md](rust.md) | Cargo, from [crates.io](https://crates.io/crates/shirabe-kanade) | `cargo add shirabe-kanade@=0.4.1-beta --no-default-features` |
-| Go | [go.md](go.md) | Go modules | `go get github.com/ShirabeNetwork/Kanade/ffi/go@v0.4.1-beta` |
+| Rust | [rust.md](rust.md) | Cargo, from [crates.io](https://crates.io/crates/shirabe-kanade) | `cargo add shirabe-kanade@=0.4.2-beta --no-default-features` |
+| Go | [go.md](go.md) | Go modules | `go get github.com/ShirabeNetwork/Kanade/ffi/go@v0.4.2-beta` |
 | C, C++, and languages that can call C | [c.md](c.md) | an archive from the [releases](https://github.com/ShirabeNetwork/Kanade/releases) | |
 
 The packages for C#, Android, iOS and macOS have everything in them. Go needs the archive for C too, and Rust needs libcronet; their guides say where to get it. For Android, GitHub wants an account. The guide has a way without one.
@@ -23,7 +23,21 @@ The packages for C#, Android, iOS and macOS have everything in them. Go needs th
 
 Your program gives the library a server and a login, and gets a SOCKS5 proxy for TCP and UDP on a port of its own, or ports that lead to one target each. You point your HTTP client, or whatever else you have, at that port. When you stop the client, the ports are free and all connections are closed.
 
-There is no VPN, no routing and no DNS in it, and no [private networks](../manual.md#private-networks-experimental) yet. If your program needs a VPN, it has to turn packets into connections to the SOCKS5 proxy itself.
+You put a client together step by step, with a *builder*. It needs a server and something to do. All other steps are optional, in any order:
+
+| Step | What it is for |
+|---|---|
+| server, or link | Where the server is, and the login |
+| proxy | Ports that lead through the server to the internet |
+| private net | Ports that lead into [private networks](#private-networks), and who may come into the one of this device |
+| limits | [When to close connections](#memory-and-connections) |
+| loss | How uploads survive packet loss, [as in the manual](../manual.md#4-running-the-client) |
+| file | Read a configuration file of `kanade-client` first. The other steps change it further. |
+| start | The last one, which gives you the client |
+
+C has no builder but functions that do the same to a configuration.
+
+There is no VPN, no routing and no DNS in it. If your program needs a VPN, it has to turn packets into connections to the SOCKS5 proxy itself.
 
 You also need a server. [The manual](../manual.md#2-running-the-server) says how to run one.
 
@@ -46,6 +60,34 @@ They are the same everywhere, only the names differ a little:
 Decide by the kind and never by the message, which is for people and may change. It never contains the password.
 
 These are errors of starting and checking a client. Once it runs, it connects again by itself whenever the network comes back. If a single connection fails, your HTTP client gets an error from the SOCKS5 proxy as from any other. To find out whether that is because of the server, check the client.
+
+## Private networks
+
+A client can also reach what is in a private network, such as the web page of the router at home. Another client there, the *gateway*, lets in the devices that it knows, the *visitors*. Neither of them opens a port to the outside, and both may be behind a NAT: they only connect to your server, which joins them. Your program can be either of the two, or both, with a proxy or without.
+
+**The ports decide where something goes.** What arrives at the ports of the proxy goes to the internet. What arrives at those of a network goes into that network and nowhere else, and you ask the client for them with the ID of the network. Targets there are IPv4 addresses, such as `192.168.1.1:80`, and never names.
+
+**The server has to allow it.** [Its configuration](../manual.md#private-networks-experimental) says which user may be the gateway and which ones may enter:
+
+```toml
+[[users]]
+name = "home-box"
+password = "..."
+gateways = ["home"]   # the ID of the network
+
+[[users]]
+name = "alice"
+password = "..."
+networks = ["home"]
+```
+
+**Every device needs a key.** Your program makes it once and keeps it where the system keeps passwords. It never leaves the device. The other side needs the public key that belongs to it. Bring that there in a way that nobody can change, such as a QR code on the screen of one device for the camera of the other: a key that somebody else could have replaced protects nothing.
+
+**The gateway decides who may do what.** It has rules for every visitor: a protocol, an IPv4 address or network, and a port or `*`, such as `tcp://192.168.1.1:80` or `udp://192.168.1.16/28:*`. A visitor reaches what is in its rules and nothing else, so do not allow more than it needs.
+
+**Starting does not tell you whether the network can be reached.** You get an error if a key, an ID or a rule is wrong, or if the server does not answer. Whether the gateway is there and allows it shows when an application connects: it gets a closed connection, or an error from the SOCKS5 proxy. The log says why, at the visitor for example `gateway home does not allow this`. A gateway that the server refuses says so in the log too, and tries again from time to time.
+
+**A gateway has to run all the time**, so a phone is a good visitor but a poor gateway: iOS and Android stop apps in the background.
 
 ## Memory and connections
 
@@ -84,18 +126,16 @@ A server allows 512 connections and flows for each client. More than that wait u
 | A small Linux device, such as a router | A memory limit that leaves room for the rest of the system |
 | A computer | None |
 
-### Update from 0.4.0-beta
-
-0.4.0-beta has nothing of all this. Your code stays as it is, except in Rust; take the new version and build again:
+## Update from an older version
 
 | | |
 |---|---|
-| C#, Android, Swift, Objective-C | Change the version number. The library comes with the package. |
-| Go | Change the version number, and take the archive with `libkanade` of the same version. The old one does not have the new functions. |
-| C, C++ | Take the new archive, the header and the library together. A program that was built with the old header runs with the new library too. |
-| Rust | Change the version number. If you write all fields of a `Config`, add `limits: Default::default()`. |
+| C#, Android, Swift, Objective-C | Change the version number, and the lines that start the client. The library comes with the package. |
+| Go | The same, and take the archive with `libkanade` of the same version. The old one does not have the new functions. |
+| C, C++ | Take the new archive, the header and the library together. Your code stays as it is, and a program that was built with the old header runs with the new library too. |
+| Rust | Change the version number. Your code stays as it is unless it writes all fields of a `Config`, or a `config::Device`. |
 
-Then set the limits from the table above. The server and your `kanade://` links stay as they are.
+Up to 0.4.1-beta, all languages except C and Rust had a class or structure with the settings instead of the builder. [The notes of 0.4.2-beta](https://github.com/ShirabeNetwork/Kanade/releases/tag/v0.4.2-beta) have the old and the new lines for each. 0.4.0-beta also has nothing of what is under [Memory and connections](#memory-and-connections), so set those limits. The server and your `kanade://` links stay as they are.
 
 ## Before you ship
 
@@ -112,7 +152,7 @@ Then set the limits from the table above. The server and your `kanade://` links 
 This repository has a small server that runs on your computer, only for tests. `scripts/ffi.py` starts it and then your program, which finds it in the variables `KANADE_SERVER`, `KANADE_PORT`, `KANADE_USERNAME`, `KANADE_PASSWORD`, `KANADE_IP` and `KANADE_CA`:
 
 ```sh
-git clone --branch v0.4.1-beta https://github.com/ShirabeNetwork/Kanade
+git clone --branch v0.4.2-beta https://github.com/ShirabeNetwork/Kanade
 cd Kanade
 cargo test --locked -p kanade-server --lib --no-run --message-format json >peer.json
 python3 scripts/ffi.py /path/to/your/program

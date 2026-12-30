@@ -6,11 +6,11 @@ For iOS 15 or later and macOS 13 or later. Tested in a simulator and on a virtua
 
 ## Install
 
-In Xcode, *File › Add Package Dependencies…*, with the address `https://github.com/ShirabeNetwork/Kanade` and the exact version `0.4.1-beta`. Or in a `Package.swift`:
+In Xcode, *File › Add Package Dependencies…*, with the address `https://github.com/ShirabeNetwork/Kanade` and the exact version `0.4.2-beta`. Or in a `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/ShirabeNetwork/Kanade", exact: "0.4.1-beta"),
+    .package(url: "https://github.com/ShirabeNetwork/Kanade", exact: "0.4.2-beta"),
 ],
 targets: [
     .target(name: "App", dependencies: [.product(name: "Kanade", package: "Kanade")]),
@@ -57,14 +57,13 @@ final class Tunnel: @unchecked Sendable {
         client?.stop()
         client = nil
 
+        // Without a login, others on the same device could use the server.
         let login = UUID().uuidString
-        let socks5 = KanadeSocks5(port: 0)
-        socks5.username = "app"
-        socks5.password = login
-        let configuration = KanadeConfiguration()
-        configuration.server = KanadeServer(name: "proxy.example.org", username: "alice", password: password)
-        configuration.socks5 = [socks5]
-        let client = try KanadeClient(configuration: configuration, timeout: 10)
+        let server = KanadeServer(name: "proxy.example.org", username: "alice", password: password)
+        let client = try KanadeClient.Builder()
+            .server(server)
+            .proxy(KanadeInbounds().socks5(port: 0, username: "app", password: login))
+            .start(timeout: 10)
         self.client = client
 
         let port = NWEndpoint.Port(integerLiteral: client.socks5Port(at: 0))
@@ -112,21 +111,58 @@ func load(_ tunnel: Tunnel, password: String) async -> String {
 `URLSession` has no setting for a SOCKS5 proxy there. If your app talks to one server, open a port that leads to it, and connect to `127.0.0.1` with `client.forwardPort(at: 0)`:
 
 ```swift
-configuration.forward = [KanadeForward(port: 0, target: "irc.example.net:6667")]
+builder.proxy(KanadeInbounds().forward(to: "irc.example.net:6667", port: 0))
 ```
 
 With HTTPS that does not work as it is, because the certificate is for another name than `127.0.0.1`. A library with SOCKS5 of its own, such as libcurl, does not have that problem.
 
 ### More settings
 
-- `configuration.link` takes the server from a `kanade://` link instead.
-- `configuration.forwardUDP` opens a port for UDP.
-- `configuration.limits` says when to close connections, [see below](#memory-and-connections).
-- `configuration.file` reads a configuration file of `kanade-client`. Private networks need that.
+All of them are steps of the builder:
+
+- `link("kanade://…")` takes the server from a link instead.
+- `KanadeInbounds().forwardUDP(to:port:)` opens a port for UDP that leads to one target.
+- `limits` says when to close connections, [see below](#memory-and-connections).
+- `file` reads a configuration file of `kanade-client`. The other steps change it further.
+
+### Private networks
+
+[What they are, and what the server needs](README.md#private-networks). Each device makes a key at its first start:
+
+```swift
+let key = KanadePrivateNet.makeDeviceKey()          // a secret, for the keychain
+let publicKey = KanadePrivateNet.publicKey(of: key) // for the other side
+```
+
+The visitor reaches the network through ports that lead into it:
+
+```swift
+let visitor = try KanadeClient.Builder()
+    .server(server)
+    .privateNet(KanadePrivateNet(deviceKey: key)
+        .network("home", key: gatewayPublicKey, inbounds: KanadeInbounds().forward(to: "192.168.1.1:80", port: 0)))
+    .start(timeout: 10)
+let port = visitor.forwardPort(at: 0, network: "home") // the web page of the router
+```
+
+`http://127.0.0.1:<port>/` is then that page, for a `URLSession` without a proxy or a `WKWebView`, also before iOS 17. For `http://`, the app needs `NSAllowsLocalNetworking` under `NSAppTransportSecurity` in its `Info.plist`.
+
+The gateway needs no ports, only the devices that may come in, and what each of them may reach:
+
+```swift
+let gateway = try KanadeClient.Builder()
+    .server(server)
+    .privateNet(KanadePrivateNet(deviceKey: key)
+        .gateway(KanadeGateway(id: "home")
+            .visitor("laptop", key: laptopPublicKey, allow: ["tcp://192.168.1.1:80", "udp://192.168.1.1:53"])))
+    .start(timeout: 10)
+```
+
+A Mac is the better gateway, because [iOS stops apps in the background](#in-the-background-of-ios). Only the gateway talks to devices in the local network itself. iOS, and macOS from 15 on, ask the user before an app may do that; say why in `NSLocalNetworkUsageDescription` in its `Info.plist`.
 
 ## Errors
 
-`KanadeClient(configuration:timeout:)` and `check(timeout:)` throw a `KanadeError` with a `code`:
+`start(timeout:)` and `check(timeout:)` throw a `KanadeError` with a `code`:
 
 | Code | Meaning | What to do |
 |---|---|---|
@@ -162,9 +198,11 @@ KanadeClient.setLogLevel(.info) { level, message in
 [What takes memory, and what the limits do](README.md#memory-and-connections). iOS says how much a process may use, and a client keeps to that by itself: it closes quiet connections long before iOS would end your app or your extension. You can set less, and other limits:
 
 ```swift
-configuration.limits.memory = 40 << 20    // of the whole process, in bytes
-configuration.limits.connections = 200
-configuration.limits.idleTimeout = 600    // seconds
+let limits = KanadeLimits()
+limits.memory = 40 << 20    // of the whole process, in bytes
+limits.connections = 200
+limits.idleTimeout = 600    // seconds
+builder.limits(limits)
 ```
 
 `client.statistics` says how many connections and UDP flows are open, how much memory the process uses, and what its limit is.
@@ -210,13 +248,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func startTunnel(options: [String: NSObject]?) async throws {
         let settings = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration ?? [:]
-        let configuration = KanadeConfiguration()
-        configuration.link = settings["link"] as? String
-        let socks5 = KanadeSocks5(port: 0)
-        socks5.username = "app"
-        socks5.password = settings["login"] as? String
-        configuration.socks5 = [socks5]
-        client = try KanadeClient(configuration: configuration, timeout: 10)
+        let link = settings["link"] as? String ?? ""
+        let login = settings["login"] as? String ?? ""
+        client = try KanadeClient.Builder()
+            .link(link)
+            .proxy(KanadeInbounds().socks5(port: 0, username: "app", password: login))
+            .start(timeout: 10)
 
         // A VPN that routes nothing: only an address, and a route to another one.
         let network = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
@@ -263,7 +300,7 @@ This is not yet a VPN for the whole phone. For that, something of yours has to r
   ```
 
   No app with kanade has been through the review of the App Store yet.
-- **Licences.** Your app has to pass on those in `licenses/` of [`libkanade-0.4.1-beta-ios-arm64.tar.gz`](https://github.com/ShirabeNetwork/Kanade/releases/tag/v0.4.1-beta).
+- **Licences.** Your app has to pass on those in `licenses/` of [`libkanade-0.4.2-beta-ios-arm64.tar.gz`](https://github.com/ShirabeNetwork/Kanade/releases/tag/v0.4.2-beta).
 
 ## When it does not work
 

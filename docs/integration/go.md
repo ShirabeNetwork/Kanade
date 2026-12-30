@@ -9,13 +9,13 @@ For Go 1.22 or later with cgo, on Linux with glibc 2.34 or later (x64, arm64), m
 The module, in the directory of yours:
 
 ```sh
-go get github.com/ShirabeNetwork/Kanade/ffi/go@v0.4.1-beta
+go get github.com/ShirabeNetwork/Kanade/ffi/go@v0.4.2-beta
 ```
 
 And the library that it calls:
 
 ```sh
-version=0.4.1-beta
+version=0.4.2-beta
 target=linux-x64   # or linux-arm64, macos-arm64, macos-x64
 url=https://github.com/ShirabeNetwork/Kanade/releases/download/v$version
 curl -L -O $url/libkanade-$version-$target.tar.gz -O $url/SHA256SUMS
@@ -23,10 +23,10 @@ shasum -a 256 --check --ignore-missing SHA256SUMS
 tar xzf libkanade-$version-$target.tar.gz
 ```
 
-For Windows it is `libkanade-0.4.1-beta-windows-x64.zip`. Say where it is when you build:
+For Windows it is `libkanade-0.4.2-beta-windows-x64.zip`. Say where it is when you build:
 
 ```sh
-lib=$PWD/libkanade-0.4.1-beta-linux-x64/lib
+lib=$PWD/libkanade-0.4.2-beta-linux-x64/lib
 CGO_LDFLAGS="-L$lib -Wl,-rpath,$lib" go build
 ```
 
@@ -80,14 +80,14 @@ func run() error {
 	}
 	login := hex.EncodeToString(secret)
 
-	client, err := kanade.Start(kanade.Config{
-		Server: kanade.Server{
+	client, err := kanade.NewBuilder().
+		Server(kanade.Server{
 			Name:     "proxy.example.org",
 			Username: "alice",
 			Password: os.Getenv("KANADE_PASSWORD"),
-		},
-		Socks5: []kanade.Socks5{{Username: "app", Password: login}},
-	}, 10*time.Second)
+		}).
+		Proxy(kanade.NewInbounds().Socks5(kanade.Socks5{Username: "app", Password: login})).
+		Start(10 * time.Second)
 	if err != nil {
 		return err
 	}
@@ -119,11 +119,44 @@ func main() {
 
 ### More settings
 
-- `Config.Link` takes the server from a `kanade://` link instead.
-- `Config.Forward` and `Config.ForwardUDP` open ports that lead to one target each, for programs that know no SOCKS5. `client.Port(kanade.InboundForward, 0)` is the first of them.
-- `Socks5.Port` is 0 in the example, so the system chooses one that is free.
-- `Config.Limits` is for devices with little memory, [see below](#memory-and-connections).
-- `Config.File` reads a configuration file of `kanade-client`. Private networks need that.
+All of them are steps of the builder:
+
+- `Link("kanade://…")` takes the server from a link instead.
+- `NewInbounds().Forward(kanade.Forward{Target: "irc.example.net:6667"})` opens a port that leads to one target, for programs that know no SOCKS5, and `ForwardUDP` does the same for UDP. `client.Port(kanade.InboundForward, 0)` is the first of them.
+- `Port` is 0 in the example, so the system chooses one that is free.
+- `Limits` is for devices with little memory, [see below](#memory-and-connections).
+- `File` reads a configuration file of `kanade-client`. The other steps change it further.
+
+### Private networks
+
+[What they are, and what the server needs](README.md#private-networks). Each device makes a key at its first start:
+
+```go
+key, err := kanade.NewDeviceKey()       // a secret, to keep like a password
+publicKey, err := kanade.PublicKey(key) // for the other side
+```
+
+The visitor reaches the network through ports that lead into it:
+
+```go
+client, err := kanade.NewBuilder().
+	Server(server).
+	PrivateNet(kanade.NewPrivateNet(key).
+		Network("home", gatewayPublicKey, kanade.NewInbounds().
+			Forward(kanade.Forward{Target: "192.168.1.1:80"}))).
+	Start(10 * time.Second)
+```
+
+`client.NetworkPort("home", kanade.InboundForward, 0)` is then the port of the router's web page. The gateway needs no ports, only the devices that may come in, and what each of them may reach:
+
+```go
+client, err := kanade.NewBuilder().
+	Server(server).
+	PrivateNet(kanade.NewPrivateNet(key).
+		Gateway(kanade.NewGateway("home").
+			Visitor("laptop", laptopPublicKey, "tcp://192.168.1.1:80", "udp://192.168.1.1:53"))).
+	Start(10 * time.Second)
+```
 
 ## Errors
 
@@ -159,10 +192,10 @@ kanade.SetLog(kanade.LogInfo, func(level kanade.LogLevel, message string) {
 
 ### Memory and connections
 
-[What takes memory, and what the limits do](README.md#memory-and-connections). In Go they are in the configuration:
+[What takes memory, and what the limits do](README.md#memory-and-connections). In Go they are a step of the builder:
 
 ```go
-config.Limits = kanade.Limits{Connections: 200, IdleTimeout: 10 * time.Minute, Memory: 64 << 20}
+builder.Limits(kanade.Limits{Connections: 200, IdleTimeout: 10 * time.Minute, Memory: 64 << 20})
 ```
 
 `client.Stats()` says how many connections and UDP flows are open and how much memory the process uses. `client.Release(time.Minute)` closes what has been quiet for a minute, and `client.Release(0)` everything. The client itself goes on. The memory of the process includes that of Go's own heap, so leave room for it.

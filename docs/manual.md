@@ -82,7 +82,7 @@ kanade-server --config server.toml --link proxy.example.org   # print links for 
 
 | Key | Default | Meaning |
 |---|---|---|
-| `min_version` | required | `"0.3.0"` (compatibility floor), `"0.3.1"`, `"0.4.0"`, or `"0.4.1"` for this release. |
+| `min_version` | required | `"0.3.0"` (compatibility floor), `"0.3.1"`, `"0.4.0"`, `"0.4.1"`, or `"0.4.2"` for this release. |
 | `listen` | required | Loopback UDP address with a fixed, nonzero port distinct from `front.port`. |
 | `front.port` | required | Public UDP port of the HTTP/3 Envoy service. |
 | `front.socket` | required | Absolute path for the private HTTP/2 Unix socket. See [service permissions](../skills/kanade/references/dual-envoy.md). |
@@ -193,7 +193,7 @@ kanade-client --config client.toml
 
 | Key | Default | Meaning |
 |---|---|---|
-| `min_version` | required | `"0.3.0"` (compatibility floor), `"0.3.1"`, `"0.4.0"` or `"0.4.1"`, including when using `--from-uri`. |
+| `min_version` | required | `"0.3.0"` (compatibility floor), `"0.3.1"`, `"0.4.0"`, `"0.4.1"` or `"0.4.2"`, including when using `--from-uri`. |
 | `server.name` | required | Domain name to connect to. It must be in the server's certificate unless `server.sni` is set. With `server.sni`, an IP address will do. |
 | `server.port` | `443` | |
 | `server.ip` | resolve the name | Address to connect to. |
@@ -331,6 +331,8 @@ via = "home"
 The gateway checks each visitor again, by the key of the device. A visitor reaches what `allow` lists and nothing else. A rule has a protocol, an IPv4 address or network, and a port or `*`. Targets are IPv4 addresses, not names. With `via`, a SOCKS5 listener sends everything to that network, so give it to the applications that need it and not to the whole system.
 
 A gateway keeps one request open and hears from the server every 25 seconds, which also keeps a NAT from forgetting it. If the connection breaks, it tries again after one second, then after longer and longer pauses of up to a minute. When two devices are the gateway with one ID, the later one gets the calls.
+
+A program that contains the client can be a visitor or a gateway without any file, see [Third-party integration](integration/README.md#private-networks).
 
 ## 5. Protocol
 

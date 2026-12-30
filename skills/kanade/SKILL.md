@@ -10,7 +10,7 @@ metadata:
 
 # kanade — HTTP/3 Proxy (libcronet Client & Envoy-Paired Server)
 
-Kanade 0.3.0 carries TCP tunnels and UDP datagrams over HTTP/3. Only the two-service Envoy front is supported. Coming from a version before 0.3.0, upgrade both endpoints together and regenerate all links. 0.3.0, 0.3.1, 0.4.0-beta and 0.4.1-beta work together with the same configurations and links.
+Kanade 0.3.0 carries TCP tunnels and UDP datagrams over HTTP/3. Only the two-service Envoy front is supported. Coming from a version before 0.3.0, upgrade both endpoints together and regenerate all links. 0.3.0, 0.3.1 and all versions from 0.4.0-beta to 0.4.2-beta work together with the same configurations and links.
 
 Before an upgrade, read the [notes of every release](https://github.com/ShirabeNetwork/Kanade/releases) in between. Incompatible changes are under *Breaking changes*.
 
@@ -119,20 +119,20 @@ A client behind a NAT can let chosen devices reach chosen addresses in its netwo
 
 Follow [references/private-networks.md](references/private-networks.md) for keys, the three configurations, checks and errors.
 
-### Inside of another program (experimental, 0.4.1-beta)
+### Inside of another program (experimental, 0.4.2-beta)
 
 The client is also a library. Install it with the package manager of the language, and always name the exact version. Never use 0.4.0-beta, and replace it where you find it: it has no limits for memory or connections, so phones kill the app. On Android, set the limits as the guide says.
 
 | | |
 |---|---|
-| C# | `dotnet add package ShirabeNetwork.Kanade --version 0.4.1-beta` |
-| Rust | `cargo add shirabe-kanade@=0.4.1-beta --no-default-features`, and libcronet. `kanade` and `kanade-client` on crates.io belong to another project. |
-| Go | `go get github.com/ShirabeNetwork/Kanade/ffi/go@v0.4.1-beta`, and `libkanade` from the release |
-| Swift, Objective-C | the Swift package `https://github.com/ShirabeNetwork/Kanade`, exact `0.4.1-beta` |
-| Android | `io.github.shirabenetwork:kanade-android:0.4.1-beta` from GitHub Packages, which needs a token |
+| C# | `dotnet add package ShirabeNetwork.Kanade --version 0.4.2-beta` |
+| Rust | `cargo add shirabe-kanade@=0.4.2-beta --no-default-features`, and libcronet. `kanade` and `kanade-client` on crates.io belong to another project. |
+| Go | `go get github.com/ShirabeNetwork/Kanade/ffi/go@v0.4.2-beta`, and `libkanade` from the release |
+| Swift, Objective-C | the Swift package `https://github.com/ShirabeNetwork/Kanade`, exact `0.4.2-beta` |
+| Android | `io.github.shirabenetwork:kanade-android:0.4.2-beta` from GitHub Packages, which needs a token |
 | C, C++ | `libkanade` from the release |
 
-Read the [guide for the language](https://github.com/ShirabeNetwork/Kanade/blob/main/docs/integration/README.md) before writing code. The library has no private networks yet.
+Read the [guide for the language](https://github.com/ShirabeNetwork/Kanade/blob/main/docs/integration/README.md) before writing code. From 0.4.2-beta on, all of them put a client together with a builder and have private networks as one of its steps. C has functions instead. Code for an older version has `KanadeConfig`, `KanadeConfiguration`, `KNDConfiguration` or `kanade.Config`, which are gone.
 
 ### Other clients
 

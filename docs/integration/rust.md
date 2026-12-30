@@ -10,7 +10,7 @@ It is [`shirabe-kanade`](https://crates.io/crates/shirabe-kanade) on crates.io, 
 
 ```toml
 [dependencies]
-shirabe-kanade = { version = "=0.4.1-beta", default-features = false }
+shirabe-kanade = { version = "=0.4.2-beta", default-features = false }
 reqwest = { version = "0.12", features = ["socks"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
@@ -36,8 +36,8 @@ This starts a client, loads a page through it, and stops it.
 ```rust
 use std::time::Duration;
 
-use kanade_client::config::{Config, Server, Socks5};
-use kanade_client::{Error, ErrorKind, Running};
+use kanade_client::config::{Server, Socks5};
+use kanade_client::{Builder, Error, ErrorKind, Inbounds, Running};
 
 fn advice(error: &Error) -> &'static str {
     match error.kind() {
@@ -52,10 +52,11 @@ fn advice(error: &Error) -> &'static str {
 
 async fn start(password: String, libcronet: String) -> Result<Running, Error> {
     let server = Server::new("proxy.example.org", "alice", password);
-    let mut config = Config::new(server, libcronet);
-    config.socks5.push(Socks5::new(([127, 0, 0, 1], 0).into()));
-
-    let client = kanade_client::start(config).await?;
+    let socks5 = Socks5::new(([127, 0, 0, 1], 0).into());
+    let client = Builder::new(server, libcronet)
+        .proxy(Inbounds::new().socks5(socks5))
+        .start()
+        .await?;
     // Starting it does not ask the server. This does.
     if let Err(error) = client.check(Duration::from_secs(10)).await {
         client.stop().await;
@@ -90,12 +91,46 @@ It is `socks5h` and not `socks5`: with the `h`, reqwest leaves the name to the p
 ### More settings
 
 - `Socks5` has a `username` and a `password`. Set both, the password anew at each start: without them, every program on the computer can use the server. Give them to reqwest with `Proxy::basic_auth`.
-- `Config::set_link` takes the server from a `kanade://` link, which `link.parse()` reads.
-- `config.forward` and `config.forward_udp` take a `Forward`, a port that leads to one target, for programs that know no SOCKS5.
-- `config.limits` is for devices with little memory, [see below](#memory-and-connections).
-- `Config::load` reads a configuration file of `kanade-client`.
+- `Inbounds::forward` and `Inbounds::forward_udp` take a `Forward`, a port that leads to one target, for programs that know no SOCKS5. `client.listening().forward[0]` is the first of them.
+- `Builder::limits` is for devices with little memory, [see below](#memory-and-connections).
+- `Builder::build` returns a `Config`, the same as what a configuration file of `kanade-client` has. `Config::load` reads such a file, `Config::set_link` takes the server from a `kanade://` link, which `link.parse()` reads, and `kanade_client::start` starts one.
 
 Your program can also do without the ports: `kanade_client::tunnel` opens tunnels directly. That part changes the most.
+
+### Private networks
+
+[What they are, and what the server needs](README.md#private-networks). Each device makes a key at its first start:
+
+```rust
+use kanade_client::lan::Device;
+
+let device = Device::generate()?;
+let secret = device.secret();                 // to keep like a password
+let public_key = device.public().to_string(); // for the other side
+let device: Device = secret.parse()?;         // at the next start
+```
+
+The visitor reaches the network through ports that lead into it:
+
+```rust
+use kanade_client::PrivateNet;
+use kanade_client::config::Forward;
+
+let router = Forward::new(([127, 0, 0, 1], 0).into(), "192.168.1.1:80");
+let net = PrivateNet::new(device).network("home", gateway_public_key, Inbounds::new().forward(router));
+let client = Builder::new(server, libcronet).private_net(net).start().await?;
+```
+
+`client.listening()` has the ports of the proxy first and then those of each network, in the order in which they were added. The gateway needs no ports, only the devices that may come in, and what each of them may reach:
+
+```rust
+use kanade_client::config::Gateway;
+
+let gateway = Gateway::new("home")
+    .visitor("laptop", laptop_public_key, ["tcp://192.168.1.1:80", "udp://192.168.1.1:53"]);
+let net = PrivateNet::new(device).gateway(gateway);
+let client = Builder::new(server, libcronet).private_net(net).start().await?;
+```
 
 ## Errors
 
@@ -122,12 +157,14 @@ For more detail, the crate writes to [`tracing`](https://docs.rs/tracing). At th
 
 ### Memory and connections
 
-[What takes memory, and what the limits do](README.md#memory-and-connections). In Rust they are in the configuration:
+[What takes memory, and what the limits do](README.md#memory-and-connections). In Rust they are a step of the builder:
 
 ```rust
-config.limits.connections = 200;
-config.limits.idle_timeout = Some(Duration::from_secs(600));
-config.limits.memory = 64 << 20;
+builder.limits(Limits {
+    connections: 200,
+    idle_timeout: Some(Duration::from_secs(600)),
+    memory: 64 << 20,
+})
 ```
 
 `client.stats()` says how many connections and UDP flows are open and how much memory the process uses. `client.release(Duration::from_secs(60)).await` closes what has been quiet for a minute, and with `Duration::ZERO` everything. The client itself goes on.

@@ -7,10 +7,10 @@ For .NET 8 or later on Linux with glibc 2.34 or later (x64, arm64), macOS 13 or 
 ## Install
 
 ```sh
-dotnet add package ShirabeNetwork.Kanade --version 0.4.1-beta
+dotnet add package ShirabeNetwork.Kanade --version 0.4.2-beta
 ```
 
-The [release](https://github.com/ShirabeNetwork/Kanade/releases/tag/v0.4.1-beta) has the same package as a file, for a source of your own.
+The [release](https://github.com/ShirabeNetwork/Kanade/releases/tag/v0.4.2-beta) has the same package as a file, for a source of your own.
 
 ## Use it
 
@@ -34,21 +34,20 @@ static string Advice(KanadeError error) => error switch
 // Without a login, every program on this computer could use the server.
 var login = new NetworkCredential("app", Convert.ToHexString(RandomNumberGenerator.GetBytes(16)));
 
-var config = new KanadeConfig
+var server = new KanadeServer
 {
-    Server = new()
-    {
-        Name = "proxy.example.org",
-        Username = "alice",
-        Password = Environment.GetEnvironmentVariable("KANADE_PASSWORD") ?? "",
-    },
-    Socks5 = [new() { Username = login.UserName, Password = login.Password }],
+    Name = "proxy.example.org",
+    Username = "alice",
+    Password = Environment.GetEnvironmentVariable("KANADE_PASSWORD") ?? "",
 };
+var builder = KanadeClient.Builder()
+    .Server(server)
+    .Proxy(new KanadeInbounds().Socks5(username: login.UserName, password: login.Password));
 
 try
 {
     // It blocks, so not on the thread of a user interface.
-    using var client = await Task.Run(() => KanadeClient.Start(config, TimeSpan.FromSeconds(10)));
+    using var client = await Task.Run(() => builder.Start(TimeSpan.FromSeconds(10)));
 
     using var web = new HttpClient(new SocketsHttpHandler
     {
@@ -68,11 +67,44 @@ catch (KanadeException e)
 
 ### More settings
 
-- `KanadeConfig.Link` takes the server from a `kanade://` link instead.
-- `KanadeConfig.Forward` and `ForwardUdp` open ports that lead to one target each, for programs that know no SOCKS5. `client.ForwardPort()` is the first of them.
-- `KanadeSocks5.Port` is 0 in the example, so the system chooses one that is free.
-- `KanadeConfig.Limits` is for devices with little memory, [see below](#memory-and-connections).
-- `KanadeConfig.File` reads a configuration file of `kanade-client`. Private networks need that.
+All of them are steps of the builder:
+
+- `Link("kanade://…")` takes the server from a link instead.
+- `new KanadeInbounds().Forward("irc.example.net:6667")` opens a port that leads to one target, for programs that know no SOCKS5, and `ForwardUdp` does the same for UDP. `client.ForwardPort()` is the first of them.
+- The port is 0 in the example, so the system chooses one that is free.
+- `Limits` is for devices with little memory, [see below](#memory-and-connections).
+- `File` reads a configuration file of `kanade-client`. The other steps change it further.
+
+### Private networks
+
+[What they are, and what the server needs](README.md#private-networks). Each device makes a key at its first start:
+
+```csharp
+var key = KanadePrivateNet.NewDeviceKey();       // a secret, to keep like a password
+var publicKey = KanadePrivateNet.PublicKey(key); // for the other side
+```
+
+The visitor reaches the network through ports that lead into it:
+
+```csharp
+using var visitor = KanadeClient.Builder()
+    .Server(server)
+    .PrivateNet(new KanadePrivateNet(key)
+        .Network("home", gatewayPublicKey, new KanadeInbounds().Forward("192.168.1.1:80")))
+    .Start(TimeSpan.FromSeconds(10));
+var port = visitor.ForwardPort(network: "home"); // the web page of the router
+```
+
+The gateway needs no ports, only the devices that may come in, and what each of them may reach:
+
+```csharp
+using var gateway = KanadeClient.Builder()
+    .Server(server)
+    .PrivateNet(new KanadePrivateNet(key)
+        .Gateway(new KanadeGateway("home")
+            .Visitor("laptop", laptopPublicKey, "tcp://192.168.1.1:80", "udp://192.168.1.1:53")))
+    .Start(TimeSpan.FromSeconds(10));
+```
 
 ## Errors
 
@@ -106,10 +138,10 @@ KanadeClient.SetLog(KanadeLogLevel.Info, (level, message) => Console.Error.Write
 
 ### Memory and connections
 
-[What takes memory, and what the limits do](README.md#memory-and-connections). In C# they are in the configuration:
+[What takes memory, and what the limits do](README.md#memory-and-connections). In C# they are a step of the builder:
 
 ```csharp
-Limits = new() { Connections = 200, IdleTimeout = TimeSpan.FromMinutes(10), Memory = 256UL << 20 },
+builder.Limits(new() { Connections = 200, IdleTimeout = TimeSpan.FromMinutes(10), Memory = 256UL << 20 });
 ```
 
 `client.Stats()` says how many connections and UDP flows are open and how much memory the process uses. `client.Release(TimeSpan.FromMinutes(1))` closes what has been quiet for a minute, and `client.Release()` everything. The client itself goes on. The memory of the process includes that of .NET, so leave room for it.

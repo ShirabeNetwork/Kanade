@@ -6,7 +6,7 @@ For iOS 15 or later and macOS 13 or later. It is the same package as for [Swift]
 
 ## Install
 
-In Xcode, *File › Add Package Dependencies…*, with the address `https://github.com/ShirabeNetwork/Kanade` and the exact version `0.4.1-beta`. Add the product `Kanade` to the target of your app. It brings two frameworks, `CKanade` and `Cronet`, which Xcode puts into your app and signs.
+In Xcode, *File › Add Package Dependencies…*, with the address `https://github.com/ShirabeNetwork/Kanade` and the exact version `0.4.2-beta`. Add the product `Kanade` to the target of your app. It brings two frameworks, `CKanade` and `Cronet`, which Xcode puts into your app and signs.
 
 ```objc
 #import <Kanade/Kanade.h>
@@ -14,7 +14,7 @@ In Xcode, *File › Add Package Dependencies…*, with the address `https://gith
 
 ## Use it
 
-One client, and an `NSURLSession` that uses it. That needs iOS 17 or macOS 14. Older ones have no setting for a SOCKS5 proxy; there, open a port that leads to one target with `KNDForward`.
+One client, and an `NSURLSession` that uses it. That needs iOS 17 or macOS 14. Older ones have no setting for a SOCKS5 proxy; there, open a port that leads to one target with `-[KNDInbounds forwardTo:port:]`.
 
 ```objc
 #import <Kanade/Kanade.h>
@@ -43,14 +43,12 @@ static NSString *advice(NSError *error) {
 
 /// nil if it does not start. Blocks for up to 10 seconds, so not on the main thread.
 static KNDClient *start(NSString *password, NSString *login, NSError **error) {
-    KNDSocks5 *socks5 = [[KNDSocks5 alloc] initWithPort:0];
+    KNDServer *server = [[KNDServer alloc] initWithName:@"proxy.example.org" username:@"alice" password:password];
+    KNDClientBuilder *builder = [KNDClientBuilder new];
+    [builder server:server];
     // Without a login, others on the same device could use the server.
-    socks5.username = @"app";
-    socks5.password = login;
-    KNDConfiguration *configuration = [KNDConfiguration new];
-    configuration.server = [[KNDServer alloc] initWithName:@"proxy.example.org" username:@"alice" password:password];
-    configuration.socks5 = @[ socks5 ];
-    return [[KNDClient alloc] initWithConfiguration:configuration timeout:10 error:error];
+    [builder proxy:[[KNDInbounds new] socks5WithPort:0 username:@"app" password:login]];
+    return [builder startWithTimeout:10 error:error];
 }
 
 API_AVAILABLE(ios(17), macos(14))
@@ -87,14 +85,47 @@ Keep the client in a property if you need it longer than for one request: it end
 
 ### More settings
 
-- `configuration.link` takes the server from a `kanade://` link instead.
-- `configuration.forward` and `configuration.forwardUDP` take a `KNDForward`, a port that leads to one target. `-forwardPortAtIndex:` says which port it is.
-- `configuration.limits` says when to close connections, see [below](#while-it-runs).
-- `configuration.file` reads a configuration file of `kanade-client`. Private networks need that.
+All of them are steps of the builder:
+
+- `-link:` takes the server from a `kanade://` link instead.
+- `[[KNDInbounds new] forwardTo:@"irc.example.net:6667" port:0]` opens a port that leads to one target, and `-forwardUDPTo:port:` does the same for UDP. `-forwardPortAtIndex:` says which port it is.
+- `-limits:` says when to close connections, see [below](#while-it-runs).
+- `-file:` reads a configuration file of `kanade-client`. The other steps change it further.
+
+Every step returns the builder, so they can also be written into each other.
+
+### Private networks
+
+[What they are, and what the server needs](README.md#private-networks). Each device makes a key at its first start:
+
+```objc
+NSString *key = [KNDPrivateNet makeDeviceKey];         // a secret, for the keychain
+NSString *publicKey = [KNDPrivateNet publicKeyOf:key]; // for the other side
+```
+
+The visitor reaches the network through ports that lead into it:
+
+```objc
+KNDPrivateNet *net = [[KNDPrivateNet alloc] initWithDeviceKey:key];
+[net network:@"home" key:gatewayPublicKey inbounds:[[KNDInbounds new] forwardTo:@"192.168.1.1:80" port:0]];
+[builder privateNet:net];
+```
+
+Once the client is started, `[client forwardPortAtIndex:0 network:@"home"]` is the port of the router's web page. The gateway needs no ports, only the devices that may come in, and what each of them may reach:
+
+```objc
+KNDPrivateNet *net = [[KNDPrivateNet alloc] initWithDeviceKey:key];
+KNDGateway *gateway = [[KNDGateway alloc] initWithID:@"home"];
+[gateway visitor:@"laptop" key:laptopPublicKey allow:@[ @"tcp://192.168.1.1:80", @"udp://192.168.1.1:53" ]];
+[net gateway:gateway];
+[builder privateNet:net];
+```
+
+A Mac is the better gateway, and it needs a permission of the user, [as in Swift](swift.md#private-networks).
 
 ## Errors
 
-`-initWithConfiguration:timeout:error:` returns `nil`, and `-checkWithTimeout:error:` returns `NO`, with an error of the domain `KNDErrorDomain`:
+`-startWithTimeout:error:` returns `nil`, and `-checkWithTimeout:error:` returns `NO`, with an error of the domain `KNDErrorDomain`:
 
 | Code | Meaning | What to do |
 |---|---|---|

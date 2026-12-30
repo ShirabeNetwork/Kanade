@@ -5,7 +5,7 @@
 [English](README.md) | **简体中文**
 
 > [!CAUTION]
-> **如果你的 App 或程序集成了 kanade 库，必须更新到 [0.4.1-beta](https://github.com/ShirabeNetwork/Kanade/releases/tag/v0.4.1-beta)。** 0.4.0-beta 完全没有限制内存和连接数，在手机上内存耗尽后，iOS 和 Android 会直接杀掉你的 App 或隧道进程（OOM kill）。请不要再发布使用旧版的产品，已经发布的请尽快替换。Android 还需要自己设置上限，见 [Memory and connections](docs/integration/README.md#memory-and-connections)（英文）。
+> **如果你的 App 或程序集成了 0.4.0-beta 的 kanade 库，必须更新到 [0.4.2-beta](https://github.com/ShirabeNetwork/Kanade/releases/tag/v0.4.2-beta)。** 0.4.0-beta 完全没有限制内存和连接数，在手机上内存耗尽后，iOS 和 Android 会直接杀掉你的 App 或隧道进程（OOM kill）。请不要再发布使用旧版的产品，已经发布的请尽快替换。Android 还需要自己设置上限，见 [Memory and connections](docs/integration/README.md#memory-and-connections)（英文）。
 
 > [!WARNING]
 > **0.3.0 破坏性更新。** 请同步升级客户端与服务端、替换旧配置并重新生成所有链接。请勿再依赖 0.1.0 服务端抵御主动探测。
@@ -98,19 +98,32 @@ kanade-client --config client.toml --from-uri < link.txt
 - **两道权限。** 服务器决定哪个用户能进入哪个内网，网关决定哪台设备能访问哪个地址和端口。
 - **服务器看不到内容。** 两端客户端之间另有一层 TLS，密钥由你自己在设备之间传递。这部分还没有经过项目以外的人审查。
 
-不配置就完全不启用。两端客户端和服务器都需要 0.4.0-beta 或更新的版本，例如 [0.4.1-beta](https://github.com/ShirabeNetwork/Kanade/releases/tag/v0.4.1-beta)，在 Homebrew 里是 `kanade-beta`。三方的配置见手册的 [Private networks](docs/manual.md#private-networks-experimental) 一节（英文）；[Skill](skills/kanade/references/private-networks.md) 里有分步做法、检查方法和报错说明。
+不配置就完全不启用。两端客户端和服务器都需要 0.4.0-beta 或更新的版本，例如 [0.4.2-beta](https://github.com/ShirabeNetwork/Kanade/releases/tag/v0.4.2-beta)，在 Homebrew 里是 `kanade-beta`。三方的配置见手册的 [Private networks](docs/manual.md#private-networks-experimental) 一节（英文）；[Skill](skills/kanade/references/private-networks.md) 里有分步做法、检查方法和报错说明。
+
+从 0.4.2-beta 起，你自己的程序也可以充当这两端中的任意一端，[不需要配置文件](docs/integration/README.md#private-networks)（英文）。
 
 ## 嵌入你自己的程序
 
-**实验性，请使用 0.4.1-beta 或更新的版本。** 用你所用语言的包管理器安装客户端库：
+**实验性，请使用 0.4.2-beta 或更新的版本。** 代理和[内网穿透](#内网穿透private-networks)可以只用一个，也可以都用，用 Builder 一步步组装。下面是 Swift 的写法，其他语言基本相同：
+
+```swift
+let client = try KanadeClient.Builder()
+    .server(KanadeServer(name: "proxy.example.org", username: "alice", password: password))
+    .proxy(KanadeInbounds().socks5(port: 1080))
+    .privateNet(KanadePrivateNet(deviceKey: key)
+        .network("home", key: homeKey, inbounds: KanadeInbounds().forward(to: "192.168.1.1:80", port: 8080)))
+    .start(timeout: 10)
+```
+
+用你所用语言的包管理器安装客户端库：
 
 | | |
 |---|---|
-| C# | `dotnet add package ShirabeNetwork.Kanade --version 0.4.1-beta` |
-| Rust | `cargo add shirabe-kanade@=0.4.1-beta --no-default-features` |
-| Go | `go get github.com/ShirabeNetwork/Kanade/ffi/go@v0.4.1-beta` |
-| Swift、Objective-C | Swift 包 `https://github.com/ShirabeNetwork/Kanade`，精确版本 `0.4.1-beta` |
-| Android | `io.github.shirabenetwork:kanade-android:0.4.1-beta`，在 GitHub Packages |
+| C# | `dotnet add package ShirabeNetwork.Kanade --version 0.4.2-beta` |
+| Rust | `cargo add shirabe-kanade@=0.4.2-beta --no-default-features` |
+| Go | `go get github.com/ShirabeNetwork/Kanade/ffi/go@v0.4.2-beta` |
+| Swift、Objective-C | Swift 包 `https://github.com/ShirabeNetwork/Kanade`，精确版本 `0.4.2-beta` |
+| Android | `io.github.shirabenetwork:kanade-android:0.4.2-beta`，在 GitHub Packages |
 
 C、Go 和 Rust 还需要另外下载一个文件，[集成指南](docs/integration/README.md)（英文）里写了是哪个，也写了如何发出第一个请求和处理错误。
 

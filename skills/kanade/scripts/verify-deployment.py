@@ -241,11 +241,11 @@ def main() -> int:
         record("FAIL", "config.parse", f"Failed to parse {cfg_path}: {e}")
         return emit_and_exit(results, args.json)
 
-    if cfg.get("min_version") not in ("0.3.0", "0.3.1", "0.4.0", "0.4.1"):
+    if cfg.get("min_version") not in ("0.3.0", "0.3.1", "0.4.0", "0.4.1", "0.4.2"):
         record(
             "FAIL",
             "config.min_version",
-            'Use min_version = "0.3.0", "0.3.1", "0.4.0" or "0.4.1" with this verifier',
+            'Use min_version = "0.3.0", "0.3.1", "0.4.0", "0.4.1" or "0.4.2" with this verifier',
         )
         return emit_and_exit(results, args.json)
     listen_raw = str(cfg.get("listen", ""))

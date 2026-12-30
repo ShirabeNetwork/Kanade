@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "ffi/c"]
 
 [workspace.package]
-version = "0.4.1-beta"
+version = "0.4.2-beta"
 edition = "2024"
 rust-version = "1.88"
 license-file = "LICENSE"
@@ -12,9 +12,9 @@ publish = false
 
 [workspace.dependencies]
 # On crates.io, kanade and kanade-client belong to another project.
-kanade-client = { package = "shirabe-kanade", path = "crates/kanade-client", version = "=0.4.1-beta", default-features = false }
-kanade-link = { package = "shirabe-kanade-link", path = "crates/kanade-link", version = "=0.4.1-beta" }
-kanade-proto = { package = "shirabe-kanade-proto", path = "crates/kanade-proto", version = "=0.4.1-beta" }
+kanade-client = { package = "shirabe-kanade", path = "crates/kanade-client", version = "=0.4.2-beta", default-features = false }
+kanade-link = { package = "shirabe-kanade-link", path = "crates/kanade-link", version = "=0.4.2-beta" }
+kanade-proto = { package = "shirabe-kanade-proto", path = "crates/kanade-proto", version = "=0.4.2-beta" }
 anyhow = "1"
 aws-lc-rs = { version = "1", default-features = false }
 bytes = "1"

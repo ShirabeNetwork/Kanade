@@ -6,7 +6,7 @@
 visitor ──► kanade-server ◄── gateway ──► 192.168.1.1:80
 ```
 
-Neither the gateway nor its router opens a port. Everything goes through the server; the clients never connect to each other directly. This is a port forward or a SOCKS5 proxy for TCP and UDP to IPv4 addresses. It is no VPN: no virtual interface, no names, no IPv6. Install it with `brew install shirabenetwork/tap/kanade-beta` or from the [release](https://github.com/ShirabeNetwork/Kanade/releases/tag/v0.4.1-beta). The library for programs (`libkanade` and its packages) does not have it yet.
+Neither the gateway nor its router opens a port. Everything goes through the server; the clients never connect to each other directly. This is a port forward or a SOCKS5 proxy for TCP and UDP to IPv4 addresses. It is no VPN: no virtual interface, no names, no IPv6. Install it with `brew install shirabenetwork/tap/kanade-beta` or from the [release](https://github.com/ShirabeNetwork/Kanade/releases/tag/v0.4.2-beta). A program that contains the library can be either side from 0.4.2-beta on; [the guides](https://github.com/ShirabeNetwork/Kanade/blob/main/docs/integration/README.md#private-networks) have the code, and need the same configuration of the server.
 
 ## Before you start
 

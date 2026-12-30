@@ -4,27 +4,28 @@ A client for [kanade](https://github.com/ShirabeNetwork/Kanade) inside of your p
 
 ```toml
 [dependencies]
-shirabe-kanade = { version = "=0.4.1-beta", default-features = false }
+shirabe-kanade = { version = "=0.4.2-beta", default-features = false }
 ```
 
 In the code it is `kanade_client`:
 
 ```rust,no_run
-use kanade_client::config::{Config, Server, Socks5};
+use kanade_client::config::{Server, Socks5};
+use kanade_client::{Builder, Inbounds};
 
 # async fn example() -> anyhow::Result<()> {
 let server = Server::new("proxy.example.org", "alice", "a long password");
-let mut config = Config::new(server, "/opt/example/libcronet.so");
-config.socks5.push(Socks5::new("127.0.0.1:0".parse()?));
-
-let client = kanade_client::start(config).await?;
+let client = Builder::new(server, "/opt/example/libcronet.so")
+    .proxy(Inbounds::new().socks5(Socks5::new("127.0.0.1:0".parse()?)))
+    .start()
+    .await?;
 println!("SOCKS5 on {}", client.listening().socks5[0]);
 client.stop().await;
 # Ok(())
 # }
 ```
 
-It loads [libcronet](https://github.com/ShirabeNetwork/Kanade-Cronet/releases/tag/v154.0.8037.49-3) at run time. [The guide](https://github.com/ShirabeNetwork/Kanade/blob/main/docs/integration/rust.md) says how to get it, what the errors mean, and how to ship your program.
+It loads [libcronet](https://github.com/ShirabeNetwork/Kanade-Cronet/releases/tag/v154.0.8037.49-3) at run time. [The guide](https://github.com/ShirabeNetwork/Kanade/blob/main/docs/integration/rust.md) says how to get it, how to reach private networks behind a NAT, what the errors mean, and how to ship your program.
 
 The crates `kanade` and `kanade-client` on crates.io belong to another project.
 

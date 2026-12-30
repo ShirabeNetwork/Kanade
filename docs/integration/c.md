@@ -7,7 +7,7 @@ For Linux with glibc 2.34 or later (x64, arm64), macOS 13 or later, and Windows 
 ## Install
 
 ```sh
-version=0.4.1-beta
+version=0.4.2-beta
 target=linux-x64   # or linux-arm64, macos-arm64, macos-x64
 url=https://github.com/ShirabeNetwork/Kanade/releases/download/v$version
 curl -L -O $url/libkanade-$version-$target.tar.gz -O $url/SHA256SUMS
@@ -15,7 +15,7 @@ shasum -a 256 --check --ignore-missing SHA256SUMS
 tar xzf libkanade-$version-$target.tar.gz
 ```
 
-For Windows it is `libkanade-0.4.1-beta-windows-x64.zip`.
+For Windows it is `libkanade-0.4.2-beta-windows-x64.zip`.
 
 | | |
 |---|---|
@@ -88,7 +88,7 @@ int main(void) {
 ```
 
 ```sh
-sdk=$PWD/libkanade-0.4.1-beta-linux-x64
+sdk=$PWD/libkanade-0.4.2-beta-linux-x64
 cc app.c -I$sdk/include -L$sdk/lib -lkanade -lcurl -Wl,-rpath,$sdk/lib -o app
 KANADE_PASSWORD=... ./app
 ```
@@ -100,7 +100,7 @@ All text is UTF-8 and copied, so you may free it right after the call. Every fun
 With CMake:
 
 ```cmake
-set(KANADE "${CMAKE_SOURCE_DIR}/libkanade-0.4.1-beta-linux-x64")
+set(KANADE "${CMAKE_SOURCE_DIR}/libkanade-0.4.2-beta-linux-x64")
 add_library(kanade SHARED IMPORTED)
 set_target_properties(kanade PROPERTIES
     IMPORTED_LOCATION "${KANADE}/lib/${CMAKE_SHARED_LIBRARY_PREFIX}kanade${CMAKE_SHARED_LIBRARY_SUFFIX}"
@@ -115,7 +115,36 @@ target_link_libraries(app PRIVATE kanade)
 - `kanade_config_add_forward()` and `kanade_config_add_forward_udp()` open a port that leads to one target, for programs that know no SOCKS5.
 - `kanade_config_add_socks5(config, "127.0.0.1", 0, "app", secret)` demands a login. Make `secret` anew at each start, and give both to curl with `CURLOPT_PROXYUSERPWD`.
 - `kanade_config_set_max_connections()`, `kanade_config_set_idle_timeout()` and `kanade_config_set_memory_limit()` are for devices with little memory, [see below](#memory-and-connections).
-- `kanade_config_load()` reads a configuration file of `kanade-client`. Private networks need that.
+- `kanade_config_load()` reads a configuration file of `kanade-client`. The other functions can change it further.
+
+### Private networks
+
+[What they are, and what the server needs](README.md#private-networks). Each device makes a key at its first start:
+
+```c
+char *key = kanade_device_key_new();              /* a secret, to keep like a password */
+char *public_key = kanade_device_key_public(key); /* for the other side */
+```
+
+You free both with `kanade_string_free()`. The visitor reaches the network through ports that lead into it:
+
+```c
+kanade_config_set_device_key(config, key);
+kanade_config_add_network(config, "home", gateway_public_key);
+kanade_config_add_forward_via(config, "home", "127.0.0.1", 0, "192.168.1.1:80");
+```
+
+Start the client as above. Then `kanade_port_via(client, "home", KANADE_INBOUND_FORWARD, 0)` is the port of the router's web page. `kanade_config_add_socks5_via()` and `kanade_config_add_forward_udp_via()` do the same for a SOCKS5 proxy and for UDP.
+
+The gateway needs no ports, only the devices that may come in, and what each of them may reach, with spaces in between:
+
+```c
+kanade_config_set_device_key(config, key);
+kanade_config_set_gateway(config, "home");
+kanade_config_add_visitor(config, "laptop", laptop_public_key, "tcp://192.168.1.1:80 udp://192.168.1.1:53");
+```
+
+All of these return a `kanade_status`. What is wrong with an ID, a public key or a rule, `kanade_start()` says.
 
 ## Errors
 

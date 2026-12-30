@@ -35,7 +35,7 @@ dependencyResolutionManagement {
 ```kotlin
 // build.gradle.kts of the app
 dependencies {
-    implementation("io.github.shirabenetwork:kanade-android:0.4.1-beta")
+    implementation("io.github.shirabenetwork:kanade-android:0.4.2-beta")
 }
 ```
 
@@ -43,7 +43,7 @@ The package has everything in it: the native libraries, the permission to use th
 
 ### Without an account at GitHub
 
-Download `kanade-maven-0.4.1-beta.zip` from the [release](https://github.com/ShirabeNetwork/Kanade/releases/tag/v0.4.1-beta) and unpack it into a directory of your project, here `kanade-maven`. It is a Maven repository with the same files. In `settings.gradle.kts`, use it in place of the other:
+Download `kanade-maven-0.4.2-beta.zip` from the [release](https://github.com/ShirabeNetwork/Kanade/releases/tag/v0.4.2-beta) and unpack it into a directory of your project, here `kanade-maven`. It is a Maven repository with the same files. In `settings.gradle.kts`, use it in place of the other:
 
 ```kotlin
 maven {
@@ -58,9 +58,8 @@ One client for the whole app, and an OkHttp that uses it:
 
 ```kotlin
 import io.github.shirabenetwork.kanade.KanadeClient
-import io.github.shirabenetwork.kanade.KanadeConfig
+import io.github.shirabenetwork.kanade.KanadeInbounds
 import io.github.shirabenetwork.kanade.KanadeServer
-import io.github.shirabenetwork.kanade.KanadeSocks5
 import java.net.Authenticator
 import java.net.InetSocketAddress
 import java.net.PasswordAuthentication
@@ -78,11 +77,12 @@ object Tunnel {
     @Synchronized
     fun start(password: String): OkHttpClient {
         stop()
-        val config = KanadeConfig(
-            server = KanadeServer("proxy.example.org", username = "alice", password = password),
-            socks5 = listOf(KanadeSocks5(username = "app", password = login)),
-        )
-        val port = KanadeClient.start(config, timeoutMillis = 10_000).also { client = it }.socks5Port()
+        val port = KanadeClient.Builder()
+            .server(KanadeServer("proxy.example.org", username = "alice", password = password))
+            .proxy(KanadeInbounds().socks5(username = "app", password = login))
+            .start(timeoutMillis = 10_000)
+            .also { client = it }
+            .socks5Port()
 
         // Java has no other way to log in to a SOCKS5 proxy. It is one for the whole app.
         Authenticator.setDefault(object : Authenticator() {
@@ -139,15 +139,13 @@ suspend fun load(password: String): String = withContext(Dispatchers.IO) {
 
 OkHttp leaves names to a SOCKS proxy, so nothing is looked up outside of the tunnel. `HttpURLConnection` works too, with `url.openConnection(proxy)`.
 
-In Java, all settings up to the last one that you need have to be there:
+In Java, all arguments up to the last one that you need have to be there:
 
 ```java
-KanadeServer server = new KanadeServer("proxy.example.org", "alice", password, 443, null, null, null);
-KanadeSocks5 socks5 = new KanadeSocks5(0, "127.0.0.1", "app", login);
-KanadeConfig config = new KanadeConfig(
-        server, Collections.singletonList(socks5), Collections.emptyList(), Collections.emptyList(),
-        null, null, null, null);
-try (KanadeClient client = KanadeClient.start(config, 10_000)) {
+KanadeClient.Builder builder = new KanadeClient.Builder()
+        .server(new KanadeServer("proxy.example.org", "alice", password))
+        .proxy(new KanadeInbounds().socks5(0, "127.0.0.1", "app", login));
+try (KanadeClient client = builder.start(10_000)) {
     int port = client.socks5Port();
     // ...
 } catch (KanadeException e) {
@@ -157,10 +155,50 @@ try (KanadeClient client = KanadeClient.start(config, 10_000)) {
 
 ### More settings
 
-- `KanadeConfig(link = "kanade://…")` takes the server from a link instead.
-- `forward` and `forwardUdp` open ports that lead to one target each, for libraries that know no SOCKS5. `client.forwardPort()` is the first of them.
+All of them are steps of the builder:
+
+- `link("kanade://…")` takes the server from a link instead.
+- `KanadeInbounds().forward("irc.example.net:6667")` opens a port that leads to one target, for libraries that know no SOCKS5, and `forwardUdp` does the same for UDP. `client.forwardPort()` is the first of them.
 - `limits` says when to close connections, [see below](#memory-and-connections).
-- `file` reads a configuration file of `kanade-client`. Private networks need that.
+- `file` reads a configuration file of `kanade-client`. The other steps change it further.
+
+### Private networks
+
+[What they are, and what the server needs](README.md#private-networks). Each device makes a key at its first start:
+
+```kotlin
+val key = KanadePrivateNet.newDeviceKey()       // a secret, to keep like a password
+val publicKey = KanadePrivateNet.publicKey(key) // for the other side
+```
+
+The visitor reaches the network through ports that lead into it:
+
+```kotlin
+val visitor = KanadeClient.Builder()
+    .server(server)
+    .privateNet(
+        KanadePrivateNet(key).network("home", gatewayPublicKey, KanadeInbounds().forward("192.168.1.1:80")),
+    )
+    .start(timeoutMillis = 10_000)
+val port = visitor.forwardPort(network = "home") // the web page of the router
+```
+
+`http://127.0.0.1:$port/` is then that page, for OkHttp without a proxy or for a `WebView`. Android wants a setting for `http://`, [see below](#when-it-does-not-work).
+
+The gateway needs no ports, only the devices that may come in, and what each of them may reach:
+
+```kotlin
+val gateway = KanadeClient.Builder()
+    .server(server)
+    .privateNet(
+        KanadePrivateNet(key).gateway(
+            KanadeGateway("home").visitor("laptop", laptopPublicKey, "tcp://192.168.1.1:80", "udp://192.168.1.1:53"),
+        ),
+    )
+    .start(timeoutMillis = 10_000)
+```
+
+It has to run all the time, so on a phone it needs [a foreground service](#in-the-background), and a computer is the better choice.
 
 ## Errors
 
@@ -197,10 +235,7 @@ KanadeClient.setLog(KanadeLogLevel.INFO) { level, message -> Log.i("kanade", "$l
 [What takes memory, and what the limits do](README.md#memory-and-connections). Android has no limit for the memory of native code. It ends processes when the phone runs out of memory, and those that take much go first. So say what your app can do without:
 
 ```kotlin
-KanadeConfig(
-    // …
-    limits = KanadeLimits(connections = 200, idleTimeoutMillis = 10 * 60_000),
-)
+builder.limits(KanadeLimits(connections = 200, idleTimeoutMillis = 10 * 60_000))
 ```
 
 `memory` is a limit for the whole process, with the heap of Java and everything else, so it only fits if you know what the rest of your app takes.
