@@ -17,11 +17,13 @@ use tokio::net::{UnixListener, UnixStream};
 
 use crate::tunnel::{Sink, Source};
 
-/// How much the front can send ahead, per tunnel and per connection.
-const STREAM_WINDOW: u32 = 8 << 20;
-const CONNECTION_WINDOW: u32 = 128 << 20;
 /// Tunnels per connection. A front has few connections for all its clients.
 const MAX_STREAMS: u32 = 2048;
+/// How much the front can send ahead, per tunnel and per connection. It is on
+/// the same machine, so that need not be much. There is room for all tunnels at
+/// once: targets that take nothing must not stop what others send.
+const STREAM_WINDOW: u32 = 64 << 10;
+const CONNECTION_WINDOW: u32 = MAX_STREAMS * STREAM_WINDOW;
 /// Data that waits for the front, per tunnel.
 const SEND_BUFFER: usize = 1 << 20;
 

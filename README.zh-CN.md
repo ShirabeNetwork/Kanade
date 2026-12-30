@@ -7,6 +7,9 @@
 > [!CAUTION]
 > **如果你的 App 或程序集成了 0.4.0-beta 的 kanade 库，必须更新到 [0.4.2-beta](https://github.com/ShirabeNetwork/Kanade/releases/tag/v0.4.2-beta)。** 0.4.0-beta 完全没有限制内存和连接数，在手机上内存耗尽后，iOS 和 Android 会直接杀掉你的 App 或隧道进程（OOM kill）。请不要再发布使用旧版的产品，已经发布的请尽快替换。Android 还需要自己设置上限，见 [Memory and connections](docs/integration/README.md#memory-and-connections)（英文）。
 
+> [!CAUTION]
+> **所有已部署的服务端都必须更新 Envoy 配置。** 用 0.4.2-beta 之前任何版本的配置，只要有一个视频或下载暂停，同一客户端的其他连接就会全部卡住。仅升级 `kanade-server` 程序不够：请用 `--render-envoy` 重新生成配置，或[手动修改几行](docs/manual.md#tunnels-that-nobody-reads-from)（英文），然后重启 Envoy。
+
 > [!WARNING]
 > **0.3.0 破坏性更新。** 请同步升级客户端与服务端、替换旧配置并重新生成所有链接。请勿再依赖 0.1.0 服务端抵御主动探测。
 >

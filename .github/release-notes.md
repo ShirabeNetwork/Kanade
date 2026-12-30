@@ -5,7 +5,12 @@
 >
 > **如果你的 App 或程序集成了 0.4.0-beta 的 kanade 库，必须更新。** 0.4.0-beta 完全没有限制内存和连接数，在手机上内存耗尽后，iOS 和 Android 会直接杀掉你的 App 或隧道进程（OOM kill）。请不要再发布使用它的产品，已经发布的请尽快替换。**Android 还需要自己设置上限。** 见 [Memory and connections](https://github.com/ShirabeNetwork/Kanade/blob/main/docs/integration/README.md#memory-and-connections)（英文）。
 
-If you use neither the library nor private networks, stay on 0.3.1. If you only use the programs `kanade-client` and `kanade-server`, nothing changes from 0.4.1-beta to this version.
+> [!CAUTION]
+> **If you run a server, you must update its Envoy configuration.** With the one from any earlier version, a single paused video or download stops all other connections of the same client. A new `kanade-server` alone does not fix this. See [Envoy in front](#envoy-in-front).
+>
+> **所有已部署的服务端都必须更新 Envoy 配置。** 用之前任何版本的配置，只要有一个视频或下载暂停，同一客户端的其他连接就会全部卡住。仅升级 `kanade-server` 程序不够，见 [Envoy in front](#envoy-in-front)（英文）。
+
+If you use neither the library nor private networks, stay on 0.3.1, but [with Envoy in front, change its configuration](#envoy-in-front). If you only use the program `kanade-client`, nothing changes from 0.4.1-beta to this version.
 
 > [!WARNING]
 > **The library and private networks are still very unstable.** If you put kanade into your own program or app and something does not work, please [open an issue](https://github.com/ShirabeNetwork/Kanade/issues), however small it is. We will answer as soon as we can. Thank you very much for trying it and for telling us!
@@ -32,6 +37,30 @@ Only for programs that contain the library, and not for those in C. The programs
 - What you do with a running client, and all errors, stay as they are.
 - **Rust:** `config::Device` is now an enum, so `Device { key }` becomes `Device::File(key)`. `Config` and `start` stay, and the builder is an easier way to the same.
 
+### Envoy in front
+
+**With Envoy in front of `kanade-server`, one tunnel that nobody read from could stop all others of the same client.** A paused video or download was enough. New tunnels opened, but got no data. This comes from the configuration that every version until now has had, so a new program alone does not fix it:
+
+- Generate the HTTP/3 configuration again with `kanade-server --config server.toml --render-envoy DOMAIN` of this version, review it as before, and restart Envoy. Or change these lines in the one that you have, which works with every version of `kanade-server`:
+
+  ```yaml
+  # In the listener for UDP 443.
+  per_connection_buffer_limit_bytes: 8388608
+  udp_listener_config:
+    quic_options:
+      quic_protocol_options:
+        max_concurrent_streams: 512
+        initial_stream_window_size: 1048576
+
+  # In the cluster `kanade`, under `http2_protocol_options`.
+  initial_stream_window_size: 65536
+  initial_connection_window_size: 134217728
+  ```
+
+- The last two keep such tunnels of many clients together from stopping everybody at the server. For uploads, the new `kanade-server` does the same on its side.
+- [What they mean, and what to use on a server with little memory](https://github.com/ShirabeNetwork/Kanade/blob/main/docs/manual.md#tunnels-that-nobody-reads-from).
+- Without Envoy, nothing changes.
+
 ### Private networks in your own program
 
 - **They no longer need a configuration file.** They are a step of the builder next to the proxy, in Go, C#, Swift, Objective-C, Kotlin, Java and Rust: `privateNet` takes the key of this device, the networks to visit, and who may come into the network of this device. C has functions for the same. A client can have a proxy, private networks, or both.
@@ -41,7 +70,7 @@ Only for programs that contain the library, and not for those in C. The programs
 
 ### Compatibility
 
-- The wire format is still `kanade-version: 0.3.0`, and `min_version = "0.3.0"` stays valid. Clients, servers, configurations and links of 0.3.0, 0.3.1, 0.4.0-beta, 0.4.1-beta and this beta work together in every combination. Private networks need 0.4.0-beta or later at both clients and the server. The server has not changed; there is no need to upgrade it.
+- The wire format is still `kanade-version: 0.3.0`, and `min_version = "0.3.0"` stays valid. Clients, servers, configurations and links of 0.3.0, 0.3.1, 0.4.0-beta, 0.4.1-beta and this beta work together in every combination. Private networks need 0.4.0-beta or later at both clients and the server. The server only needs an upgrade if it is behind Envoy.
 - `KANADE_API_VERSION` is still 1: a program made with the library of 0.4.0-beta or 0.4.1-beta runs with this one.
 - The library and private networks may still change in incompatible ways before they lose the word *experimental*.
 

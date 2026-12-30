@@ -158,6 +158,30 @@ Upgrade clients and regenerate links together with the server and its Envoy conf
 
 **How it works.** Envoy uses HTTP/2 over the private Unix socket for TCP tunnels and repair channels. A TCP backend listener is no longer available. The separate loopback HTTP/3 endpoint accepts CONNECT-UDP only and still authenticates requests. The packets between Envoy and a client are 1200 bytes long, so UDP packets above 1160 bytes are [cut](#udp). Envoy only carries the parts; the server cuts and joins them, and none waits for another.
 
+#### Tunnels that nobody reads from
+
+A paused video or download is a tunnel whose data nobody takes, so it waits in Envoy. When `per_connection_buffer_limit_bytes` wait for one client, Envoy stops all tunnels of that client until half of it is gone. By default that is 1 MiB, but a single tunnel may have 16 MiB waiting, so one that is paused stops all others for as long as it stays paused: new tunnels open, but get no data. Between Envoy and the server, the tunnels of all clients share a connection, and some of them can fill that for everybody.
+
+The example prevents both since 0.4.2-beta. **A server that was set up with an earlier version needs these values in its Envoy configuration**, whatever version of `kanade-server` it runs. A new program alone does not change them:
+
+```yaml
+# In the listener for UDP 443.
+per_connection_buffer_limit_bytes: 8388608
+udp_listener_config:
+  quic_options:
+    quic_protocol_options:
+      max_concurrent_streams: 512
+      initial_stream_window_size: 1048576
+
+# In the cluster `kanade`, under `http2_protocol_options`.
+initial_stream_window_size: 65536
+initial_connection_window_size: 134217728
+```
+
+Generate the file again as above, or change these lines. Then restart Envoy. For uploads to targets that take nothing, `kanade-server` 0.4.2-beta does the same on its side.
+
+These are limits, not memory that is taken at once: data that nobody reads can take up to 8 MiB for each client and 64 KiB more for each tunnel. If the server has little memory, use less, but leave `per_connection_buffer_limit_bytes` at eight times `initial_stream_window_size` of the listener. With 512 KiB and 4 MiB everything still works, and only short uploads over long distances take longer. A lower `max_tunnels` and `envoy --concurrency 1` help too.
+
 **`b2on+recovery`** needs to see and add packets of a connection that ends in Envoy. The server reads them with a packet socket and adds rebuilt ones with a raw socket. For this,
 
 - set `front.recovery = true` in the existing front table and grant `CAP_NET_RAW` to the backend. With either missing the main tunnel continues without repair;

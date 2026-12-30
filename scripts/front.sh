@@ -21,6 +21,7 @@ examples=$(realpath "$(dirname "$0")/../examples")
 loss_rate=${LOSS:-0.03}
 udp=$(realpath "$(dirname "$0")/udp.py")
 ends=$(realpath "$(dirname "$0")/ends.py")
+held=$(realpath "$(dirname "$0")/held.py")
 verify=$(realpath "$(dirname "$0")/../skills/kanade/scripts/verify-deployment.py")
 name=proxy.example.org
 address=192.0.2.6
@@ -315,6 +316,27 @@ EOF
     wait "$client" || true
     echo "$loss: ok"
 done
+
+# Tunnels that nobody reads from stop neither the others of their client nor,
+# with many clients, everybody.
+for count in 1 24; do
+    ports=()
+    held_clients=()
+    for port in $(seq 2001 $((2000 + count))); do
+        sed "/^forward/d; s/127.0.0.1:1080/127.0.0.1:$port/" client.toml >"held-$port.toml"
+        "$programs/kanade-client" --config "held-$port.toml" >"held-$port.log" 2>&1 &
+        held_clients+=($!)
+        ports+=("$port")
+    done
+    for port in "${ports[@]}"; do
+        fetch --retry 10 --retry-connrefused --retry-delay 1 --proxy "socks5h://127.0.0.1:$port" \
+            http://127.0.0.1:8081/health | grep -q ready || fail "client at port $port"
+    done
+    python3 "$held" "$ns" 2 2 "${ports[@]}" || fail "tunnels that nobody reads from, $count clients"
+    kill "${held_clients[@]}"
+    wait "${held_clients[@]}" || true
+done
+echo "held: ok"
 
 # Into a network that the server cannot reach, which is the one of this script,
 # through another client. The packets cross the lossy link four times.
