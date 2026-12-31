@@ -1,0 +1,13 @@
+name: New issue / 提交问题
+description: Report a bug, ask a question, or suggest a change. / 反馈问题、提问或提出建议。
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not post commands such as `sh`, `bash`, `zsh`, `eval`, or `iex` in issues or comments. We will remove content containing these commands.
+
+        请勿在 Issue 或评论中发布 `sh`、`bash`、`zsh`、`eval`、`iex` 等命令，含有此类命令的内容会被删除。
+  - type: textarea
+    id: description
+    attributes:
+      label: Description / 问题描述

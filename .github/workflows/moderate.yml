@@ -1,0 +1,133 @@
+name: Moderate issues and discussions
+run-name: 'Check ${{ github.event_name }} on #${{ github.event.issue.number || github.event.discussion.number }}'
+
+on:
+  issues:
+    types: [opened, edited, reopened, transferred]
+  issue_comment:
+    types: [created, edited]
+  discussion:
+    types: [created, edited, transferred]
+  discussion_comment:
+    types: [created, edited]
+
+permissions: {}
+
+# Serialize edits to the same post or comment. Each run reads its current text.
+concurrency:
+  group: moderation-${{ github.event.comment.node_id || github.event.issue.node_id || github.event.discussion.node_id }}
+
+jobs:
+  issues:
+    if: >-
+      github.event.repository.fork == false &&
+      (github.event_name == 'issues' ||
+       (github.event_name == 'issue_comment' && !github.event.issue.pull_request))
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      issues: write
+    steps: &moderate
+      - name: Remove restricted commands
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import html
+          import json
+          import os
+          import re
+          import unicodedata
+          from urllib.request import Request, urlopen
+
+          # Match command names, including paths and inline code, but not
+          # substrings such as Shiori, push, evaluation, or a .sh extension.
+          command = re.compile(
+              r"(?<![a-z0-9_.-])(?:sh|bash|zsh|ksh|eval|iex|invoke-expression|"
+              r"powershell|pwsh|cmd\.exe)(?![a-z0-9_-])"
+          )
+
+          def restricted(text):
+              text = unicodedata.normalize("NFKC", html.unescape(text or "")).casefold()
+              text = "".join(c for c in text if unicodedata.category(c) != "Cf")
+              return command.search(text) is not None
+
+          def graphql(query, **variables):
+              request = Request(
+                  os.environ["GITHUB_GRAPHQL_URL"],
+                  data=json.dumps({"query": query, "variables": variables}).encode(),
+                  headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                           "Content-Type": "application/json"},
+              )
+              with urlopen(request, timeout=30) as response:
+                  result = json.load(response)
+              if result.get("errors"):
+                  # A comment can disappear while the workflow is queued.
+                  if result.get("data") == {"node": None} and all(
+                      e.get("type") == "NOT_FOUND" for e in result["errors"]
+                  ):
+                      return result["data"]
+                  raise RuntimeError("GitHub rejected the moderation request")
+              return result["data"]
+
+          # Never interpolate a title or body into code, a query, or the logs.
+          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as file:
+              event = json.load(file)
+          if "pull_request" in event.get("issue", {}):
+              raise SystemExit
+          key, kind = {
+              "issues": ("issue", "Issue"),
+              "discussion": ("discussion", "Discussion"),
+              "issue_comment": ("comment", "IssueComment"),
+              "discussion_comment": ("comment", "DiscussionComment"),
+          }[os.environ["GITHUB_EVENT_NAME"]]
+          node_id = event[key]["node_id"]
+          node = graphql("""
+              query($id: ID!) {
+                node(id: $id) {
+                  __typename
+                  ... on Issue { title body bodyText repository { nameWithOwner } }
+                  ... on Discussion { title body bodyText repository { nameWithOwner } }
+                  ... on IssueComment { body bodyText repository { nameWithOwner } pullRequest { id } }
+                  ... on DiscussionComment { body bodyText discussion { repository { nameWithOwner } } }
+                }
+              }
+          """, id=node_id)["node"]
+          if not node or node["__typename"] != kind or node.get("pullRequest"):
+              raise SystemExit
+          parent = node["discussion"] if kind == "DiscussionComment" else node
+          if parent["repository"]["nameWithOwner"].casefold() != os.environ["GITHUB_REPOSITORY"].casefold():
+              raise SystemExit
+
+          blocked_body = restricted(node["body"]) or restricted(node["bodyText"])
+          if key == "comment":
+              if not blocked_body:
+                  raise SystemExit
+              # GitHub clears a Discussion comment with replies, preserving the replies.
+              operation, fields = "delete" + kind, {"id": node_id}
+          else:
+              fields = {}
+              if restricted(node["title"]):
+                  fields["title"] = "Title removed by automated moderation / 标题含受限命令，已自动移除"
+              if blocked_body:
+                  fields["body"] = "Automated moderation removed this text because it contained a restricted command.\n\n正文含受限命令，已自动移除。"
+              if not fields:
+                  raise SystemExit
+              fields["id" if kind == "Issue" else "discussionId"] = node_id
+              operation = "update" + kind
+
+          # Only the constant operation name goes into the query. Omitted fields stay intact.
+          input_type = operation[0].upper() + operation[1:] + "Input!"
+          graphql(f"mutation($input: {input_type}) {{ {operation}(input: $input) {{ clientMutationId }} }}",
+                  input=fields)
+          print("Applied", operation)
+
+  discussions:
+    if: >-
+      github.event.repository.fork == false &&
+      (github.event_name == 'discussion' || github.event_name == 'discussion_comment')
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      discussions: write
+    steps: *moderate
